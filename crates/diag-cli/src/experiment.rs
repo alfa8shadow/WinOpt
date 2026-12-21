@@ -1003,16 +1003,19 @@ fn rollback_power_plan(
     candidate_guid: &str,
 ) -> Result<Value> {
     let timestamp = unix_ms().unwrap_or(0);
+    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
+        storage.mark_failed(transaction_id, timestamp)?;
+        return Err(error).context("could not persist the rollback requirement");
+    }
+
     let current = match current_active_plan() {
         Ok(value) => value,
         Err(error) => {
-            let _ = storage.require_rollback(transaction_id, timestamp);
             let _ = storage.mark_failed(transaction_id, timestamp);
             return Err(error).context("cannot inspect active plan before rollback");
         }
     };
 
-    let _ = storage.require_rollback(transaction_id, timestamp);
     if current.eq_ignore_ascii_case(original_guid) {
         record_power_operation(
             storage,
@@ -1047,6 +1050,50 @@ fn rollback_power_plan(
         }));
     }
 
+    // Re-check immediately before issuing powercfg /setactive.
+    let immediately_before_restore = match current_active_plan() {
+        Ok(value) => value,
+        Err(error) => {
+            storage.mark_failed(transaction_id, timestamp)?;
+            return Err(error).context("cannot re-check active plan immediately before rollback");
+        }
+    };
+    if immediately_before_restore.eq_ignore_ascii_case(original_guid) {
+        record_power_operation(
+            storage,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            Some(json!(original_guid)),
+            "restored_verified",
+            timestamp,
+        )?;
+        storage.mark_rolled_back(transaction_id, timestamp)?;
+        return Ok(json!({
+            "attempted": false,
+            "restored": true,
+            "reason": "original plan was restored independently before WinOpt rollback",
+        }));
+    }
+    if !immediately_before_restore.eq_ignore_ascii_case(candidate_guid) {
+        record_power_operation(
+            storage,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            Some(json!(immediately_before_restore)),
+            "restore_conflict",
+            timestamp,
+        )?;
+        storage.mark_failed(transaction_id, timestamp)?;
+        return Ok(json!({
+            "attempted": false,
+            "restored": false,
+            "reason": "active plan changed independently immediately before rollback; refusing to overwrite it",
+            "observed_power_plan": immediately_before_restore,
+        }));
+    }
+
     let command_error = set_active(original_guid)
         .err()
         .map(|error| error.to_string());
@@ -1074,7 +1121,9 @@ fn rollback_power_plan(
         storage.mark_failed(transaction_id, timestamp)?;
     }
     Ok(json!({
-        "attempted":true,"restored":restored,"verified":restored,
+        "attempted":true,
+        "restored":restored,
+        "verified":restored,
         "observed_power_plan":final_active,
         "restore_command_error":command_error,
     }))

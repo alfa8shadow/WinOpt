@@ -3,12 +3,16 @@ mod experiment;
 use anyhow::{Context, Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, path::PathBuf};
+#[cfg(windows)]
+use std::process::Command;
 use sysinfo::{ProcessesToUpdate, System};
 use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat, parse_presentmon_file};
 use winopt_gpu::probe as probe_gpu;
 use winopt_hardware::HardwareReport;
 use winopt_knowledge::built_in_knowledge;
-use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
+use winopt_optimizer::{
+    AdaptiveHardwareContext, AutomaticSafetyPolicy, OptimizationCandidate, assess_automatic,
+};
 use winopt_osinfo::OsReport;
 use winopt_power::{get_state, set_active};
 use winopt_profiles::{built_in_profiles, load_profile};
@@ -336,7 +340,7 @@ fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
     let hardware = HardwareReport::detect();
     const GIB: u64 = 1024 * 1024 * 1024;
     let memory_gib = hardware.memory.total_bytes.div_ceil(GIB);
-    let ac_power = None;
+    let ac_power = detect_ac_power_status();
     Ok(AdaptiveHardwareContext {
         cpu_vendor: hardware.cpu.vendor,
         logical_processors: hardware.cpu.logical_processors,
@@ -350,24 +354,206 @@ fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
     })
 }
 
-fn automatic_status(args: &[String]) -> Result<()> {
-    let policy = option_text(args, "--policy")
-        .map(|value| match value.as_str() {
-            "conservative" => AutomaticSafetyPolicy::Conservative,
-            "low-risk" => AutomaticSafetyPolicy::LowRisk,
-            "balanced" => AutomaticSafetyPolicy::Balanced,
-            _ => AutomaticSafetyPolicy::Conservative,
+fn detect_ac_power_status() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        const SCRIPT: &str = r#"
+$batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
+if ($batteries.Count -eq 0) {
+    'AC'
+} elseif (@($batteries | Where-Object { [int]$_.BatteryStatus -eq 1 }).Count -gt 0) {
+    'BATTERY'
+} elseif (@($batteries | Where-Object { [int]$_.BatteryStatus -in @(2, 6, 7, 8, 9) }).Count -gt 0) {
+    'AC'
+} else {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $status = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()
+        switch ($status) {
+            'Online' { 'AC' }
+            'Offline' { 'BATTERY' }
+            default { 'UNKNOWN' }
+        }
+    } catch {
+        'UNKNOWN'
+    }
+}
+"#;
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let status = String::from_utf8_lossy(&output.stdout);
+        parse_ac_power_status(&status)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn parse_ac_power_status(status: &str) -> Option<bool> {
+    match status.trim().to_ascii_uppercase().as_str() {
+        "AC" | "ONLINE" => Some(true),
+        "BATTERY" | "OFFLINE" => Some(false),
+        _ => None,
+    }
+}
+
+fn power_plan_candidates(
+    state: &winopt_power::PowerPlanState,
+    context: &AdaptiveHardwareContext,
+) -> Vec<OptimizationCandidate> {
+    let Some(active_guid) = state.active_guid.as_deref() else {
+        return Vec::new();
+    };
+    state
+        .plans
+        .iter()
+        .filter(|plan| !plan.guid.eq_ignore_ascii_case(active_guid))
+        .map(|plan| {
+            let mut candidate = winopt_optimizer::power_plan_candidate(active_guid);
+            candidate.id = format!(
+                "adaptive-power-plan-{}",
+                plan.guid.replace('-', "").to_ascii_lowercase()
+            );
+            candidate.description = format!(
+                "Measure installed Windows power plan '{}' against the currently active plan using repeated PresentMon A/B captures.",
+                plan.name
+            );
+            candidate.proposed_value = plan.guid.clone();
+            candidate.evidence = vec![
+                format!(
+                    "Installed power plan discovered by powercfg: {} ({})",
+                    plan.name, plan.guid
+                ),
+                format!("AC power state: {:?}", context.ac_power),
+                format!("CPU vendor: {}", context.cpu_vendor),
+                format!("Logical processors: {}", context.logical_processors),
+                format!("Memory: {} GiB", context.memory_gib),
+                format!("GPU vendor: {}", context.gpu_vendor),
+            ];
+            candidate.expected_impact =
+                "Unknown until repeated, counterbalanced measurements pass the smoothness guardrails."
+                    .to_owned();
+            candidate.possible_regressions = vec![
+                "Higher power consumption or fan noise".to_owned(),
+                "Lower sustained clocks or reduced 1% lows".to_owned(),
+                "Workload-specific frame-time regressions".to_owned(),
+            ];
+            candidate.restart_required = false;
+            candidate.rollback_supported = true;
+            candidate
         })
-        .unwrap_or(AutomaticSafetyPolicy::Conservative);
+        .collect()
+}
+
+fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
+    match policy {
+        AutomaticSafetyPolicy::Conservative => 1,
+        AutomaticSafetyPolicy::LowRisk => 2,
+        AutomaticSafetyPolicy::Balanced => 4,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AutomaticCandidateScore {
+    guid: String,
+    name: String,
+    average_fps_lower_95: f64,
+    one_percent_low_lower_95: f64,
+    p95_frametime_upper_95: f64,
+    p99_frametime_upper_95: f64,
+    frametime_variance_upper_95: f64,
+}
+
+fn automatic_candidate_score(
+    report: &serde_json::Value,
+    guid: &str,
+    name: &str,
+) -> Option<AutomaticCandidateScore> {
+    let decision = report
+        .get("decision")?
+        .get("decision")?
+        .as_str()?;
+    if decision != "Keep" {
+        return None;
+    }
+    let statistics = report.get("decision")?.get("statistics")?;
+    let average_fps_lower_95 = statistics
+        .get("average_fps_delta")?
+        .get("lower_95")?
+        .as_f64()?;
+    let one_percent_low_lower_95 = statistics
+        .get("low_fps_delta")?
+        .get("lower_95")?
+        .as_f64()?;
+    let p95_frametime_upper_95 = statistics
+        .get("p95_frametime_delta")?
+        .get("upper_95")?
+        .as_f64()?;
+    let p99_frametime_upper_95 = statistics
+        .get("p99_frametime_delta")?
+        .get("upper_95")?
+        .as_f64()?;
+    let frametime_variance_upper_95 = statistics
+        .get("frametime_variance_delta")?
+        .get("upper_95")?
+        .as_f64()?;
+
+    let values = [
+        average_fps_lower_95,
+        one_percent_low_lower_95,
+        p95_frametime_upper_95,
+        p99_frametime_upper_95,
+        frametime_variance_upper_95,
+    ];
+    if values.iter().any(|value| !value.is_finite())
+        || average_fps_lower_95 <= 1.0
+        || one_percent_low_lower_95 <= 0.5
+        || p95_frametime_upper_95 > 2.0
+        || p99_frametime_upper_95 > 2.0
+        || frametime_variance_upper_95 > 5.0
+    {
+        return None;
+    }
+
+    Some(AutomaticCandidateScore {
+        guid: guid.to_owned(),
+        name: name.to_owned(),
+        average_fps_lower_95,
+        one_percent_low_lower_95,
+        p95_frametime_upper_95,
+        p99_frametime_upper_95,
+        frametime_variance_upper_95,
+    })
+}
+
+fn automatic_status(args: &[String]) -> Result<()> {
+    let policy = match option_text(args, "--policy").as_deref() {
+        Some("conservative") => AutomaticSafetyPolicy::Conservative,
+        Some("low-risk") => AutomaticSafetyPolicy::LowRisk,
+        Some("balanced") | None => AutomaticSafetyPolicy::Balanced,
+        Some(other) => bail!("unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"),
+    };
     let enabled = args.iter().any(|argument| argument == "--enabled");
     let context = automatic_hardware_context()?;
-    let state = get_state().ok();
-    let active = state
-        .and_then(|state| state.active_guid)
-        .unwrap_or_else(|| "unknown".to_owned());
-    let candidates = winopt_optimizer::adaptive_candidates(&context, &active, &[]);
+    let state = get_state().context("failed to inspect installed power plans")?;
+    let candidates = power_plan_candidates(&state, &context);
     let assessment = assess_automatic(enabled, policy, &candidates, &[]);
-    println!("{}", serde_json::to_string_pretty(&assessment)?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ac_power": context.ac_power,
+            "active_power_plan": state.active_guid,
+            "installed_power_plan_candidates": candidates,
+            "assessment": assessment,
+            "note": "The automatic benchmark mode requires verified AC power, PresentMon, and an explicitly approved workload."
+        }))?
+    );
     Ok(())
 }
 
@@ -378,40 +564,410 @@ fn automatic_run(args: &[String]) -> Result<()> {
     if !args.iter().any(|argument| argument == "--approved") {
         bail!("automatic optimization requires --approved");
     }
+
     let context = automatic_hardware_context()?;
-    let state = get_state().ok();
-    let active = state
-        .and_then(|state| state.active_guid)
-        .unwrap_or_else(|| "unknown".to_owned());
-    let candidates = winopt_optimizer::adaptive_candidates(&context, &active, &[]);
-    let policy = option_text(args, "--policy")
-        .map(|value| match value.as_str() {
-            "low-risk" => AutomaticSafetyPolicy::LowRisk,
-            "balanced" => AutomaticSafetyPolicy::Balanced,
-            _ => AutomaticSafetyPolicy::Conservative,
+    if context.ac_power != Some(true) {
+        bail!(
+            "automatic power-plan benchmarking requires verified AC power; connect the computer to AC and retry"
+        );
+    }
+
+    let state = get_state().context("failed to inspect installed power plans")?;
+    let original_guid = state
+        .active_guid
+        .clone()
+        .context("powercfg did not report an active power plan")?;
+    let original_name = state
+        .plans
+        .iter()
+        .find(|plan| plan.guid.eq_ignore_ascii_case(&original_guid))
+        .map(|plan| plan.name.clone())
+        .unwrap_or_else(|| "Unknown".to_owned());
+    let candidates = power_plan_candidates(&state, &context);
+    if candidates.is_empty() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "status": "no_candidate_power_plans",
+                "original_power_plan": {"guid": original_guid, "name": original_name},
+                "applied_settings": [],
+                "reason": "No other installed Windows power plans are available to measure."
+            }))?
+        );
+        return Ok(());
+    }
+
+    let policy = match option_text(args, "--policy").as_deref() {
+        Some("conservative") => AutomaticSafetyPolicy::Conservative,
+        Some("low-risk") => AutomaticSafetyPolicy::LowRisk,
+        Some("balanced") | None => AutomaticSafetyPolicy::Balanced,
+        Some(other) => bail!("unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"),
+    };
+    let policy_limit = automatic_policy_limit(policy);
+    let requested_limit = option_text(args, "--max-candidates")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .context("--max-candidates must be an integer")
         })
-        .unwrap_or(AutomaticSafetyPolicy::Conservative);
+        .transpose()?;
+    if requested_limit.is_some_and(|limit| !(1..=8).contains(&limit)) {
+        bail!("--max-candidates must be between 1 and 8");
+    }
+    let candidate_limit = requested_limit.unwrap_or(policy_limit).min(policy_limit);
+
+    let presentmon = option_value(args, "--presentmon")
+        .context("--automatic-run requires --presentmon <PresentMon.exe>")?;
+    if !presentmon.is_file() {
+        bail!("PresentMon executable was not found: {}", presentmon.display());
+    }
+    let process_name = option_text(args, "--process-name")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let process_id = option_text(args, "--process-id");
+    if process_name.is_some() == process_id.is_some() {
+        bail!("specify exactly one of --process-name or --process-id for automatic benchmarking");
+    }
+    if let Some(pid) = process_id.as_deref() {
+        let parsed = pid.parse::<u32>().context("--process-id must be a positive integer")?;
+        if parsed == 0 {
+            bail!("--process-id must be a positive integer");
+        }
+    }
+
+    let database = option_value(args, "--database")
+        .context("--automatic-run requires --database <file>")?;
+    let capture_dir = option_value(args, "--capture-dir")
+        .unwrap_or_else(|| PathBuf::from("winopt-captures"));
     let assessment = assess_automatic(true, policy, &candidates, &[]);
+    let selected_candidates: Vec<_> = candidates.into_iter().take(candidate_limit).collect();
+    let mut results = Vec::with_capacity(selected_candidates.len());
+    let mut scores = Vec::new();
+
+    for candidate in &selected_candidates {
+        let plan = state
+            .plans
+            .iter()
+            .find(|plan| plan.guid.eq_ignore_ascii_case(&candidate.proposed_value))
+            .context("candidate power plan disappeared from the captured power-plan inventory")?;
+        let candidate_capture_dir = capture_dir
+            .join("automatic")
+            .join(plan.guid.replace('-', "").to_ascii_lowercase());
+
+        let mut experiment_args = vec![
+            "--presentmon".to_owned(),
+            presentmon.display().to_string(),
+            "--candidate-power-plan".to_owned(),
+            plan.guid.clone(),
+            "--approved".to_owned(),
+            "--database".to_owned(),
+            database.display().to_string(),
+            "--capture-dir".to_owned(),
+            candidate_capture_dir.display().to_string(),
+        ];
+        if let Some(name) = &process_name {
+            experiment_args.extend(["--process-name".to_owned(), name.clone()]);
+        } else if let Some(pid) = &process_id {
+            experiment_args.extend(["--process-id".to_owned(), pid.clone()]);
+        }
+        for option_name in ["--timed", "--repetitions", "--settle-seconds"] {
+            if let Some(value) = option_text(args, option_name) {
+                experiment_args.extend([option_name.to_owned(), value]);
+            }
+        }
+
+        match experiment::run_report(&experiment_args) {
+            Ok(report) => {
+                let decision = report
+                    .get("decision")
+                    .and_then(|value| value.get("decision"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Unknown");
+                let score = automatic_candidate_score(&report, &plan.guid, &plan.name);
+
+                if decision == "Keep" {
+                    let transaction_id = report
+                        .get("transaction_id")
+                        .and_then(serde_json::Value::as_str)
+                        .context("kept experiment did not return its reversible transaction ID")?;
+                    let restore_args = vec![
+                        transaction_id.to_owned(),
+                        "--approved".to_owned(),
+                        "--database".to_owned(),
+                        database.display().to_string(),
+                    ];
+                    match power_restore_report(&restore_args) {
+                        Ok(restore)
+                            if restore.get("restored").and_then(serde_json::Value::as_bool)
+                                == Some(true) => {}
+                        Ok(restore) => {
+                            let active = get_state()
+                                .context("could not inspect active plan after failed candidate restore")?
+                                .active_guid
+                                .unwrap_or_default();
+                            bail!(
+                                "restore transaction for '{}' did not confirm restoration (report: {}); observed active plan {}. The automatic sweep has stopped.",
+                                plan.name,
+                                restore,
+                                active
+                            );
+                        }
+                        Err(error) => {
+                            let active = get_state()
+                                .context("could not inspect active plan after candidate restore error")?
+                                .active_guid
+                                .unwrap_or_default();
+                            bail!(
+                                "restore transaction for '{}' failed: {error}; observed active plan {}. The automatic sweep has stopped even if the original plan appears active; inspect transaction history before continuing.",
+                                plan.name,
+                                active
+                            );
+                        }
+                    }
+                }
+
+                let active = get_state()
+                    .context("could not verify the power plan after an automatic candidate experiment")?
+                    .active_guid
+                    .context("powercfg did not report an active plan after the experiment")?;
+                if !active.eq_ignore_ascii_case(&original_guid) {
+                    bail!(
+                        "candidate '{}' did not return to the original power plan; observed {}. No further automatic changes will be made.",
+                        plan.name,
+                        active
+                    );
+                }
+                if detect_ac_power_status() != Some(true) {
+                    bail!(
+                        "AC power was lost or could not be verified after testing '{}'; the original power plan is active, so the automatic sweep has stopped.",
+                        plan.name
+                    );
+                }
+
+                if let Some(score) = &score {
+                    scores.push(score.clone());
+                }
+                results.push(serde_json::json!({
+                    "candidate": {"name": plan.name, "guid": plan.guid},
+                    "decision": decision,
+                    "metrics": score.as_ref().map(|score| serde_json::json!({
+                        "average_fps_lower_95_percent": score.average_fps_lower_95,
+                        "one_percent_low_lower_95_percent": score.one_percent_low_lower_95,
+                        "p95_frametime_upper_95_percent": score.p95_frametime_upper_95,
+                        "p99_frametime_upper_95_percent": score.p99_frametime_upper_95,
+                        "frametime_variance_upper_95_percent": score.frametime_variance_upper_95,
+                    })),
+                    "restored_to_original": true,
+                    "experiment": report,
+                }));
+            }
+            Err(error) => {
+                let active = get_state()
+                    .context("could not inspect the active power plan after an experiment error")?
+                    .active_guid
+                    .unwrap_or_default();
+                if !active.eq_ignore_ascii_case(&original_guid) {
+                    bail!(
+                        "candidate experiment for '{}' failed ({error}) and the active plan is now {}; refusing to overwrite an independent or incompletely restored change",
+                        plan.name,
+                        active
+                    );
+                }
+                bail!(
+                    "candidate experiment for '{}' failed ({error}); the original plan is active, but the automatic sweep has stopped rather than moving to another candidate",
+                    plan.name
+                );
+            }
+        }
+    }
+
+    if detect_ac_power_status() != Some(true) {
+        bail!(
+            "AC power was lost or could not be verified after candidate testing; the original power plan remains active and no candidate will be applied"
+        );
+    }
+
+    scores.sort_by(|left, right| {
+        right
+            .average_fps_lower_95
+            .total_cmp(&left.average_fps_lower_95)
+            .then_with(|| right.one_percent_low_lower_95.total_cmp(&left.one_percent_low_lower_95))
+            .then_with(|| left.p99_frametime_upper_95.total_cmp(&right.p99_frametime_upper_95))
+    });
+    let selected = scores.first().cloned();
+    let final_apply = if let Some(best) = &selected {
+        if detect_ac_power_status() != Some(true) {
+            bail!("AC power was lost or could not be verified immediately before applying the measured winner");
+        }
+        let active_before_apply = current_active_plan()?;
+        if !active_before_apply.eq_ignore_ascii_case(&original_guid) {
+            bail!(
+                "active power plan changed independently to {}; the automatic winner will not be applied",
+                active_before_apply
+            );
+        }
+        let apply_args = vec![
+            best.guid.clone(),
+            "--approved".to_owned(),
+            "--expected-current".to_owned(),
+            original_guid.clone(),
+            "--database".to_owned(),
+            database.display().to_string(),
+        ];
+        Some(power_set_report(&apply_args)?)
+    } else {
+        None
+    };
+
+    let final_active = get_state()
+        .context("could not verify final active power plan after automatic selection")?
+        .active_guid
+        .context("powercfg did not report a final active power plan")?;
+    if let Some(best) = &selected {
+        if !final_active.eq_ignore_ascii_case(&best.guid) {
+            bail!(
+                "best measured candidate was not left active; expected {}, observed {}",
+                best.guid,
+                final_active
+            );
+        }
+    } else if !final_active.eq_ignore_ascii_case(&original_guid) {
+        bail!(
+            "no candidate passed the smoothness guardrails, but the original plan was not active: {}",
+            final_active
+        );
+    }
+
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "status": "inconclusive-no-measured-change",
+            "status": if selected.is_some() { "best_candidate_applied" } else { "no_candidate_passed_guardrails" },
+            "policy": format!("{policy:?}"),
+            "ac_power_verified": context.ac_power,
+            "original_power_plan": {"guid": original_guid, "name": original_name},
+            "candidate_limit": candidate_limit,
+            "tested_candidates": results,
+            "selected_candidate": selected.as_ref().map(|best| serde_json::json!({
+                "name": best.name,
+                "guid": best.guid,
+                "average_fps_lower_95_percent": best.average_fps_lower_95,
+                "one_percent_low_lower_95_percent": best.one_percent_low_lower_95,
+                "p95_frametime_upper_95_percent": best.p95_frametime_upper_95,
+                "p99_frametime_upper_95_percent": best.p99_frametime_upper_95,
+                "frametime_variance_upper_95_percent": best.frametime_variance_upper_95,
+            })),
+            "final_power_plan": {"guid": final_active},
+            "apply_transaction": final_apply,
             "assessment": assessment,
-            "applied_settings": [],
-            "reason": "No real baseline/changed benchmark data was supplied; no automatic setting was changed.",
+            "selection_rule": "Keep only measured improvements with positive average FPS and 1% low confidence bounds while p95/p99 frame times and frame-time variance remain within guardrails."
         }))?
     );
     Ok(())
 }
 
 fn candidate_list() -> Result<()> {
-    let state = get_state().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let active = state.active_guid.unwrap_or_else(|| "unknown".to_owned());
-    let candidates = vec![winopt_optimizer::power_plan_candidate(&active)];
-    println!("{}", serde_json::to_string_pretty(&candidates)?);
+    let context = automatic_hardware_context()?;
+    let state = get_state().context("failed to inspect installed power plans")?;
+    let candidates = power_plan_candidates(&state, &context);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ac_power": context.ac_power,
+            "active_power_plan": state.active_guid,
+            "candidates": candidates,
+        }))?
+    );
     Ok(())
 }
 
+#[cfg(test)]
+mod automatic_tests {
+    use super::*;
+
+    #[test]
+    fn ac_power_parser_does_not_treat_unknown_as_online() {
+        assert_eq!(parse_ac_power_status("AC"), Some(true));
+        assert_eq!(parse_ac_power_status("OFFLINE"), Some(false));
+        assert_eq!(parse_ac_power_status("unknown"), None);
+    }
+
+    #[test]
+    fn candidate_limit_is_capped_by_the_selected_safety_policy() {
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Conservative), 1);
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::LowRisk), 2);
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Balanced), 4);
+    }
+
+    #[test]
+    fn automatic_selection_requires_every_smoothness_metric_to_pass() {
+        let report = serde_json::json!({
+            "decision": {
+                "decision": "Keep",
+                "statistics": {
+                    "average_fps_delta": {"lower_95": 1.4},
+                    "low_fps_delta": {"lower_95": 0.8},
+                    "p95_frametime_delta": {"upper_95": 1.2},
+                    "p99_frametime_delta": {"upper_95": 1.8},
+                    "frametime_variance_delta": {"upper_95": 4.0}
+                }
+            }
+        });
+        assert!(automatic_candidate_score(&report, "guid", "Balanced").is_some());
+
+        let mut regression = report.clone();
+        regression["decision"]["statistics"]["p99_frametime_delta"]["upper_95"] =
+            serde_json::json!(2.1);
+        assert!(automatic_candidate_score(&regression, "guid", "Balanced").is_none());
+    }
+
+    #[test]
+    fn standard_balanced_power_plan_is_tested_first_when_available() {
+        const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+        const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        let state = winopt_power::PowerPlanState {
+            active_guid: Some(HIGH_PERFORMANCE.to_owned()),
+            plans: vec![
+                winopt_power::PowerPlan {
+                    guid: HIGH_PERFORMANCE.to_owned(),
+                    name: "High performance".to_owned(),
+                    active: true,
+                },
+                winopt_power::PowerPlan {
+                    guid: "a1841308-3541-4fab-bc81-f71556f20b4a".to_owned(),
+                    name: "Power saver".to_owned(),
+                    active: false,
+                },
+                winopt_power::PowerPlan {
+                    guid: BALANCED.to_owned(),
+                    name: "Balanced".to_owned(),
+                    active: false,
+                },
+            ],
+        };
+        let context = AdaptiveHardwareContext {
+            cpu_vendor: "GenuineIntel".to_owned(),
+            logical_processors: 8,
+            physical_cores: Some(4),
+            memory_gib: 16,
+            gpu_vendor: "NVIDIA".to_owned(),
+            ac_power: Some(true),
+        };
+
+        let candidates = power_plan_candidates(&state, &context);
+        assert_eq!(
+            candidates.first().map(|candidate| candidate.proposed_value.as_str()),
+            Some(BALANCED)
+        );
+    }
+
+    #[test]
+    fn inconclusive_candidates_are_never_selected() {
+        let report = serde_json::json!({
+            "decision": {"decision": "Inconclusive", "statistics": {}}
+        });
+        assert!(automatic_candidate_score(&report, "guid", "Candidate").is_none());
+    }
+}
 fn registry_status(args: &[String]) -> Result<()> {
     let hive = args
         .first()
@@ -705,6 +1261,7 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
         .first()
         .context("usage: winopt-diag --power-set <GUID> --approved --database <file>")?;
     let approved = args.iter().any(|argument| argument == "--approved");
+    let expected_current = option_text(args, "--expected-current");
     let database = option_value(args, "--database")
         .context("--power-set requires --database <existing-or-new-database>")?;
     if !approved {
@@ -722,6 +1279,15 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
     let original = state
         .active_guid
         .context("powercfg did not report an active power plan")?;
+    if let Some(expected) = expected_current.as_deref() {
+        if !original.eq_ignore_ascii_case(expected) {
+            bail!(
+                "active power plan changed before the approved operation; expected {}, observed {}. No setting was changed.",
+                expected,
+                original
+            );
+        }
+    }
     if original.eq_ignore_ascii_case(target) {
         return Ok(serde_json::json!({
             "changed": false,
@@ -749,6 +1315,17 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
         }],
         now,
     )?;
+
+    // Re-check immediately before the OS write, after the transaction snapshot.
+    let before_apply = current_active_plan()?;
+    if !before_apply.eq_ignore_ascii_case(&original) {
+        storage.mark_failed(&transaction_id, unix_ms()?)?;
+        bail!(
+            "active power plan changed while preparing the transaction; expected {}, observed {}. WinOpt did not overwrite the new choice.",
+            original,
+            before_apply
+        );
+    }
 
     match set_active(target) {
         Ok(()) => {
@@ -780,6 +1357,20 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
                     recorded_at_unix_ms: unix_ms()?,
                 },
             )?;
+
+            let immediately_before_commit = current_active_plan()?;
+            if !immediately_before_commit.eq_ignore_ascii_case(target) {
+                rollback_power_plan(
+                    &mut storage,
+                    &transaction_id,
+                    &original_value,
+                    &proposed_value,
+                )?;
+                bail!(
+                    "active power plan changed before commit to {}; the concurrent change was not overwritten",
+                    immediately_before_commit
+                );
+            }
             storage.mark_verified(&transaction_id, unix_ms()?)?;
             storage.commit(&transaction_id, unix_ms()?)?;
             Ok(serde_json::json!({
@@ -792,7 +1383,6 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
             }))
         }
         Err(error) => {
-            storage.require_rollback(&transaction_id, unix_ms()?)?;
             storage.record_setting_operation(
                 &transaction_id,
                 winopt_storage::SettingOperationInput {
@@ -804,15 +1394,13 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
                     recorded_at_unix_ms: unix_ms()?,
                 },
             )?;
-            let restore_result = set_active(&original);
-            if restore_result.is_ok() {
-                storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
-            } else {
-                storage.mark_failed(&transaction_id, unix_ms()?)?;
-            }
-            Err(anyhow::anyhow!(
-                "failed to set power plan: {error}; restore result: {restore_result:?}"
-            ))
+            rollback_power_plan(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+            )?;
+            Err(anyhow::anyhow!("failed to set power plan: {error}"))
         }
     }
 }
@@ -843,68 +1431,30 @@ fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
         .iter()
         .find(|operation| operation.setting_id == "power.active_scheme")
         .context("transaction does not contain a power.active_scheme operation")?;
-    let original = operation
-        .original_value
-        .as_str()
-        .context("stored power plan GUID is not a JSON string")?;
-    let proposed = operation
-        .proposed_value
-        .as_str()
-        .context("stored proposed power plan GUID is not a JSON string")?;
-    let current = get_state()
-        .map_err(|error| anyhow::anyhow!("failed to inspect active power plan: {error}"))?
-        .active_guid
-        .context("powercfg did not report an active power plan")?;
-    if !current.eq_ignore_ascii_case(proposed) {
-        bail!("active power plan changed since this transaction; refusing to overwrite it");
-    }
-    let timestamp = unix_ms()?;
-    storage.require_rollback(transaction_id, timestamp)?;
-    let original_value = serde_json::json!(original);
+    let original_value = operation.original_value.clone();
     let proposed_value = operation.proposed_value.clone();
-    if let Err(error) = set_active(original) {
-        let observed = get_state()
-            .ok()
-            .and_then(|state| state.active_guid)
-            .map(serde_json::Value::String);
-        let mut persistence_errors = Vec::new();
-        if let Err(record_error) = storage.record_setting_operation(
-            &record.intent.transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: "power.active_scheme",
-                original_value: &original_value,
-                proposed_value: &proposed_value,
-                applied_value: observed.as_ref(),
-                status: "rollback_failed",
-                recorded_at_unix_ms: timestamp,
-            },
-        ) {
-            persistence_errors.push(format!("could not record rollback failure: {record_error}"));
-        }
-        if let Err(state_error) = storage.mark_failed(transaction_id, timestamp) {
-            persistence_errors.push(format!("could not mark transaction failed: {state_error}"));
-        }
+    let original = original_value
+        .as_str()
+        .context("stored power plan GUID is not a JSON string")?
+        .to_owned();
+
+    // The rollback helper refuses to overwrite a third-party power-plan change.
+    // It also handles the case where the original plan has already been restored.
+    rollback_power_plan(
+        &mut storage,
+        transaction_id,
+        &original_value,
+        &proposed_value,
+    )?;
+    let final_active = current_active_plan()?;
+    if !final_active.eq_ignore_ascii_case(&original) {
         bail!(
-            "failed to restore power plan: {error}{}",
-            if persistence_errors.is_empty() {
-                String::new()
-            } else {
-                format!("; persistence errors: {}", persistence_errors.join("; "))
-            }
+            "power-plan restoration did not verify; expected {}, observed {}",
+            original,
+            final_active
         );
     }
-    storage.record_setting_operation(
-        &record.intent.transaction_id,
-        winopt_storage::SettingOperationInput {
-            setting_id: "power.active_scheme",
-            original_value: &original_value,
-            proposed_value: &proposed_value,
-            applied_value: Some(&original_value),
-            status: "restored_verified",
-            recorded_at_unix_ms: timestamp,
-        },
-    )?;
-    storage.mark_rolled_back(transaction_id, timestamp)?;
+
     Ok(serde_json::json!({
         "restored": true,
         "transaction_id": transaction_id,
@@ -938,69 +1488,102 @@ fn rollback_power_plan(
     original_value: &serde_json::Value,
     proposed_value: &serde_json::Value,
 ) -> Result<()> {
-    let mut persistence_errors = Vec::new();
-    let timestamp = unix_ms()?;
-    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
-        persistence_errors.push(format!("could not record rollback requirement: {error}"));
-    }
-
     let original = original_value
         .as_str()
         .context("stored original power plan GUID is invalid")?;
-    let restore_result = set_active(original);
-    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
-    let observed = get_state()
-        .ok()
-        .and_then(|state| state.active_guid)
-        .map(serde_json::Value::String);
-    let status = if restore_error.is_some() {
-        "rollback_failed"
+    let proposed = proposed_value
+        .as_str()
+        .context("stored proposed power plan GUID is invalid")?;
+    let timestamp = unix_ms()?;
+    storage.require_rollback(transaction_id, timestamp)?;
+
+    // Never overwrite a plan selected independently during an experiment.
+    let before_restore = current_active_plan()?;
+    if !before_restore.eq_ignore_ascii_case(original)
+        && !before_restore.eq_ignore_ascii_case(proposed)
+    {
+        storage.record_setting_operation(
+            transaction_id,
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value,
+                proposed_value,
+                applied_value: Some(&serde_json::json!(before_restore)),
+                status: "restore_conflict",
+                recorded_at_unix_ms: timestamp,
+            },
+        )?;
+        storage.mark_failed(transaction_id, timestamp)?;
+        bail!(
+            "active power plan changed independently to {}; refusing to overwrite it during rollback",
+            before_restore
+        );
+    }
+
+    let mut command_error = None;
+    if before_restore.eq_ignore_ascii_case(proposed) {
+        // Minimize the race window between checking the active scheme and writing.
+        let immediately_before_restore = current_active_plan()?;
+        if !immediately_before_restore.eq_ignore_ascii_case(original)
+            && !immediately_before_restore.eq_ignore_ascii_case(proposed)
+        {
+            storage.record_setting_operation(
+                transaction_id,
+                winopt_storage::SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value,
+                    proposed_value,
+                    applied_value: Some(&serde_json::json!(immediately_before_restore)),
+                    status: "restore_conflict",
+                    recorded_at_unix_ms: timestamp,
+                },
+            )?;
+            storage.mark_failed(transaction_id, timestamp)?;
+            bail!(
+                "active power plan changed independently to {} immediately before rollback; refusing to overwrite it",
+                immediately_before_restore
+            );
+        }
+        if immediately_before_restore.eq_ignore_ascii_case(proposed) {
+            command_error = set_active(original).err().map(|error| error.to_string());
+        }
+    }
+
+    let observed = current_active_plan().ok();
+    let restored = observed
+        .as_deref()
+        .is_some_and(|active| active.eq_ignore_ascii_case(original));
+    let status = if restored {
+        "restored_verified"
     } else {
-        "rollback_applied"
+        "rollback_failed"
     };
-    if let Err(error) = storage.record_setting_operation(
+    let applied_value = observed.clone().map(serde_json::Value::String);
+    storage.record_setting_operation(
         transaction_id,
         winopt_storage::SettingOperationInput {
             setting_id: "power.active_scheme",
             original_value,
             proposed_value,
-            applied_value: observed.as_ref(),
+            applied_value: applied_value.as_ref(),
             status,
-            recorded_at_unix_ms: timestamp,
+            recorded_at_unix_ms: unix_ms()?,
         },
-    ) {
-        persistence_errors.push(format!("could not record rollback result: {error}"));
-    }
+    )?;
 
-    let state_result = if restore_error.is_some() {
-        storage.mark_failed(transaction_id, timestamp)
+    if restored {
+        storage.mark_rolled_back(transaction_id, unix_ms()?)?;
+        Ok(())
     } else {
-        storage.mark_rolled_back(transaction_id, timestamp)
-    };
-    if let Err(error) = state_result {
-        persistence_errors.push(format!("could not record final transaction state: {error}"));
-    }
-
-    if let Some(error) = restore_error {
+        storage.mark_failed(transaction_id, unix_ms()?)?;
         bail!(
-            "power-plan restoration failed: {error}{}",
-            if persistence_errors.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "; transaction persistence errors: {}",
-                    persistence_errors.join("; ")
-                )
-            }
-        );
+            "power-plan restoration failed{}; observed active plan {:?}",
+            command_error
+                .map(|error| format!(": {error}"))
+                .unwrap_or_default(),
+            observed
+        )
     }
-    if !persistence_errors.is_empty() {
-        bail!(
-            "power plan was restored, but transaction persistence failed: {}",
-            persistence_errors.join("; ")
-        );
-    }
-    Ok(())
 }
 
 fn unix_ms() -> Result<u64> {
@@ -1038,7 +1621,12 @@ fn usage() -> &'static str {
   winopt-diag --presentmon-status [--executable <PresentMon.exe>]
   winopt-diag --knowledge           List public optimization knowledge entries
   winopt-diag --automatic-status [--enabled] [--policy conservative|low-risk|balanced]
-  winopt-diag --automatic-run --enabled --approved [--policy conservative|low-risk|balanced]
+  winopt-diag --automatic-run --enabled --approved --presentmon <PresentMon.exe>
+                                    (--process-name <game.exe>|--process-id <pid>)
+                                    --database <file> [--policy conservative|low-risk|balanced]
+                                    [--max-candidates <1..8>] [--timed <seconds>]
+                                    [--repetitions <3..10>] [--settle-seconds <1..120>]
+                                    [--capture-dir <directory>]
   winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
                                     --candidate-power-plan <GUID> [--timed <seconds>] [--repetitions <3..10>]
                                     [--settle-seconds <1..120>] [--capture-dir <directory>]

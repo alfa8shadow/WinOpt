@@ -102,6 +102,34 @@ Only a statistically supported improvement that passes the smoothness checks
 can be kept. Inconclusive or regressive results trigger a guarded restore
 attempt; an independent power-plan change is never overwritten.
 
+## Automatic measured power-plan sweep
+
+The CLI can test the existing power schemes returned by powercfg and
+select a measured winner:
+
+```powershell
+cargo run -p winopt-diag -- --automatic-run --enabled --approved `
+  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --process-name game.exe --database .\winopt.db `
+  --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
+```
+
+Run elevated and on verified AC power. The sweep captures one baseline/A/A
+calibration, performs paired A/B captures for each selected power-plan
+candidate and restores the original scheme between tests. A winning scheme is
+applied only after every candidate has been measured, with a new reversible
+transaction. The final choice must pass the same confidence and smoothness
+criteria used by the individual experiment: average FPS and 1% lows must
+improve, while p95/p99 frame time and frame-time variance remain within bounds.
+
+--policy conservative|low-risk|balanced limits the number of schemes
+examined to one, two or four respectively. --max-candidates can lower that
+cap. WinOpt stops rather than continuing if the AC state becomes unknown, a
+user/other process changes the active plan, an experiment fails or a restore
+cannot be confirmed. At present this automatic workflow applies only to
+existing Windows power schemes; other Windows settings remain explicit,
+individually measured operations.
+
 ## Data and safety model
 
 - Benchmark files and SQLite transaction data remain local by default.

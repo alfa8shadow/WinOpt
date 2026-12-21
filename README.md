@@ -12,8 +12,8 @@ explain candidates, require explicit approval and preserve exact rollback state.
 
 The project has working power-plan and documented registry transaction
 backends, SQLite history, external PresentMon capture support and a native
-egui interface. Privileged service infrastructure, full automatic profiles,
-firmware operations and integrated latency capture are not yet complete.
+egui interface. Privileged service infrastructure, all-subsystem automatic
+tuning, firmware operations and integrated latency capture are not yet complete.
 
 No security feature is disabled automatically.
 
@@ -103,23 +103,28 @@ measurement input requirements, and verified dependency versions.
   bootstrap. It persists per-session captures and setting-operation events,
   applies smoothness guardrails and uses guarded keep/rollback decisions.
   Candidate power plans are explicit.
-- Automatic mode provides candidate assessment and explicitly refuses to change
-  settings when real baseline/changed measurements are unavailable.
+- --automatic-run performs an approved, AC-powered measurement sweep of
+  installed Windows power plans only. It runs baseline/A/A plus paired A/B
+  captures, restores the original plan between candidates and applies only a
+  measured winner that passes the FPS, 1% low and frame-pacing guardrails.
 
 - Native GUI and CLI are compiled and launchable.
 - One reversible Windows power-plan operation has been applied and rolled back
   on the target machine. The original High Performance scheme was verified as active.
 - PresentMon capture can start an installed PresentMon executable with caller
   supplied process/timing arguments and parse the resulting real CSV.
-- The automatic benchmark-to-apply all-settings optimization loop, privileged
-  named-pipe service and complete background service are not yet implemented.
+- Automatic measured selection is currently limited to installed Windows
+  power plans. Registry, CPU scheduling, GPU policy, services, firmware and
+  other system-wide settings are not part of the automatic apply loop yet.
+- Privileged named-pipe service and a complete background service are not
+  implemented.
 - The GUI's own per-user startup registration and system-tray integration are
   implemented; they do not enable or modify startup entries for other apps.
 - GUI charts and in-session history contain only samples collected on this
   machine. Missing or unsupported metrics are reported as such, not estimated.
-- Integrated DPC/ISR/ETW latency analysis, automatic all-settings optimization,
-  privileged service communication and a complete background service are not
-  implemented.
+- Integrated DPC/ISR/ETW latency analysis, automatic optimization of registry,
+  CPU/GPU, services, firmware and other Windows subsystems, privileged service
+  communication and a complete background service are not implemented.
 - PresentMon file analysis accepts external CSV/JSON; the experiment workflow
   can also launch an installed PresentMon executable for timed captures.
 - Restore Center itself inspects an existing transaction database read-only.

@@ -49,3 +49,18 @@ trigger guarded rollback. An unrelated power-plan change is never overwritten.
 This experiment tests one explicitly selected power-plan candidate. It is not
 a universal system-tuning loop and it does not silently select or apply other
 Windows settings.
+
+## Automatic power-plan selection
+
+The --automatic-run command reuses the same measured experiment for a
+bounded set of installed Windows power schemes. It requires verified AC power,
+an explicitly selected workload and an elevated PresentMon capture context.
+Each candidate is compared with the same original scheme, and the original is
+verified active again between trials. Only candidates whose paired confidence
+bounds pass all smoothness guardrails are ranked; the best measured candidate
+is then applied in a separate reversible transaction. Failed captures,
+external power-plan changes or unconfirmed restores stop the sweep.
+
+This workflow deliberately does not extrapolate its results to registry,
+scheduler, service, firmware or GPU-driver settings. Each of those requires
+its own evidence model and rollback implementation before automatic application.

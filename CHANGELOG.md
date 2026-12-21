@@ -22,3 +22,5 @@
 - Added a persistent Windows startup toggle that registers only WinOpt under the current user Run key and launches with --background.
 - Added a system-tray icon with Open and Exit actions; closing the main window hides it in the tray, while tray Exit fully terminates the application.
 - Startup registration verifies the written command, protects conflicting Run values, and reports stale executable paths.
+- Added an approved automatic sweep of installed Windows power plans: verified AC power, common baseline/A/A, counterbalanced paired captures, restoration between candidates and guarded application of the measured winner.
+- Automatic power-plan selection stops on external state changes, unknown AC power, failed captures or unconfirmed rollback; it does not apply unmeasured registry, CPU, GPU, service or firmware changes.

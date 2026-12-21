@@ -10,13 +10,41 @@ cargo run -p winopt-diag -- --processes
 cargo run -p winopt-diag -- --candidates
 cargo run -p winopt-diag -- --power-status
 cargo run -p winopt-diag -- --benchmark .\capture.csv
-cargo run -p winopt-diag -- --automatic-status --enabled --policy low-risk
-cargo run -p winopt-diag -- --automatic-run --enabled --approved --policy low-risk
+cargo run -p winopt-diag -- --automatic-status --enabled --policy balanced
+cargo run -p winopt-diag -- --automatic-run --enabled --approved `
+  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --process-name game.exe --database .\winopt.db `
+  --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
 ```
 
-Automatic run does not change settings until real baseline/changed benchmark
-evidence is provided. Without valid measurements it reports
-`inconclusive-no-measured-change`.
+## Automatic power-plan sweep
+
+Run from an elevated PowerShell session while connected to AC power. The
+command requires --enabled, --approved, a PresentMon executable, exactly
+one workload selector (--process-name or --process-id) and a transaction
+database.
+
+The automatic sweep tests only power plans already installed in Windows; it
+does not edit the registry, disable services, change CPU affinity, modify GPU
+driver policies or touch firmware. The default balanced policy tests up to
+four plans; conservative tests one and low-risk tests two. Use
+--max-candidates to lower the limit, but it cannot exceed the policy cap.
+
+Each candidate uses the same measured baseline and A/A calibration followed by
+counterbalanced paired A/B captures. After every trial, WinOpt verifies that
+the original power plan is active before continuing. A candidate is eligible
+only when the paired confidence bounds show an FPS and 1% low improvement and
+the p95/p99 frame-time and frame-time-variance guardrails all pass. If a
+candidate passes, WinOpt restores the original plan before testing the next
+one, ranks the measured winners, and applies the best one through a separate
+reversible transaction. If no candidate passes, the original plan remains
+active.
+
+The sweep stops on lost/unknown AC power, an independent power-plan change,
+a capture/verification error or an unconfirmed rollback. It will not continue
+to the next candidate after a failed experiment or a failed restore. This
+automatic mode is a measured power-plan selector, not yet an automatic
+all-settings Windows optimizer.
 
 Power-plan changes:
 
