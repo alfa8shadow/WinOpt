@@ -35,23 +35,71 @@ pub enum GpuProbeResult {
     Unsupported { reason: String },
 }
 
-pub fn probe() -> GpuProbeResult {
-    match probe_with_nvml(Nvml::init()) {
-        GpuProbeResult::Available(sample) => GpuProbeResult::Available(sample),
-        GpuProbeResult::Unsupported { reason } => {
-            probe_wmi().unwrap_or(GpuProbeResult::Unsupported { reason })
+/// Keeps the NVML session alive and caches the Windows adapter inventory.
+/// NVML metrics are sampled on demand; the slower WMI fallback is initialized
+/// once when no usable NVML provider is available.
+pub struct GpuSampler {
+    nvml: Option<Nvml>,
+    nvml_failure: String,
+    fallback_result: Option<GpuProbeResult>,
+}
+
+impl GpuSampler {
+    pub fn new() -> Self {
+        match Nvml::init() {
+            Ok(nvml) => Self {
+                nvml: Some(nvml),
+                nvml_failure: String::new(),
+                fallback_result: None,
+            },
+            Err(error) => Self {
+                nvml: None,
+                nvml_failure: error.to_string(),
+                fallback_result: None,
+            },
         }
-        GpuProbeResult::Unavailable { .. } => probe_wmi().unwrap_or(GpuProbeResult::Unavailable {
-            reason: "NVML and Windows video-adapter inventory are unavailable".to_owned(),
-        }),
+    }
+
+    pub fn sample(&mut self) -> GpuProbeResult {
+        if let Some(nvml) = &self.nvml {
+            if let GpuProbeResult::Available(sample) = probe_with_nvml(nvml) {
+                return GpuProbeResult::Available(sample);
+            }
+        }
+
+        if self.fallback_result.is_none() {
+            self.fallback_result = Some(probe_wmi().unwrap_or_else(|| {
+                GpuProbeResult::Unavailable {
+                    reason: if self.nvml_failure.is_empty() {
+                        "NVML metrics and Windows adapter inventory are unavailable".to_owned()
+                    } else {
+                        format!(
+                            "NVML initialization failed ({}); Windows adapter inventory is unavailable",
+                            self.nvml_failure
+                        )
+                    },
+                }
+            }));
+        }
+        self.fallback_result
+            .clone()
+            .unwrap_or_else(|| GpuProbeResult::Unavailable {
+                reason: "GPU providers returned no result".to_owned(),
+            })
     }
 }
 
-fn probe_with_nvml(nvml: Result<Nvml, NvmlError>) -> GpuProbeResult {
-    let nvml = match nvml {
-        Ok(nvml) => nvml,
-        Err(error) => return unavailable(error),
-    };
+impl Default for GpuSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn probe() -> GpuProbeResult {
+    GpuSampler::new().sample()
+}
+
+fn probe_with_nvml(nvml: &Nvml) -> GpuProbeResult {
 
     let device_count = match nvml.device_count() {
         Ok(count) => count,
@@ -218,11 +266,35 @@ mod tests {
 
     #[test]
     fn missing_nvml_runtime_is_reported_as_unavailable() {
-        let result = probe_with_nvml(Err(NvmlError::LibraryNotFound));
+        let result = unavailable(NvmlError::LibraryNotFound);
 
         assert!(matches!(
             result,
             GpuProbeResult::Unavailable { ref reason } if reason.contains("shared library")
         ));
+    }
+
+    #[test]
+    fn sampler_reuses_cached_wmi_inventory_between_samples() {
+        let expected = GpuProbeResult::Available(GpuSample {
+            name: "AMD Radeon".to_owned(),
+            vendor: GpuVendor::Amd,
+            utilization_percent: None,
+            memory: None,
+            temperature_celsius: None,
+            unsupported_metrics: vec![
+                "utilization_percent".to_owned(),
+                "temperature_celsius".to_owned(),
+                "memory".to_owned(),
+            ],
+        });
+        let mut sampler = GpuSampler {
+            nvml: None,
+            nvml_failure: "NVML library not found".to_owned(),
+            fallback_result: Some(expected.clone()),
+        };
+
+        assert_eq!(sampler.sample(), expected);
+        assert_eq!(sampler.sample(), expected);
     }
 }

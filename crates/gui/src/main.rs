@@ -22,7 +22,7 @@ use winopt_benchmark::{
     FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
     parse_presentmon_file,
 };
-use winopt_gpu::{GpuProbeResult, probe as probe_gpu};
+use winopt_gpu::{GpuProbeResult, GpuSampler};
 use winopt_hardware::HardwareReport;
 use winopt_i18n::{Language, Localizer, TextKey};
 use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
@@ -165,6 +165,7 @@ impl WinOptApp {
                         return;
                     }
                 };
+                let mut gpu_sampler = GpuSampler::new();
                 let started_at = Instant::now();
                 let mut next_sample = Instant::now() + SAMPLE_INTERVAL;
                 loop {
@@ -183,7 +184,7 @@ impl WinOptApp {
                         sampled_at: SystemTime::now(),
                         elapsed_seconds: started_at.elapsed().as_secs_f64(),
                         telemetry: sampler.sample().map_err(|error| error.to_string()),
-                        gpu: probe_gpu(),
+                        gpu: gpu_sampler.sample(),
                     };
                     if sender.send(reading).is_err() {
                         break;
