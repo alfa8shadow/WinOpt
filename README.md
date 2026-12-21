@@ -13,7 +13,7 @@ explain candidates, require explicit approval and preserve exact rollback state.
 The project has working power-plan and documented registry transaction
 backends, SQLite history, external PresentMon capture support and a native
 egui interface. Privileged service infrastructure, full automatic profiles,
-firmware operations and real elevated game captures are not yet complete.
+firmware operations and integrated latency capture are not yet complete.
 
 No security feature is disabled automatically.
 

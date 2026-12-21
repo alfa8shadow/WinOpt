@@ -78,10 +78,10 @@ build check validates compilation/linking in that profile; it is not a
 performance benchmark.
 
 
-## Повторяемый эксперимент
+## Repeated experiment capture
 
-CLI поддерживает эксперимент baseline/A-A/candidate с сохранением всех
-PresentMon-сессий в SQLite:
+The CLI supports a repeated baseline/A-A/candidate experiment and persists all
+PresentMon sessions in SQLite:
 
 ```powershell
 cargo run -p winopt-diag -- --experiment-run `
@@ -90,9 +90,9 @@ cargo run -p winopt-diag -- --experiment-run `
   --timed 30 --repetitions 3 --approved --database .\winopt.db
 ```
 
-Запускай из повышенного PowerShell. Укажи установленный GUID схемы питания и
-ровно один идентификатор процесса: `--process-name` или `--process-id`.
-Калибровка A/A выполняет не менее четырёх замеров, исходное и изменённое
-состояния — от трёх до десяти. Неопределённый результат не сохраняет изменение.
-Откат выполняется только когда кандидат всё ещё активен; независимые изменения
-не перезаписываются.
+Run it from an elevated PowerShell session. Select an installed power-plan
+GUID explicitly and supply exactly one process selector:
+`--process-name` or `--process-id`. A/A calibration uses at least four
+captures; baseline and candidate phases use 3–10 repetitions. An inconclusive
+result does not retain the candidate. Restoration proceeds only while the
+candidate plan is still active, so independent changes are not overwritten.

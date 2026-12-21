@@ -42,10 +42,10 @@ cargo run -p winopt-diag -- --capture-presentmon `
 ```
 
 
-## Повторяемый эксперимент с сохранением результатов
+## Repeated experiment with persisted results
 
-Запусти команду из PowerShell с повышенными правами. GUID кандидата нужно
-явно выбрать из вывода `--power-status`; WinOpt не выбирает схему незаметно.
+Run from an elevated PowerShell session. Choose the candidate GUID explicitly
+from `--power-status`; WinOpt does not select a power plan silently.
 
 ```powershell
 cargo run -p winopt-diag -- --experiment-run `
@@ -55,9 +55,10 @@ cargo run -p winopt-diag -- --experiment-run `
   --approved --database .\winopt.db
 ```
 
-Вместо `--process-name` можно указать `--process-id`. Эксперимент выполняет
-несколько исходных замеров, A/A-калибровку шума и несколько замеров с выбранной
-схемой питания. Каждая сессия и итоговое решение сохраняются в SQLite. Принимается
-только статистически подтверждённое улучшение; регрессия или неопределённый
-результат приводят к попытке отката. Если схема питания изменилась независимо
-во время эксперимента, WinOpt не перезаписывает это изменение.
+Use `--process-id` instead of `--process-name` when needed. The workflow
+collects repeated baseline captures, A/A noise calibration, and candidate
+captures. Every benchmark session and the final decision are persisted in
+SQLite. A change is kept only when measured evidence supports an improvement;
+regression or inconclusive results trigger a guarded rollback. If the active
+power plan changes independently during the experiment, WinOpt refuses to
+overwrite that change.

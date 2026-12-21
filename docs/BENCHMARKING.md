@@ -25,12 +25,13 @@ candidates when the upper 95% interval exceeds configured frame-time or
 latency regression guardrails.
 
 
-## Эксперимент из CLI
+## CLI experiment workflow
 
-Команда `--experiment-run` соединяет измерения PresentMon, A/A-калибровку,
-статистический анализ и историю SQLite. Она создаёт повторяемые замеры до и
-после изменения схемы питания, сохраняет каждую сессию и анализирует результаты
-с помощью bootstrap из 5 000 повторных выборок. A/A-шум вычисляется отдельно
-для среднего FPS, 1% low и p99 frametime как медиана абсолютных парных
-процентных отклонений. Схема оставляется только при статистически подтверждённом
-улучшении; в остальных случаях выполняется безопасная попытка восстановления.
+The `--experiment-run` command connects PresentMon measurements, A/A
+calibration, statistical analysis, and SQLite history. It collects repeated
+baseline and changed-state captures, persists every session, and evaluates the
+results with a seeded 5,000-resample bootstrap. A/A noise is calculated
+separately for average FPS, 1% lows, and p99 frame time as the median absolute
+pairwise percentage change. A candidate is kept only when the statistical
+criteria support an improvement; regression or inconclusive results trigger a
+guarded restoration attempt.
