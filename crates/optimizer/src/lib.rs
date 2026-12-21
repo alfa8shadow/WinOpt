@@ -508,19 +508,27 @@ pub struct PerformanceDelta {
     pub average_fps_percent: f64,
     pub one_percent_low_fps_percent: f64,
     pub frame_time_p95_percent: Estimate,
+    pub frame_time_p99_percent: Estimate,
+    pub frame_time_variance_percent: Estimate,
     pub latency_p95_percent: Option<Estimate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Guardrails {
+    pub max_one_percent_low_fps_regression_percent: f64,
     pub max_frame_time_regression_percent: f64,
+    pub max_p99_frame_time_regression_percent: f64,
+    pub max_frame_time_variance_regression_percent: f64,
     pub max_latency_regression_percent: f64,
 }
 
 impl Default for Guardrails {
     fn default() -> Self {
         Self {
+            max_one_percent_low_fps_regression_percent: 0.5,
             max_frame_time_regression_percent: 2.0,
+            max_p99_frame_time_regression_percent: 2.0,
+            max_frame_time_variance_regression_percent: 5.0,
             max_latency_regression_percent: 2.0,
         }
     }
@@ -535,7 +543,10 @@ pub struct Score {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Veto {
+    OnePercentLowRegression,
     FrameTimeRegression,
+    P99FrameTimeRegression,
+    FrameTimeVarianceRegression,
     LatencyRegression,
 }
 
@@ -544,15 +555,23 @@ pub fn score(
     delta: PerformanceDelta,
     guardrails: Guardrails,
 ) -> Result<Score, AnalysisError> {
-    let metrics = [
+    let estimates = [
+        delta.frame_time_p95_percent,
+        delta.frame_time_p99_percent,
+        delta.frame_time_variance_percent,
+    ];
+    let mut metrics = vec![
         delta.average_fps_percent,
         delta.one_percent_low_fps_percent,
-        delta.frame_time_p95_percent.lower_95,
-        delta.frame_time_p95_percent.median,
-        delta.frame_time_p95_percent.upper_95,
+        guardrails.max_one_percent_low_fps_regression_percent,
         guardrails.max_frame_time_regression_percent,
+        guardrails.max_p99_frame_time_regression_percent,
+        guardrails.max_frame_time_variance_regression_percent,
         guardrails.max_latency_regression_percent,
     ];
+    for estimate in estimates {
+        metrics.extend([estimate.lower_95, estimate.median, estimate.upper_95]);
+    }
     validate_values(&metrics)?;
     if let Some(latency) = delta.latency_p95_percent {
         validate_values(&[latency.lower_95, latency.median, latency.upper_95])?;
@@ -560,23 +579,42 @@ pub fn score(
             return Err(AnalysisError::InvalidMeasurement);
         }
     }
-    if delta.frame_time_p95_percent.lower_95 > delta.frame_time_p95_percent.median
-        || delta.frame_time_p95_percent.median > delta.frame_time_p95_percent.upper_95
+    if estimates.iter().any(|estimate| {
+        estimate.lower_95 > estimate.median || estimate.median > estimate.upper_95
+    }) || guardrails.max_one_percent_low_fps_regression_percent < 0.0
         || guardrails.max_frame_time_regression_percent < 0.0
+        || guardrails.max_p99_frame_time_regression_percent < 0.0
+        || guardrails.max_frame_time_variance_regression_percent < 0.0
         || guardrails.max_latency_regression_percent < 0.0
     {
         return Err(AnalysisError::InvalidMeasurement);
     }
 
-    let (average_weight, low_weight, frame_weight, latency_weight) = match mode {
-        ScoringMode::Competitive => (0.20, 0.50, 0.20, 0.10),
-        ScoringMode::Balanced => (0.35, 0.25, 0.25, 0.15),
-        ScoringMode::GpuBound => (0.45, 0.25, 0.20, 0.10),
-        ScoringMode::CpuBound => (0.20, 0.45, 0.25, 0.10),
-    };
+    // Smoothness guardrails are hard vetoes: extra average FPS cannot buy back
+    // a measurable loss in 1% lows, p95/p99 frame times, or frame-time stability.
+    let (average_weight, low_weight, p95_weight, p99_weight, variance_weight, latency_weight) =
+        match mode {
+            ScoringMode::Competitive => (0.15, 0.45, 0.15, 0.15, 0.05, 0.05),
+            ScoringMode::Balanced => (0.25, 0.30, 0.15, 0.15, 0.10, 0.05),
+            ScoringMode::GpuBound => (0.35, 0.30, 0.15, 0.10, 0.05, 0.05),
+            ScoringMode::CpuBound => (0.15, 0.45, 0.15, 0.15, 0.05, 0.05),
+        };
     let mut vetoes = Vec::new();
+    if delta.one_percent_low_fps_percent
+        < -guardrails.max_one_percent_low_fps_regression_percent
+    {
+        vetoes.push(Veto::OnePercentLowRegression);
+    }
     if delta.frame_time_p95_percent.upper_95 > guardrails.max_frame_time_regression_percent {
         vetoes.push(Veto::FrameTimeRegression);
+    }
+    if delta.frame_time_p99_percent.upper_95 > guardrails.max_p99_frame_time_regression_percent {
+        vetoes.push(Veto::P99FrameTimeRegression);
+    }
+    if delta.frame_time_variance_percent.upper_95
+        > guardrails.max_frame_time_variance_regression_percent
+    {
+        vetoes.push(Veto::FrameTimeVarianceRegression);
     }
     if delta
         .latency_p95_percent
@@ -592,7 +630,9 @@ pub fn score(
         .unwrap_or(0.0);
     let value = average_weight * delta.average_fps_percent
         + low_weight * delta.one_percent_low_fps_percent
-        - frame_weight * delta.frame_time_p95_percent.median
+        - p95_weight * delta.frame_time_p95_percent.median
+        - p99_weight * delta.frame_time_p99_percent.median
+        - variance_weight * delta.frame_time_variance_percent.median
         - latency_weight * latency_penalty;
     Ok(Score {
         value,
@@ -1096,6 +1136,37 @@ mod tests {
     }
 
     #[test]
+    fn smoothness_regressions_cannot_be_outweighed_by_average_fps_gain() {
+        let delta = PerformanceDelta {
+            average_fps_percent: 12.0,
+            one_percent_low_fps_percent: -1.0,
+            frame_time_p95_percent: Estimate {
+                median: 0.5,
+                lower_95: 0.0,
+                upper_95: 1.0,
+            },
+            frame_time_p99_percent: Estimate {
+                median: 2.2,
+                lower_95: 1.8,
+                upper_95: 2.5,
+            },
+            frame_time_variance_percent: Estimate {
+                median: 4.0,
+                lower_95: 3.0,
+                upper_95: 6.0,
+            },
+            latency_p95_percent: None,
+        };
+        let result = score(ScoringMode::Competitive, delta, Guardrails::default())
+            .expect("valid measurements should produce a guarded score");
+
+        assert!(!result.eligible);
+        assert!(result.vetoes.contains(&Veto::OnePercentLowRegression));
+        assert!(result.vetoes.contains(&Veto::P99FrameTimeRegression));
+        assert!(result.vetoes.contains(&Veto::FrameTimeVarianceRegression));
+    }
+
+    #[test]
     fn scoring_modes_and_regression_vetoes_are_applied() {
         let delta = PerformanceDelta {
             average_fps_percent: 5.0,
@@ -1104,6 +1175,16 @@ mod tests {
                 median: 1.0,
                 lower_95: 0.0,
                 upper_95: 3.0,
+            },
+            frame_time_p99_percent: Estimate {
+                median: 1.0,
+                lower_95: 0.0,
+                upper_95: 1.5,
+            },
+            frame_time_variance_percent: Estimate {
+                median: 1.0,
+                lower_95: 0.0,
+                upper_95: 2.0,
             },
             latency_p95_percent: Some(Estimate {
                 median: 0.5,
