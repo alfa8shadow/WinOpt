@@ -1,0 +1,23 @@
+name: Bug report
+description: Report WinOpt behavior
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Windows, CPU, GPU and driver versions
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Transaction or benchmark ID
+      description: Do not attach personal diagnostic data or credentials.
