@@ -37,6 +37,15 @@ commit limit and system page size. If that API is unavailable, those fields
 remain `null`; swap size is not substituted for commit data. The memory
 provider never changes pagefile or compression settings.
 
+## Network inventory
+
+The `--json` diagnostics sample each reported network interface over a short
+window and return total RX/TX byte counters plus observed bytes per second.
+This is read-only interface telemetry. The portable sysinfo provider does not
+enumerate TCP connection states or associate sockets with process IDs; those
+fields remain empty until a dedicated OS-specific provider exists. No routing,
+DNS, MTU or QoS settings are changed.
+
 ## CPU inventory
 
 The `--json` diagnostics include a read-only CPU inventory snapshot. The

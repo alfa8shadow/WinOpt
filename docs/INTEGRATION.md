@@ -20,7 +20,9 @@ mapping, NUMA placement, hybrid efficiency class and microcode stay explicitly
 unknown until a platform-specific provider exists. The CLI memory inventory
 reports physical RAM and, when available, Windows commit charge/limit through
 GetPerformanceInfo; unavailable fields remain unknown rather than being
-estimated from pagefile size. Samples are collected on a two-second cadence
+estimated from pagefile size. The CLI network inventory separately samples
+per-interface RX/TX counters and throughput; it does not infer TCP connection
+or process ownership. Samples are collected on a two-second cadence
 without rebuilding sampler state or blocking the UI thread. Missed intervals are skipped rather than
 queued as catch-up work. The GPU page lists all adapters reported by Windows,
 including hybrid integrated/discrete configurations. NVML enriches matching

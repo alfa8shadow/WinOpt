@@ -9,6 +9,7 @@ serde_json.workspace = true
 winopt-hardware = { path = "../hardware" }
 winopt-cpu = { path = "../cpu" }
 winopt-memory = { path = "../memory" }
+winopt-network = { path = "../network" }
 winopt-osinfo = { path = "../osinfo" }
 winopt-telemetry = { path = "../telemetry" }
 winopt-gpu = { path = "../gpu" }
