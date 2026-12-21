@@ -978,12 +978,14 @@ impl WinOptApp {
         let applied_value = serde_json::json!(target);
         if let Err(error) = storage.record_setting_operation(
             &transaction_id,
-            "power.active_scheme",
-            &original_value,
-            &proposed_value,
-            Some(&applied_value),
-            "applied_verified",
-            unix_ms().unwrap_or(now),
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_value,
+                proposed_value: &proposed_value,
+                applied_value: Some(&applied_value),
+                status: "applied_verified",
+                recorded_at_unix_ms: unix_ms().unwrap_or(now),
+            },
         ) {
             let rollback = rollback_power_plan_gui(
                 &mut storage,
@@ -1119,12 +1121,14 @@ impl WinOptApp {
                 .map(serde_json::Value::String);
             let record_result = storage.record_setting_operation(
                 &transaction_id,
-                "power.active_scheme",
-                &original_value,
-                &operation.proposed_value,
-                observed.as_ref(),
-                "rollback_failed",
-                now,
+                winopt_storage::SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original_value,
+                    proposed_value: &operation.proposed_value,
+                    applied_value: observed.as_ref(),
+                    status: "rollback_failed",
+                    recorded_at_unix_ms: now,
+                },
             );
             let state_result = storage.mark_failed(&transaction_id, now);
             self.power_error = Some(format!(
@@ -1140,12 +1144,14 @@ impl WinOptApp {
         }
         if let Err(error) = storage.record_setting_operation(
             &transaction_id,
-            "power.active_scheme",
-            &original_value,
-            &operation.proposed_value,
-            Some(&original_value),
-            "restored_verified",
-            now,
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_value,
+                proposed_value: &operation.proposed_value,
+                applied_value: Some(&original_value),
+                status: "restored_verified",
+                recorded_at_unix_ms: now,
+            },
         ) {
             self.power_error = Some(format!(
                 "Power plan was restored, but the outcome could not be recorded: {error}"
@@ -1370,12 +1376,14 @@ impl WinOptApp {
                 };
                 if let Err(error) = storage.record_setting_operation(
                     &transaction_id,
-                    &operation.setting_id,
-                    &operation.original_value,
-                    &operation.proposed_value,
-                    Some(&restored_value),
-                    "restored_verified",
-                    now,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &operation.setting_id,
+                        original_value: &operation.original_value,
+                        proposed_value: &operation.proposed_value,
+                        applied_value: Some(&restored_value),
+                        status: "restored_verified",
+                        recorded_at_unix_ms: now,
+                    },
                 ) {
                     self.registry_status_text = Some(format!(
                         "Registry value was restored, but outcome could not be recorded: {error}"
@@ -1398,12 +1406,14 @@ impl WinOptApp {
                     .and_then(|state| serde_json::to_value(state).ok());
                 let record_result = storage.record_setting_operation(
                     &transaction_id,
-                    &operation.setting_id,
-                    &operation.original_value,
-                    &operation.proposed_value,
-                    observed.as_ref(),
-                    "rollback_failed",
-                    now,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &operation.setting_id,
+                        original_value: &operation.original_value,
+                        proposed_value: &operation.proposed_value,
+                        applied_value: observed.as_ref(),
+                        status: "rollback_failed",
+                        recorded_at_unix_ms: now,
+                    },
                 );
                 let state_result = storage.mark_failed(&transaction_id, now);
                 self.registry_status_text = Some(format!(
@@ -1571,12 +1581,14 @@ impl WinOptApp {
                 };
                 if let Err(error) = storage.record_setting_operation(
                     &transaction_id,
-                    &setting_id,
-                    &original_json,
-                    &proposed_json,
-                    Some(&verified_json),
-                    "applied_verified",
-                    now,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &setting_id,
+                        original_value: &original_json,
+                        proposed_value: &proposed_json,
+                        applied_value: Some(&verified_json),
+                        status: "applied_verified",
+                        recorded_at_unix_ms: now,
+                    },
                 ) {
                     let rollback = rollback_registry_gui(
                         &mut storage,
@@ -2017,12 +2029,14 @@ fn rollback_power_plan_gui(
     };
     if let Err(error) = storage.record_setting_operation(
         transaction_id,
-        "power.active_scheme",
-        original_value,
-        proposed_value,
-        observed.as_ref(),
-        status,
-        timestamp,
+        winopt_storage::SettingOperationInput {
+            setting_id: "power.active_scheme",
+            original_value: original_value,
+            proposed_value: proposed_value,
+            applied_value: observed.as_ref(),
+            status: status,
+            recorded_at_unix_ms: timestamp,
+        },
     ) {
         persistence_errors.push(format!("rollback result: {error}"));
     }
@@ -2112,12 +2126,14 @@ fn rollback_registry_gui(
         .and_then(|state| serde_json::to_value(state).ok());
     if let Err(error) = storage.record_setting_operation(
         transaction_id,
-        setting_id,
-        original_value,
-        proposed_value,
-        observed_json.as_ref(),
-        if restored { "restored_verified" } else { "rollback_failed" },
-        timestamp,
+        winopt_storage::SettingOperationInput {
+            setting_id: setting_id,
+            original_value: original_value,
+            proposed_value: proposed_value,
+            applied_value: observed_json.as_ref(),
+            status: if restored { "restored_verified" } else { "rollback_failed" },
+            recorded_at_unix_ms: timestamp,
+        },
     ) {
         persistence_errors.push(format!("rollback outcome: {error}"));
     }

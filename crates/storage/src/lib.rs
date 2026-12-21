@@ -274,17 +274,15 @@ impl Storage {
     pub fn record_setting_operation(
         &mut self,
         transaction_id: &str,
-        setting_id: &str,
-        original_value: &serde_json::Value,
-        proposed_value: &serde_json::Value,
-        applied_value: Option<&serde_json::Value>,
-        status: &str,
-        recorded_at_unix_ms: u64,
+        operation: SettingOperationInput<'_>,
     ) -> Result<(), StorageError> {
-        if setting_id.trim().is_empty() {
+        if operation.setting_id.trim().is_empty() {
             return Err(StorageError::InvalidSnapshot);
         }
-        let applied_json = applied_value.map(serde_json::to_string).transpose()?;
+        let applied_json = operation
+            .applied_value
+            .map(serde_json::to_string)
+            .transpose()?;
         self.connection.execute(
             "INSERT INTO setting_operations
              (operation_id, transaction_id, setting_id, original_value_json,
@@ -295,14 +293,14 @@ impl Storage {
                status = excluded.status,
                recorded_at_unix_ms = excluded.recorded_at_unix_ms",
             params![
-                format!("{transaction_id}:{setting_id}"),
+                format!("{transaction_id}:{}", operation.setting_id),
                 transaction_id,
-                setting_id,
-                serde_json::to_string(original_value)?,
-                serde_json::to_string(proposed_value)?,
+                operation.setting_id,
+                serde_json::to_string(operation.original_value)?,
+                serde_json::to_string(operation.proposed_value)?,
                 applied_json,
-                status,
-                to_i64(recorded_at_unix_ms)?,
+                operation.status,
+                to_i64(operation.recorded_at_unix_ms)?,
             ],
         )?;
         Ok(())
@@ -984,6 +982,15 @@ impl BenchmarkSession {
         }
         Ok(())
     }
+}
+
+pub struct SettingOperationInput<'a> {
+    pub setting_id: &'a str,
+    pub original_value: &'a serde_json::Value,
+    pub proposed_value: &'a serde_json::Value,
+    pub applied_value: Option<&'a serde_json::Value>,
+    pub status: &'a str,
+    pub recorded_at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

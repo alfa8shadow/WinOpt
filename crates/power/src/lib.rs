@@ -68,7 +68,7 @@ fn run_powercfg(args: &[&str]) -> Result<String, PowerError> {
 }
 
 fn parse_guid_line(text: &str) -> Option<String> {
-    text.split_whitespace().find_map(|word| parse_guid(word))
+    text.split_whitespace().find_map(parse_guid)
 }
 
 fn parse_guid(text: &str) -> Option<String> {
