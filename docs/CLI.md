@@ -51,14 +51,25 @@ from `--power-status`; WinOpt does not select a power plan silently.
 cargo run -p winopt-diag -- --experiment-run `
   --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
-  --timed 30 --repetitions 3 --capture-dir .\winopt-captures `
+  --timed 30 --repetitions 3 --settle-seconds 10 `
+  --capture-dir .\winopt-captures `
   --approved --database .\winopt.db
 ```
 
 Use `--process-id` instead of `--process-name` when needed. The workflow
-collects repeated baseline captures, A/A noise calibration, and candidate
-captures. Every benchmark session and the final decision are persisted in
-SQLite. A change is kept only when measured evidence supports an improvement;
-regression or inconclusive results trigger a guarded rollback. If the active
-power plan changes independently during the experiment, WinOpt refuses to
-overwrite that change.
+collects an initial baseline, A/A noise calibration, then counterbalanced
+paired A/B captures. Each pair measures the original and candidate power
+plans in a randomized order; the order counts differ by at most one and the
+last pair finishes on the candidate plan for final verification. The system
+waits `--settle-seconds` (default 10, allowed 1–120) before each capture so a
+power-plan transition does not immediately contaminate its measurement.
+Every benchmark session, operation transition and final decision are
+persisted in SQLite.
+
+The decision uses a seeded 5,000-resample paired bootstrap. A change is kept
+only when FPS and 1% lows improve with confidence, A/A noise remains within
+limits, and p95/p99 frame times plus frame-time variance stay within their
+smoothness guardrails. Large regressions trigger rollback; uncertain results
+are inconclusive and also trigger a guarded rollback. If the active power plan
+changes independently during the experiment, WinOpt refuses to overwrite
+that change.

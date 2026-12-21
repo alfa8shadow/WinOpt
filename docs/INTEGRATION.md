@@ -1,33 +1,37 @@
-# Stage 9–10 application integration
+# Application integration
 
 ## Desktop application
 
-Build and launch the native eframe/egui application with:
+Build and launch the native eframe/egui application:
 
 ```powershell
 cargo run -p winopt-gui
 ```
 
-The GUI's status bar and Settings section identify the application as **LIVE —
-READ-ONLY**. CPU and memory samples are collected from `sysinfo` every two
-seconds. The NVIDIA GPU probe reports metrics only when NVML supplies them.
-Hardware and OS fields that cannot be detected remain unknown; unsupported or
-unavailable telemetry is labeled, never filled with example values. The History
-section is a bounded, in-memory view of samples collected in this GUI session.
+The GUI provides Dashboard, Hardware, CPU, GPU, Memory, Latency, Benchmark,
+Optimizer, Profiles, Settings, History and Restore Center sections. CPU and
+memory readings use a persistent `sysinfo` sampler on a dedicated worker
+thread, with per-logical-processor utilization and used/available memory.
+Samples are collected on a two-second cadence without rebuilding sampler
+state or blocking the UI thread. Missed intervals are skipped rather than
+queued as catch-up work. NVIDIA metrics are shown only when the optional NVML
+probe supplies them; unsupported metrics remain unavailable rather than being
+fabricated.
 
-The panels for Latency, Benchmark, Optimizer, Profiles, and Restore Center do
-not imply an active measurement or an applied optimization. Latency and process
-observations are not wired to live sources; benchmarking requires an external
-PresentMon capture; optimizer analysis requires explicit measured A/B blocks.
-Restore Center can inspect an existing WinOpt database supplied by the user,
-using a read-only SQLite connection. It only detects pending records and never
-executes restore actions.
+The GUI can launch a PresentMon capture, inspect registry values, apply an
+explicitly approved power plan, and restore recorded power/registry operations
+through transaction safeguards. The Restore Center itself opens an existing
+database read-only and only lists pending transactions; it does not perform
+restores from that inspection view. The Optimizer page is not yet a complete
+automatic Windows-tuning engine.
 
 ## Diagnostic CLI
 
 ```powershell
 cargo run -p winopt-diag
 cargo run -p winopt-diag -- --json
+cargo run -p winopt-diag -- --processes
+cargo run -p winopt-diag -- --power-status
 cargo run -p winopt-diag -- --benchmark .\capture.csv
 cargo run -p winopt-diag -- --benchmark .\capture.json --format json
 cargo run -p winopt-diag -- --restore-db .\winopt-transactions.db
@@ -37,14 +41,27 @@ Controlled power-plan commands:
 
 ```powershell
 cargo run -p winopt-diag -- --power-status
-cargo run -p winopt-diag -- --power-set <GUID> --approved --database .\winopt-transactions.db
-cargo run -p winopt-diag -- --power-restore <transaction-id> --approved --database .\winopt-transactions.db
+cargo run -p winopt-diag -- --power-set <GUID> --approved --database .\winopt.db
+cargo run -p winopt-diag -- --power-restore <transaction-id> --approved --database .\winopt.db
 ```
 
-Power-plan writes use `powercfg`, snapshot the active scheme in SQLite, verify
-the proposed scheme, and support exact restoration through the transaction ID.
+Registry inspection and reversible registry writes:
 
-Real PresentMon capture:
+```powershell
+cargo run -p winopt-diag -- --registry-status HKCU <key> <value>
+cargo run -p winopt-diag -- --registry-set HKCU <key> <value> dword <number> --approved --database .\winopt.db
+cargo run -p winopt-diag -- --registry-restore <transaction-id> --approved --database .\winopt.db
+```
+
+Every mutation command requires explicit `--approved`. Power-plan changes
+snapshot the original active scheme in SQLite, apply the selected installed
+GUID, verify the result and retain a transaction ID for restoration. Registry
+writes preserve the original value and data type before changing it, then
+verify or roll back the mutation. Do not treat a successful command exit as a
+replacement for checking the recorded verification/rollback state.
+
+PresentMon capture and experiment runs need an elevated shell where required
+by the installed PresentMon/ETW version:
 
 ```powershell
 cargo run -p winopt-diag -- --capture-presentmon `
@@ -52,47 +69,57 @@ cargo run -p winopt-diag -- --capture-presentmon `
   --output .\capture.csv --process-name game.exe --timed 60
 ```
 
-Diagnostics report live CPU/memory readings, detected hardware/OS information,
-and the GPU probe result. The benchmark command summarizes frame data from the
-specified PresentMon input and rejects invalid or missing measurements. The
-restore inspection command opens an existing database read-only and lists
-pending transaction records; it does not change database contents or Windows
-settings. All commands are observational.
-
-## Verified dependencies and release build
-
-GUI dependencies are pinned to compatible egui 0.31 releases: `eframe 0.31.1`
-and `egui_plot 0.31.0` (both declare Rust 1.81). The async runtime
-`tokio 1.48.0` declares Rust 1.71; `tracing 0.1.41` and
-`tracing-subscriber 0.3.20` declare Rust 1.63 and 1.65 respectively. These
-minimums are below the workspace's Rust 1.85 floor.
-
-Validate the optimized workspace profile on the current toolchain:
-
-```powershell
-cargo build --workspace --release
-```
-
-The release profile uses one codegen unit, thin LTO, and symbol stripping. This
-build check validates compilation/linking in that profile; it is not a
-performance benchmark.
-
-
-## Repeated experiment capture
-
-The CLI supports a repeated baseline/A-A/candidate experiment and persists all
-PresentMon sessions in SQLite:
+A repeated experiment with an explicit candidate power plan:
 
 ```powershell
 cargo run -p winopt-diag -- --experiment-run `
   --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
-  --timed 30 --repetitions 3 --approved --database .\winopt.db
+  --timed 30 --repetitions 3 --settle-seconds 10 `
+  --approved --database .\winopt.db
 ```
 
-Run it from an elevated PowerShell session. Select an installed power-plan
-GUID explicitly and supply exactly one process selector:
-`--process-name` or `--process-id`. A/A calibration uses at least four
-captures; baseline and candidate phases use 3–10 repetitions. An inconclusive
-result does not retain the candidate. Restoration proceeds only while the
-candidate plan is still active, so independent changes are not overwritten.
+The experiment performs baseline and A/A captures followed by randomized,
+counterbalanced paired A/B captures. It waits for the configured settle period,
+checks the active plan before and after captures, persists every session and
+operation transition to SQLite, and uses paired bootstrap confidence intervals.
+Only a statistically supported improvement that passes the smoothness checks
+can be kept. Inconclusive or regressive results trigger a guarded restore
+attempt; an independent power-plan change is never overwritten.
+
+## Data and safety model
+
+- Benchmark files and SQLite transaction data remain local by default.
+- All mutation commands require explicit approval.
+- Original settings are snapshotted before an operation is applied.
+- The active setting is checked before rollback to avoid overwriting a change
+  made independently by the user or another application.
+- Hardware APIs that are unavailable are reported as unavailable; they are not
+  populated with guessed values.
+- The GUI's Restore Center is read-only inspection; specific approved rollback
+  actions remain explicit controls and CLI commands.
+- The append-only SQLite operation history retains each state transition while
+  the current-operation table stores the latest recovery state.
+- Read-only inspection remains compatible with existing databases that do not
+  yet contain the operation-history table.
+
+## Dependencies and release build
+
+The workspace requires Rust 1.89 or newer. The GUI uses the eframe/egui 0.31
+series. The GUI no longer starts a Tokio runtime for telemetry; a dedicated
+worker thread samples the persistent system telemetry provider.
+
+Validate the optimized workspace profile:
+
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace --release
+cargo audit
+```
+
+The release profile uses link-time optimization and symbol stripping. A
+successful release build confirms compilation and linking; it is not itself a
+benchmark proving faster Windows or game performance.

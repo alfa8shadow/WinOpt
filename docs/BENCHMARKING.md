@@ -1,6 +1,7 @@
 # Benchmarking
 
-Benchmark claims require measured raw data. The system will support A/A and A/B/A/B designs, randomized block order, confidence intervals, outlier control, and condition recording.
+Benchmark claims require measured raw data. WinOpt does not synthesize frame
+measurements or substitute estimated FPS for a missing capture.
 
 `winopt-benchmark` accepts externally captured PresentMon JSON or CSV. It
 requires timestamps and measured frame-time values, computes FPS summaries
@@ -8,30 +9,43 @@ from those records, and retains per-frame raw samples in each comparison
 block. Empty, malformed, or invalid measurements are rejected; there is no
 synthetic source or fabricated fallback.
 
-A/A blocks represent two measurement periods with condition A. A/B blocks
-represent distinct A and B periods in either order. These models do not claim
-that a performance run was performed.
+A/A blocks compare two periods under the same condition and quantify
+measurement noise. A/B blocks represent distinct conditions in either order.
+The benchmark model preserves condition labels even when capture order is
+reversed.
 
 `winopt-optimizer::analyze_comparison` accepts validated A/B blocks from
-`winopt-benchmark`, preserving their A/B condition labels even when measurement
-order is reversed. `winopt-optimizer::analyze_ab` also accepts at least two
-paired A/B blocks whose frame-time samples (and, optionally, latency samples)
-are actual observations. Each block is reduced to its median, and paired
-percent changes are bootstrapped across blocks to report the median and
-2.5th/97.5th percentile interval. The seed makes resampling reproducible, not
-measured data. Candidate generation requires explicit evidence identifiers
-and creates investigation hypotheses, not setting changes. Scoring vetoes
-candidates when the upper 95% interval exceeds configured frame-time or
-latency regression guardrails.
+`winopt-benchmark`. `analyze_ab` and
+`evaluate_paired_statistical_experiment` accept paired measurements and
+bootstrap the within-pair percentage changes, preserving the relationship
+between each original/candidate measurement. The seed makes resampling
+reproducible; it does not create evidence.
 
+## Repeated CLI experiment
 
-## CLI experiment workflow
+The `--experiment-run` command now executes the full measured sequence:
 
-The `--experiment-run` command connects PresentMon measurements, A/A
-calibration, statistical analysis, and SQLite history. It collects repeated
-baseline and changed-state captures, persists every session, and evaluates the
-results with a seeded 5,000-resample bootstrap. A/A noise is calculated
-separately for average FPS, 1% lows, and p99 frame time as the median absolute
-pairwise percentage change. A candidate is kept only when the statistical
-criteria support an improvement; regression or inconclusive results trigger a
-guarded restoration attempt.
+1. Capture repeated baseline samples under the original power plan.
+2. Run an A/A calibration with at least four samples to estimate environmental
+   noise.
+3. Capture counterbalanced A/B pairs. Each pair measures both the original and
+   candidate power plan; order is randomized while the number of A→B and B→A
+   pairs remains balanced (difference no greater than one).
+4. Wait for the configured settle period before **each** sample and verify the
+   active power plan before and after the capture.
+5. Calculate a deterministic 5,000-resample paired bootstrap and persist all
+   captures, operation transitions and the decision in SQLite.
+
+The default settle period is 10 seconds and can be changed with
+`--settle-seconds` (1–120). Each capture duration is controlled by
+`--timed`.
+
+The keep decision requires statistically supported improvement in average FPS
+and 1% low FPS. p95/p99 frame time and frame-time variance are hard smoothness
+constraints: higher average FPS cannot compensate for worse frame pacing.
+Excessive A/A noise makes the result inconclusive; significant regressions
+trigger guarded rollback. An unrelated power-plan change is never overwritten.
+
+This experiment tests one explicitly selected power-plan candidate. It is not
+a universal system-tuning loop and it does not silently select or apply other
+Windows settings.

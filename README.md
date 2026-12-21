@@ -97,9 +97,11 @@ measurement input requirements, and verified dependency versions.
   `0` on the target machine; both verification and exact rollback succeeded.
 - Running process detection, optimization candidates and process-based
   PresentMon CLI capture are implemented.
-- CLI experiment workflow performs repeated baseline and candidate captures,
-  A/A noise calibration, bootstrap analysis, per-session SQLite persistence,
-  and guarded keep/rollback decisions. Candidate power plans are explicit.
+- CLI experiment workflow performs repeated baseline and A/A noise calibration,
+  then randomized counterbalanced paired A/B captures with a 5,000-resample
+  bootstrap. It persists per-session captures and setting-operation events,
+  applies smoothness guardrails and uses guarded keep/rollback decisions.
+  Candidate power plans are explicit.
 - Automatic mode provides candidate assessment and explicitly refuses to change
   settings when real baseline/changed measurements are unavailable.
 
@@ -112,9 +114,11 @@ measurement input requirements, and verified dependency versions.
   and privileged named-pipe service are not yet implemented.
 - GUI charts and in-session history contain only samples collected on this
   machine. Missing or unsupported metrics are reported as such, not estimated.
-- Latency capture, process enumeration/profile discovery, benchmark capture,
-  optimizer-driven tuning, privileged service communication, and restore
-  execution are not implemented.
-- PresentMon analysis requires an externally captured CSV or JSON file.
-- Restore Center only inspects an existing transaction database using
-  read-only access. No Windows settings are modified anywhere in these stages.
+- Integrated DPC/ISR/ETW latency analysis, automatic all-settings optimization,
+  privileged service communication and a complete background service are not
+  implemented.
+- PresentMon file analysis accepts external CSV/JSON; the experiment workflow
+  can also launch an installed PresentMon executable for timed captures.
+- Restore Center itself inspects an existing transaction database read-only.
+  Explicit approved power-plan and registry rollback commands are implemented;
+  this does not mean every pending record is automatically restored.

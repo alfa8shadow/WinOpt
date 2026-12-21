@@ -18,3 +18,4 @@
 - Native GUI and diagnostic CLI.
 - Public documentation and Windows CI.
 - The optimizer supports paired-block bootstrap analysis with counterbalanced capture-order validation and separate confidence intervals for 1% low FPS, p95/p99 frame times and frame-time variance.
+- The CLI experiment now uses randomized, balanced A/B pairs with a configurable settle interval before each capture; candidate decisions are based on paired confidence intervals.

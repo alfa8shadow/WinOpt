@@ -3,19 +3,25 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use winopt_benchmark::{
     FpsRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
     parse_presentmon_file,
 };
-use winopt_optimizer::{ExperimentDecision, RepetitionResult, evaluate_statistical_experiment};
+use winopt_optimizer::{
+    ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
+    evaluate_paired_statistical_experiment,
+};
 use winopt_power::{get_state, set_active};
 use winopt_rollback::{SettingSnapshot, TransactionIntent};
 use winopt_storage::{BenchmarkSession, ExperimentRecord, SettingOperationInput, Storage};
 
 const DEFAULT_CAPTURE_SECONDS: u32 = 30;
 const DEFAULT_REPETITIONS: usize = 3;
+const DEFAULT_SETTLE_SECONDS: u64 = 10;
+const MAX_SETTLE_SECONDS: u64 = 120;
 const MAX_REPETITIONS: usize = 10;
 const BOOTSTRAP_RESAMPLES: usize = 5_000;
 const POWER_SETTING_ID: &str = "power.active_scheme";
@@ -85,6 +91,18 @@ pub fn run(args: &[String]) -> Result<()> {
     if !(1..=600).contains(&capture_seconds) {
         bail!("--timed must be between 1 and 600 seconds");
     }
+    let settle_seconds = option(args, "--settle-seconds")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .context("--settle-seconds must be a positive integer")
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_SETTLE_SECONDS);
+    if !(1..=MAX_SETTLE_SECONDS).contains(&settle_seconds) {
+        bail!("--settle-seconds must be between 1 and {MAX_SETTLE_SECONDS}");
+    }
+    let settle_period = Duration::from_secs(settle_seconds);
 
     let database = option(args, "--database")
         .map(PathBuf::from)
@@ -169,7 +187,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     storage.create_experiment(&experiment)?;
 
-    let mut sessions = Vec::with_capacity(repetitions * 2 + aa_repetitions);
+    let mut sessions = Vec::with_capacity(repetitions * 3 + aa_repetitions);
     let capture_context = CaptureContext {
         presentmon: &presentmon,
         capture_dir: &capture_dir,
@@ -382,17 +400,20 @@ pub fn run(args: &[String]) -> Result<()> {
             .context("candidate was applied but experiment state could not be persisted");
     }
 
-    let changed = capture_phase(
+    let paired = capture_paired_phase(
         &mut storage,
         &mut experiment,
         &mut sessions,
         &capture_context,
+        &transaction_id,
+        &original_guid,
         &candidate_guid,
-        "changed",
         repetitions,
+        settle_period,
+        created_at,
     );
-    let changed = match changed {
-        Ok(samples) => samples,
+    let paired = match paired {
+        Ok(blocks) => blocks,
         Err(error) => {
             let rollback = rollback_power_plan(
                 &mut storage,
@@ -404,19 +425,19 @@ pub fn run(args: &[String]) -> Result<()> {
                 &mut storage,
                 &mut experiment,
                 &mut sessions,
-                json!({"decision":"Inconclusive","reason":format!("changed capture failed: {error}")}),
+                json!({"decision":"Inconclusive","reason":format!("paired capture failed: {error}")}),
                 json!({"final_active_power_plan":current_active_plan().ok()}),
                 Some(rollback),
-                "changed_capture_failed",
+                "paired_capture_failed",
             )?;
-            return Err(error).context("changed capture failed; guarded rollback was attempted");
+            return Err(error).context("paired capture failed; guarded rollback was attempted");
         }
     };
 
-    let analysis = match evaluate_statistical_experiment(
+    let analysis = match evaluate_paired_statistical_experiment(
         &baseline,
         &aa,
-        &changed,
+        &paired,
         BOOTSTRAP_RESAMPLES,
         created_at,
     ) {
@@ -437,7 +458,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 Some(rollback),
                 "analysis_failed",
             )?;
-            return Err(anyhow::anyhow!(error)).context("statistical experiment analysis failed");
+            return Err(anyhow::anyhow!(error)).context("paired statistical analysis failed");
         }
     };
     experiment.statistical_analysis = Some(serde_json::to_value(&analysis)?);
@@ -571,9 +592,13 @@ pub fn run(args: &[String]) -> Result<()> {
         "aa_session_ids": experiment.aa_session_ids,
         "changed_session_ids": experiment.changed_session_ids,
         "capture_seconds": capture_seconds,
-        "baseline_repetitions": repetitions,
+        "settle_seconds": settle_seconds,
+        "paired_blocks": paired.len(),
+        "paired_capture_order": paired.iter().map(|block| block.capture_order).collect::<Vec<_>>(),
+        "initial_baseline_repetitions": repetitions,
         "aa_repetitions": aa_repetitions,
-        "changed_repetitions": repetitions,
+        "paired_original_repetitions": paired.len(),
+        "paired_candidate_repetitions": paired.len(),
         "database": database.display().to_string(),
         "capture_directory": capture_dir.display().to_string(),
         "rollback": rollback.clone(),
@@ -644,6 +669,237 @@ fn capture_phase(
         results.push(repetition);
     }
     Ok(results)
+}
+
+fn counterbalanced_orders(
+    repetitions: usize,
+    seed: u64,
+) -> Result<Vec<PairedCaptureOrder>> {
+    if repetitions < 3 {
+        bail!("at least three paired blocks are required");
+    }
+
+    // Keep the final block original->candidate so the existing final
+    // verification/commit path sees the candidate as the active plan.
+    let mut orders = Vec::with_capacity(repetitions);
+    for _ in 0..((repetitions + 1) / 2 - 1) {
+        orders.push(PairedCaptureOrder::OriginalThenCandidate);
+    }
+    for _ in 0..(repetitions / 2) {
+        orders.push(PairedCaptureOrder::CandidateThenOriginal);
+    }
+
+    let mut state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    for index in (1..orders.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let selected = (state as usize) % (index + 1);
+        orders.swap(index, selected);
+    }
+    orders.push(PairedCaptureOrder::OriginalThenCandidate);
+    Ok(orders)
+}
+
+fn capture_paired_phase(
+    storage: &mut Storage,
+    experiment: &mut ExperimentRecord,
+    sessions: &mut Vec<BenchmarkSession>,
+    context: &CaptureContext<'_>,
+    transaction_id: &str,
+    original_guid: &str,
+    candidate_guid: &str,
+    repetitions: usize,
+    settle: Duration,
+    seed: u64,
+) -> Result<Vec<PairedRepetitionResult>> {
+    let orders = counterbalanced_orders(repetitions, seed)?;
+    let mut blocks = Vec::with_capacity(repetitions);
+
+    for (index, order) in orders.into_iter().enumerate() {
+        let repetition = index + 1;
+        let (first_guid, first_is_candidate, second_guid, second_is_candidate) = match order {
+            PairedCaptureOrder::OriginalThenCandidate => {
+                (original_guid, false, candidate_guid, true)
+            }
+            PairedCaptureOrder::CandidateThenOriginal => {
+                (candidate_guid, true, original_guid, false)
+            }
+        };
+
+        activate_and_settle_plan(
+            storage,
+            experiment,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            first_guid,
+            settle,
+        )?;
+        let first = capture_paired_sample(
+            storage,
+            experiment,
+            sessions,
+            context,
+            first_guid,
+            if first_is_candidate {
+                "paired-candidate"
+            } else {
+                "paired-original"
+            },
+            repetition,
+            repetitions,
+            first_is_candidate,
+        )?;
+
+        activate_and_settle_plan(
+            storage,
+            experiment,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            second_guid,
+            settle,
+        )?;
+        let second = capture_paired_sample(
+            storage,
+            experiment,
+            sessions,
+            context,
+            second_guid,
+            if second_is_candidate {
+                "paired-candidate"
+            } else {
+                "paired-original"
+            },
+            repetition,
+            repetitions,
+            second_is_candidate,
+        )?;
+
+        let (original, candidate) = if first_is_candidate {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        blocks.push(PairedRepetitionResult {
+            original,
+            candidate,
+            capture_order: order,
+        });
+    }
+
+    let final_active = current_active_plan()?;
+    if !final_active.eq_ignore_ascii_case(candidate_guid) {
+        bail!("paired capture sequence did not finish with the candidate power plan active");
+    }
+    Ok(blocks)
+}
+
+fn activate_and_settle_plan(
+    storage: &mut Storage,
+    experiment: &mut ExperimentRecord,
+    transaction_id: &str,
+    original_guid: &str,
+    candidate_guid: &str,
+    expected_guid: &str,
+    settle: Duration,
+) -> Result<()> {
+    let current = current_active_plan()?;
+    if !current.eq_ignore_ascii_case(expected_guid) {
+        if !current.eq_ignore_ascii_case(original_guid)
+            && !current.eq_ignore_ascii_case(candidate_guid)
+        {
+            bail!(
+                "active power plan changed independently to {current}; refusing to overwrite it"
+            );
+        }
+
+        set_active(expected_guid).context("failed to switch power plan between paired captures")?;
+        let verified = current_active_plan()?;
+        if !verified.eq_ignore_ascii_case(expected_guid) {
+            bail!("power plan switch was not verified; expected {expected_guid}, observed {verified}");
+        }
+        let status = if expected_guid.eq_ignore_ascii_case(candidate_guid) {
+            "paired_candidate_verified"
+        } else {
+            "paired_original_verified"
+        };
+        record_power_operation(
+            storage,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            Some(json!(verified)),
+            status,
+            unix_ms()?,
+        )?;
+        experiment.state = format!("{status}_settling");
+        experiment.updated_at_unix_ms = unix_ms()?;
+        storage.update_experiment(experiment)?;
+    }
+
+    let active = current_active_plan()?;
+    if !active.eq_ignore_ascii_case(expected_guid) {
+        bail!("active power plan changed before paired capture; expected {expected_guid}, observed {active}");
+    }
+    thread::sleep(settle);
+    let settled = current_active_plan()?;
+    if !settled.eq_ignore_ascii_case(expected_guid) {
+        bail!("active power plan changed during the settle interval; refusing to capture under an unknown condition");
+    }
+    Ok(())
+}
+
+fn capture_paired_sample(
+    storage: &mut Storage,
+    experiment: &mut ExperimentRecord,
+    sessions: &mut Vec<BenchmarkSession>,
+    context: &CaptureContext<'_>,
+    expected_power_plan: &str,
+    phase: &str,
+    index: usize,
+    repetitions: usize,
+    is_candidate: bool,
+) -> Result<RepetitionResult> {
+    let before = current_active_plan()?;
+    if !before.eq_ignore_ascii_case(expected_power_plan) {
+        bail!("active power plan changed before {phase} capture {index}; refusing to continue");
+    }
+
+    let (mut session, repetition) = capture_sample(
+        context,
+        &experiment.experiment_id,
+        expected_power_plan,
+        phase,
+        index,
+    )?;
+    let after = current_active_plan()?;
+    if !after.eq_ignore_ascii_case(expected_power_plan) {
+        session.validity = json!({
+            "valid":false,
+            "reason":"active power plan changed during paired capture",
+            "expected":expected_power_plan,
+            "observed":after,
+        });
+    }
+
+    storage.record_benchmark_session(&session)?;
+    let session_id = session.session_id.clone();
+    if is_candidate {
+        experiment.changed_session_ids.push(session_id);
+    } else {
+        experiment.baseline_session_ids.push(session_id);
+    }
+    sessions.push(session);
+    experiment.state = format!("{phase}_{index}_of_{repetitions}");
+    experiment.updated_at_unix_ms = unix_ms()?;
+    storage.update_experiment(experiment)?;
+
+    if !after.eq_ignore_ascii_case(expected_power_plan) {
+        bail!("power plan changed during paired capture; sample saved as invalid");
+    }
+    Ok(repetition)
 }
 
 fn capture_sample(
@@ -931,6 +1187,38 @@ fn unix_nanos() -> Result<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counterbalanced_orders_are_balanced_and_finish_on_candidate() {
+        for repetitions in 3..=MAX_REPETITIONS {
+            let orders = counterbalanced_orders(repetitions, 0x5eed)
+                .expect("valid repetition counts should produce an order");
+            let original_first = orders
+                .iter()
+                .filter(|order| **order == PairedCaptureOrder::OriginalThenCandidate)
+                .count();
+            let candidate_first = repetitions - original_first;
+
+            assert_eq!(orders.len(), repetitions);
+            assert!(original_first.abs_diff(candidate_first) <= 1);
+            assert_eq!(
+                orders.last(),
+                Some(&PairedCaptureOrder::OriginalThenCandidate)
+            );
+        }
+    }
+
+    #[test]
+    fn counterbalanced_orders_are_reproducible_for_the_same_seed() {
+        assert_eq!(
+            counterbalanced_orders(7, 42).expect("order should be created"),
+            counterbalanced_orders(7, 42).expect("same seed should reproduce order")
+        );
+        assert_ne!(
+            counterbalanced_orders(7, 42).expect("order should be created"),
+            counterbalanced_orders(7, 43).expect("different seed should change order")
+        );
+    }
 
     #[test]
     fn aa_calibration_uses_at_least_two_complete_pairs() {
