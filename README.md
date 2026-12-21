@@ -44,7 +44,8 @@ local unless the user exports or publishes them.
 
 - `crates/gui`: native eframe/egui desktop app with Dashboard, Hardware, CPU,
   GPU, Memory, Latency, Benchmark, Optimizer, Profiles, Settings, History, and
-  Restore Center sections.
+  Restore Center sections; user-level Windows startup and a resident tray menu
+  are available on Windows builds.
 - `crates/diag-cli`: live diagnostics, approved power-plan apply/restore,
   PresentMon capture/summarization, profile commands, and transaction history.
 - `crates/telemetry`, `crates/gpu`, `crates/hardware`, `crates/osinfo`: live
@@ -110,8 +111,10 @@ measurement input requirements, and verified dependency versions.
   on the target machine. The original High Performance scheme was verified as active.
 - PresentMon capture can start an installed PresentMon executable with caller
   supplied process/timing arguments and parse the resulting real CSV.
-- The automatic benchmark-to-apply optimization loop, service/startup writers,
-  and privileged named-pipe service are not yet implemented.
+- The automatic benchmark-to-apply all-settings optimization loop, privileged
+  named-pipe service and complete background service are not yet implemented.
+- The GUI's own per-user startup registration and system-tray integration are
+  implemented; they do not enable or modify startup entries for other apps.
 - GUI charts and in-session history contain only samples collected on this
   machine. Missing or unsupported metrics are reported as such, not estimated.
 - Integrated DPC/ISR/ETW latency analysis, automatic all-settings optimization,

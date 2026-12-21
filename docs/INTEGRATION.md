@@ -25,6 +25,21 @@ database read-only and only lists pending transactions; it does not perform
 restores from that inspection view. The Optimizer page is not yet a complete
 automatic Windows-tuning engine.
 
+On Windows, the GUI creates a system-tray icon with **Open WinOpt** and
+**Exit WinOpt** commands. Closing the main window hides it in the tray rather
+than terminating the process. The tray's Exit command fully quits WinOpt.
+
+The Settings page includes **Start WinOpt with Windows (hidden in the tray)**.
+When enabled, WinOpt writes only its own value under the current user's
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, using the
+current executable path and the `--background` argument. The setting is read
+back from that key on every launch, so it remains selected after a reboot.
+No administrator permission or Windows service is required. If the executable
+is moved, the GUI reports that the saved path is stale so the entry can be
+refreshed. If another command already owns the WinOpt value name, WinOpt
+refuses to overwrite or delete it. If tray creation fails during a background
+launch, the application shows its main window instead of remaining invisible.
+
 ## Diagnostic CLI
 
 ```powershell
@@ -106,8 +121,10 @@ attempt; an independent power-plan change is never overwritten.
 ## Dependencies and release build
 
 The workspace requires Rust 1.89 or newer. The GUI uses the eframe/egui 0.31
-series. The GUI no longer starts a Tokio runtime for telemetry; a dedicated
-worker thread samples the persistent system telemetry provider.
+series, `tray-icon 0.24.1` for the Windows tray icon and `winreg 0.56.0` for
+the current-user startup entry. The GUI no longer starts a Tokio runtime for
+telemetry; a dedicated worker thread samples the persistent system telemetry
+provider.
 
 Validate the optimized workspace profile:
 

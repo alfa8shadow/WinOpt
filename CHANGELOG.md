@@ -19,3 +19,6 @@
 - Public documentation and Windows CI.
 - The optimizer supports paired-block bootstrap analysis with counterbalanced capture-order validation and separate confidence intervals for 1% low FPS, p95/p99 frame times and frame-time variance.
 - The CLI experiment now uses randomized, balanced A/B pairs with a configurable settle interval before each capture; candidate decisions are based on paired confidence intervals.
+- Added a persistent Windows startup toggle that registers only WinOpt under the current user Run key and launches with --background.
+- Added a system-tray icon with Open and Exit actions; closing the main window hides it in the tray, while tray Exit fully terminates the application.
+- Startup registration verifies the written command, protects conflicting Run values, and reports stale executable paths.
