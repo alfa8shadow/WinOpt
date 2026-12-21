@@ -26,3 +26,7 @@ winopt-profiles = { path = "../profiles" }
 base64.workspace = true
 winopt-i18n = { path = "../i18n" }
 winopt-optimizer = { path = "../optimizer" }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "=0.24.1"
+winreg = "=0.56.0"

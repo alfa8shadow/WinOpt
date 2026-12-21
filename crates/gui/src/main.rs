@@ -1,3 +1,8 @@
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
+mod tray;
+
 use eframe::egui;
 use egui_plot::{Line, Plot};
 use std::{
@@ -38,12 +43,24 @@ fn main() -> eframe::Result<()> {
         .with_max_level(tracing::Level::INFO)
         .try_init();
     info!("starting WinOpt live controlled desktop application");
-    let options = eframe::NativeOptions::default();
+
+    #[cfg(windows)]
+    let start_in_background = std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--background");
+    #[cfg(not(windows))]
+    let start_in_background = false;
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_visible(!start_in_background),
+        ..Default::default()
+    };
     eframe::run_native(
         "WinOpt",
         options,
-        Box::new(|_creation_context| {
-            WinOptApp::new().map(|app| Box::new(app) as Box<dyn eframe::App>)
+        Box::new(move |creation_context| {
+            WinOptApp::new(start_in_background, &creation_context.egui_ctx)
+                .map(|app| Box::new(app) as Box<dyn eframe::App>)
         }),
     )
 }
@@ -110,10 +127,23 @@ struct WinOptApp {
     automatic_enabled: bool,
     automatic_policy: AutomaticSafetyPolicy,
     automatic_status_text: Option<String>,
+    #[cfg(windows)]
+    tray: Option<tray::TrayIntegration>,
+    #[cfg(windows)]
+    startup_enabled: bool,
+    #[cfg(windows)]
+    startup_status_text: Option<String>,
+    #[cfg(windows)]
+    tray_status_text: Option<String>,
+    #[cfg(windows)]
+    exit_requested: bool,
 }
 
 impl WinOptApp {
-    fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    fn new(
+        start_in_background: bool,
+        egui_context: &egui::Context,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (sender, receiver) = mpsc::channel();
         let telemetry_shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&telemetry_shutdown);
@@ -167,11 +197,37 @@ impl WinOptApp {
                 }
             })?;
 
+        let localizer = Localizer::new();
+
+        #[cfg(windows)]
+        let (tray, tray_status_text) = match tray::TrayIntegration::new() {
+            Ok(tray) => (Some(tray), None),
+            Err(error) => (None, Some(error)),
+        };
+
+        #[cfg(windows)]
+        let (startup_enabled, startup_status_text) = match startup::status() {
+            Ok(status) => (
+                status.enabled,
+                status.warning(localizer.language() == Language::Russian),
+            ),
+            Err(error) => (false, Some(error)),
+        };
+
+        #[cfg(windows)]
+        if start_in_background && tray.is_none() {
+            // Do not leave an invisible process running when Windows cannot
+            // create its tray icon; show the UI and explain the problem.
+            egui_context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        #[cfg(not(windows))]
+        let _ = (start_in_background, egui_context);
+
         Ok(Self {
             telemetry_thread: Some(telemetry_thread),
             telemetry_shutdown,
             receiver,
-            localizer: Localizer::new(),
+            localizer,
             readings: VecDeque::with_capacity(HISTORY_LIMIT),
             selected_section: Section::Dashboard,
             hardware: HardwareReport::detect(),
@@ -217,6 +273,16 @@ impl WinOptApp {
             automatic_enabled: false,
             automatic_policy: AutomaticSafetyPolicy::Conservative,
             automatic_status_text: None,
+            #[cfg(windows)]
+            tray,
+            #[cfg(windows)]
+            startup_enabled,
+            #[cfg(windows)]
+            startup_status_text,
+            #[cfg(windows)]
+            tray_status_text,
+            #[cfg(windows)]
+            exit_requested: false,
         })
     }
 
@@ -1776,6 +1842,72 @@ impl WinOptApp {
         if let Some(status) = &self.registry_status_text {
             ui.label(status);
         }
+
+        #[cfg(windows)]
+        {
+            ui.separator();
+            let russian = self.localizer.language() == Language::Russian;
+            ui.heading(if russian {
+                "Автозапуск и системный трей"
+            } else {
+                "Startup and system tray"
+            });
+            ui.label(if russian {
+                "При входе в Windows WinOpt запускается скрытым окном и остаётся доступен через значок в трее. Закрытие окна скрывает его в трей; пункт Exit WinOpt полностью завершает программу."
+            } else {
+                "At Windows sign-in, WinOpt starts with its window hidden and stays available from the tray. Closing the window hides it; Exit WinOpt in the tray menu fully quits the application."
+            });
+
+            if let Some(error) = &self.tray_status_text {
+                ui.colored_label(egui::Color32::YELLOW, error);
+            }
+
+            let can_change_startup = self.tray.is_some() || self.startup_enabled;
+            let mut desired = self.startup_enabled;
+            let label = if russian {
+                "Запускать WinOpt вместе с Windows (в свёрнутом виде)"
+            } else {
+                "Start WinOpt with Windows (hidden in the tray)"
+            };
+            if ui
+                .add_enabled(
+                    can_change_startup,
+                    egui::Checkbox::new(&mut desired, label),
+                )
+                .changed()
+            {
+                match startup::set_enabled(desired) {
+                    Ok(status) => {
+                        self.startup_enabled = status.enabled;
+                        self.startup_status_text =
+                            status.warning(self.localizer.language() == Language::Russian);
+                    }
+                    Err(error) => {
+                        self.startup_enabled = startup::status()
+                            .map(|status| status.enabled)
+                            .unwrap_or(false);
+                        self.startup_status_text = Some(error);
+                    }
+                }
+            }
+
+            if let Some(status) = &self.startup_status_text {
+                ui.colored_label(egui::Color32::YELLOW, status);
+            }
+            if self.tray.is_none() {
+                ui.label(if russian {
+                    "Автозапуск недоступен, пока не удалось создать значок системного трея."
+                } else {
+                    "Startup cannot be enabled until the system-tray icon can be created."
+                });
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            ui.separator();
+            ui.label("Windows startup and system-tray integration are available on Windows builds.");
+        }
     }
 
     fn history(&self, ui: &mut egui::Ui) {
@@ -1962,6 +2094,30 @@ impl Drop for WinOptApp {
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.refresh_readings();
+
+        #[cfg(windows)]
+        {
+            if let Some(action) = self.tray.as_ref().and_then(tray::TrayIntegration::poll_action) {
+                match action {
+                    tray::TrayAction::ShowWindow => {
+                        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    tray::TrayAction::ExitApplication => {
+                        self.exit_requested = true;
+                        context.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+
+            let close_requested =
+                context.input(|input| input.viewport().close_requested());
+            if close_requested && self.tray.is_some() && !self.exit_requested {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
         context.request_repaint_after(Duration::from_secs(1));
         context.set_visuals(egui::Visuals {
             dark_mode: true,
