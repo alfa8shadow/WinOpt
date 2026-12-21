@@ -60,7 +60,7 @@ impl TelemetrySampler {
             .system
             .cpus()
             .iter()
-            .map(|cpu| cpu.cpu_usage())
+            .map(|cpu| cpu.usage())
             .collect();
         if let Some(invalid) = per_core_usage_percent
             .iter()
