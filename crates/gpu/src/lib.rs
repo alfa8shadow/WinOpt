@@ -61,10 +61,10 @@ impl GpuSampler {
     }
 
     pub fn sample(&mut self) -> GpuProbeResult {
-        if let Some(nvml) = &self.nvml {
-            if let GpuProbeResult::Available(sample) = probe_with_nvml(nvml) {
-                return GpuProbeResult::Available(sample);
-            }
+        if let Some(nvml) = &self.nvml
+            && let GpuProbeResult::Available(sample) = probe_with_nvml(nvml)
+        {
+            return GpuProbeResult::Available(sample);
         }
 
         if self.fallback_result.is_none() {
