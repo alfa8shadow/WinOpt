@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release
+      - name: Create checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release | Out-Null
+          Copy-Item target/release/winopt-gui.exe release/
+          Copy-Item target/release/winopt-diag.exe release/
+          Compress-Archive -Path release/winopt-gui.exe,release/winopt-diag.exe -DestinationPath release/WinOpt-windows-x64.zip -Force
+          Get-FileHash release/winopt-gui.exe -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash, "winopt-gui.exe" } |
+            Set-Content release/SHA256SUMS.txt -Encoding ASCII
+          Get-FileHash release/winopt-diag.exe -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash, "winopt-diag.exe" } |
+            Add-Content release/SHA256SUMS.txt
+          Get-FileHash release/WinOpt-windows-x64.zip -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash, "WinOpt-windows-x64.zip" } |
+            Add-Content release/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winopt-windows-x64
+          path: |
+            release/WinOpt-windows-x64.zip
+            release/SHA256SUMS.txt

@@ -1,0 +1,8 @@
+/target
+/crates/*/target
+*.pdb
+*.exe
+*.db
+*.db-shm
+*.db-wal
+/release

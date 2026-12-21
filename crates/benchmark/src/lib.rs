@@ -1,0 +1,670 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus},
+};
+
+#[derive(Debug)]
+pub struct PresentMonCapture {
+    executable: PathBuf,
+    output: PathBuf,
+    child: Option<Child>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElevationDiagnostic {
+    pub present_elevated: bool,
+    pub presentmon_path: String,
+    pub exit_code: Option<i32>,
+    pub stdout: Option<String>,
+    pub stderr: Option<String>,
+    pub exact_blocker: Option<String>,
+}
+
+pub fn diagnose_presentmon_elevation(presentmon: impl AsRef<Path>) -> ElevationDiagnostic {
+    let presentmon_path = presentmon.as_ref().display().to_string();
+    let elevated = is_elevated();
+    ElevationDiagnostic {
+        present_elevated: elevated,
+        presentmon_path,
+        exit_code: None,
+        stdout: None,
+        stderr: None,
+        exact_blocker: if elevated {
+            None
+        } else {
+            Some(
+                "PresentMon ETW capture requires an administrator/elevated process. \
+                 Launch PowerShell as Administrator and run WinOpt or PresentMon there."
+                    .to_owned(),
+            )
+        },
+    }
+}
+
+fn is_elevated() -> bool {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .eq_ignore_ascii_case("True"),
+        _ => false,
+    }
+}
+
+impl PresentMonCapture {
+    pub fn start(
+        executable: impl Into<PathBuf>,
+        output: impl Into<PathBuf>,
+        arguments: &[String],
+    ) -> Result<Self, BenchmarkError> {
+        let executable = executable.into();
+        let output = output.into();
+        if !executable.is_file() {
+            return Err(BenchmarkError::CaptureUnavailable(format!(
+                "PresentMon executable was not found: {}",
+                executable.display()
+            )));
+        }
+        if !is_elevated() {
+            let diagnostic = diagnose_presentmon_elevation(&executable);
+            return Err(BenchmarkError::CaptureUnavailable(
+                diagnostic.exact_blocker.unwrap_or_else(|| {
+                    "PresentMon requires elevated ETW capture permissions".to_owned()
+                }),
+            ));
+        }
+        if output.as_os_str().is_empty() {
+            return Err(BenchmarkError::CaptureUnavailable(
+                "capture output path is empty".to_owned(),
+            ));
+        }
+        let mut command = Command::new(&executable);
+        command.args(arguments);
+        let child = command
+            .spawn()
+            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))?;
+        Ok(Self {
+            executable,
+            output,
+            child: Some(child),
+        })
+    }
+
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    pub fn wait(&mut self) -> Result<ExitStatus, BenchmarkError> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or(BenchmarkError::CaptureNotRunning)?;
+        child
+            .wait()
+            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))
+    }
+
+    pub fn stop(&mut self) -> Result<(), BenchmarkError> {
+        let child = self
+            .child
+            .as_mut()
+            .ok_or(BenchmarkError::CaptureNotRunning)?;
+        child
+            .kill()
+            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))?;
+        let _ = child.wait();
+        self.child = None;
+        Ok(())
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match &mut self.child {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => false,
+            },
+            None => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameRecord {
+    pub timestamp_seconds: f64,
+    pub frame_time_ms: f64,
+    pub dropped: bool,
+}
+
+impl FrameRecord {
+    pub fn validate(&self) -> Result<(), BenchmarkError> {
+        if !self.timestamp_seconds.is_finite() || self.timestamp_seconds < 0.0 {
+            return Err(BenchmarkError::InvalidFrame(
+                "timestamp must be finite and non-negative".to_owned(),
+            ));
+        }
+        if !self.frame_time_ms.is_finite() || self.frame_time_ms <= 0.0 {
+            return Err(BenchmarkError::InvalidFrame(
+                "frame time must be finite and greater than zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FpsRecord {
+    pub frame_count: usize,
+    pub elapsed_seconds: f64,
+    pub average_fps: f64,
+    pub median_fps: f64,
+    pub one_percent_low_fps: f64,
+    pub point_one_percent_low_fps: f64,
+    pub p95_frametime_ms: f64,
+    pub p99_frametime_ms: f64,
+    pub frametime_variance_ms2: f64,
+    pub cpu_timing_metrics_available: bool,
+    pub gpu_timing_metrics_available: bool,
+}
+
+impl FpsRecord {
+    pub fn from_frames(frames: &[FrameRecord]) -> Result<Self, BenchmarkError> {
+        if frames.is_empty() {
+            return Err(BenchmarkError::NoFrames);
+        }
+        for frame in frames {
+            frame.validate()?;
+        }
+
+        let mut frame_times: Vec<f64> = frames.iter().map(|frame| frame.frame_time_ms).collect();
+        frame_times.sort_by(f64::total_cmp);
+        let elapsed_ms: f64 = frame_times.iter().sum();
+        let median_frame_time = {
+            let middle = frame_times.len() / 2;
+            if frame_times.len() % 2 == 0 {
+                frame_times[middle - 1] * 0.5 + frame_times[middle] * 0.5
+            } else {
+                frame_times[middle]
+            }
+        };
+        let mean_ms = elapsed_ms / frames.len() as f64;
+        let variance_ms2 = frame_times
+            .iter()
+            .map(|value| (value - mean_ms) * (value - mean_ms))
+            .sum::<f64>()
+            / frames.len() as f64;
+        let percentile_frame_time = |percentile: f64| {
+            let rank = ((frame_times.len() as f64 * percentile).ceil() as usize)
+                .saturating_sub(1)
+                .min(frame_times.len() - 1);
+            frame_times[rank]
+        };
+        let low_fps = |percentile: f64| 1000.0 / percentile_frame_time(percentile);
+
+        Ok(Self {
+            frame_count: frames.len(),
+            elapsed_seconds: elapsed_ms / 1000.0,
+            average_fps: frames.len() as f64 / (elapsed_ms / 1000.0),
+            median_fps: 1000.0 / median_frame_time,
+            one_percent_low_fps: low_fps(0.99),
+            point_one_percent_low_fps: low_fps(0.999),
+            p95_frametime_ms: percentile_frame_time(0.95),
+            p99_frametime_ms: percentile_frame_time(0.99),
+            frametime_variance_ms2: variance_ms2,
+            cpu_timing_metrics_available: false,
+            gpu_timing_metrics_available: false,
+        })
+    }
+}
+
+pub trait FrameSource {
+    fn frames(&mut self) -> Result<Vec<FrameRecord>, BenchmarkError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentMonFormat {
+    Json,
+    Csv,
+}
+
+pub struct PresentMonSource {
+    path: PathBuf,
+    format: PresentMonFormat,
+}
+
+impl PresentMonSource {
+    pub fn new(path: impl Into<PathBuf>, format: PresentMonFormat) -> Self {
+        Self {
+            path: path.into(),
+            format,
+        }
+    }
+}
+
+impl FrameSource for PresentMonSource {
+    fn frames(&mut self) -> Result<Vec<FrameRecord>, BenchmarkError> {
+        let file = File::open(&self.path)?;
+        match self.format {
+            PresentMonFormat::Json => parse_presentmon_json(BufReader::new(file)),
+            PresentMonFormat::Csv => parse_presentmon_csv(BufReader::new(file)),
+        }
+    }
+}
+
+pub fn parse_presentmon_json(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
+    let value: serde_json::Value = serde_json::from_reader(reader)?;
+    let rows = match &value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Object(object) => object
+            .iter()
+            .find(|(key, value)| {
+                ["presentevents", "events", "frames"].contains(&key.to_ascii_lowercase().as_str())
+                    && value.is_array()
+            })
+            .and_then(|(_, value)| value.as_array())
+            .ok_or(BenchmarkError::MissingFrameRows)?,
+        _ => return Err(BenchmarkError::MissingFrameRows),
+    };
+
+    rows.iter()
+        .map(|row| {
+            let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
+            let timestamp =
+                find_json_value(object, &["TimeInSeconds", "timestamp_seconds", "timestamp"])
+                    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
+            let frame_time = find_json_value(
+                object,
+                &[
+                    "MsBetweenPresents",
+                    "frame_time_ms",
+                    "MsBetweenDisplayChange",
+                ],
+            )
+            .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+            let dropped = find_json_value(object, &["Dropped", "dropped"])
+                .map(parse_bool_value)
+                .transpose()?
+                .unwrap_or(false);
+            let frame = FrameRecord {
+                timestamp_seconds: parse_number_value(timestamp)?,
+                frame_time_ms: parse_number_value(frame_time)?,
+                dropped,
+            };
+            frame.validate()?;
+            Ok(frame)
+        })
+        .collect()
+}
+
+pub fn parse_presentmon_csv(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+    let headers = reader.headers()?.clone();
+    let timestamp_index = find_header(
+        &headers,
+        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+    )
+    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
+    let frame_time_index = find_header(
+        &headers,
+        &[
+            "MsBetweenPresents",
+            "frame_time_ms",
+            "MsBetweenDisplayChange",
+        ],
+    )
+    .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+    let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
+
+    reader
+        .records()
+        .map(|row| {
+            let row = row?;
+            let timestamp_seconds = parse_number_text(
+                row.get(timestamp_index)
+                    .ok_or(BenchmarkError::InvalidFrameRow)?,
+            )?;
+            let frame_time_ms = parse_number_text(
+                row.get(frame_time_index)
+                    .ok_or(BenchmarkError::InvalidFrameRow)?,
+            )?;
+            let dropped = dropped_index
+                .and_then(|index| row.get(index))
+                .map(parse_bool_text)
+                .transpose()?
+                .unwrap_or(false);
+            let frame = FrameRecord {
+                timestamp_seconds,
+                frame_time_ms,
+                dropped,
+            };
+            frame.validate()?;
+            Ok(frame)
+        })
+        .collect()
+}
+
+fn find_header(headers: &csv::StringRecord, aliases: &[&str]) -> Option<usize> {
+    headers.iter().position(|header| {
+        aliases
+            .iter()
+            .any(|alias| header.eq_ignore_ascii_case(alias))
+    })
+}
+
+fn find_json_value<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    aliases: &[&str],
+) -> Option<&'a serde_json::Value> {
+    object.iter().find_map(|(key, value)| {
+        aliases
+            .iter()
+            .any(|alias| key.eq_ignore_ascii_case(alias))
+            .then_some(value)
+    })
+}
+
+fn parse_number_value(value: &serde_json::Value) -> Result<f64, BenchmarkError> {
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().ok_or(BenchmarkError::InvalidNumber),
+        serde_json::Value::String(text) => parse_number_text(text),
+        _ => Err(BenchmarkError::InvalidNumber),
+    }
+}
+
+fn parse_number_text(text: &str) -> Result<f64, BenchmarkError> {
+    text.trim()
+        .parse()
+        .map_err(|_| BenchmarkError::InvalidNumber)
+}
+
+fn parse_bool_value(value: &serde_json::Value) -> Result<bool, BenchmarkError> {
+    match value {
+        serde_json::Value::Bool(value) => Ok(*value),
+        serde_json::Value::String(value) => parse_bool_text(value),
+        serde_json::Value::Number(value) if value.as_u64() == Some(0) => Ok(false),
+        serde_json::Value::Number(value) if value.as_u64() == Some(1) => Ok(true),
+        _ => Err(BenchmarkError::InvalidBoolean),
+    }
+}
+
+fn parse_bool_text(text: &str) -> Result<bool, BenchmarkError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" | "" => Ok(false),
+        _ => Err(BenchmarkError::InvalidBoolean),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComparisonDesign {
+    Aa,
+    Ab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Condition {
+    A,
+    B,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SamplePeriod {
+    First,
+    Second,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawSample {
+    pub period: SamplePeriod,
+    pub condition: Condition,
+    pub frame: FrameRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkBlock {
+    pub index: u32,
+    pub first_condition: Condition,
+    pub second_condition: Condition,
+    pub raw_samples: Vec<RawSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockComparison {
+    pub design: ComparisonDesign,
+    pub blocks: Vec<BenchmarkBlock>,
+}
+
+impl BlockComparison {
+    pub fn validate(&self) -> Result<(), BenchmarkError> {
+        if self.blocks.is_empty() {
+            return Err(BenchmarkError::NoBlocks);
+        }
+        for block in &self.blocks {
+            if block.raw_samples.is_empty() {
+                return Err(BenchmarkError::EmptyBlock(block.index));
+            }
+            match self.design {
+                ComparisonDesign::Aa if block.first_condition != block.second_condition => {
+                    return Err(BenchmarkError::InvalidBlock(block.index));
+                }
+                ComparisonDesign::Ab if block.first_condition == block.second_condition => {
+                    return Err(BenchmarkError::InvalidBlock(block.index));
+                }
+                _ => {}
+            }
+            let mut first_period_has_samples = false;
+            let mut second_period_has_samples = false;
+            for sample in &block.raw_samples {
+                let expected_condition = match sample.period {
+                    SamplePeriod::First => {
+                        first_period_has_samples = true;
+                        block.first_condition
+                    }
+                    SamplePeriod::Second => {
+                        second_period_has_samples = true;
+                        block.second_condition
+                    }
+                };
+                if sample.condition != expected_condition {
+                    return Err(BenchmarkError::InvalidBlock(block.index));
+                }
+                sample.frame.validate()?;
+            }
+            if !first_period_has_samples || !second_period_has_samples {
+                return Err(BenchmarkError::InvalidBlock(block.index));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_presentmon_file(
+    path: impl AsRef<Path>,
+    format: PresentMonFormat,
+) -> Result<Vec<FrameRecord>, BenchmarkError> {
+    let file = File::open(path)?;
+    match format {
+        PresentMonFormat::Json => parse_presentmon_json(BufReader::new(file)),
+        PresentMonFormat::Csv => parse_presentmon_csv(BufReader::new(file)),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BenchmarkError {
+    #[error("I/O error while reading PresentMon data: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid PresentMon CSV: {0}")]
+    Csv(#[from] csv::Error),
+    #[error("invalid PresentMon JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("PresentMon input does not contain a frame array")]
+    MissingFrameRows,
+    #[error("PresentMon row is not an object or CSV record")]
+    InvalidFrameRow,
+    #[error("PresentMon data is missing required field {0}")]
+    MissingField(&'static str),
+    #[error("PresentMon data contains an invalid numeric value")]
+    InvalidNumber,
+    #[error("PresentMon data contains an invalid dropped-frame flag")]
+    InvalidBoolean,
+    #[error("invalid frame: {0}")]
+    InvalidFrame(String),
+    #[error("no frame records were provided")]
+    NoFrames,
+    #[error("no benchmark blocks were provided")]
+    NoBlocks,
+    #[error("benchmark block {0} has no raw samples")]
+    EmptyBlock(u32),
+    #[error("benchmark block {0} does not match its A/A or A/B design")]
+    InvalidBlock(u32),
+    #[error("PresentMon capture is unavailable: {0}")]
+    CaptureUnavailable(String),
+    #[error("PresentMon capture is not running")]
+    CaptureNotRunning,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn elevation_diagnostic_never_suggests_silent_elevation() {
+        let diagnostic =
+            diagnose_presentmon_elevation(r"C:\Program Files\PresentMon\PresentMon.exe");
+        if !diagnostic.present_elevated {
+            assert!(
+                diagnostic
+                    .exact_blocker
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("administrator")
+            );
+        }
+    }
+
+    #[test]
+    fn capture_rejects_missing_presentmon_executable() {
+        let result =
+            PresentMonCapture::start(r"C:\missing\PresentMon.exe", r"C:\missing\capture.csv", &[]);
+        assert!(matches!(result, Err(BenchmarkError::CaptureUnavailable(_))));
+    }
+
+    #[test]
+    fn parses_presentmon_csv_rows_without_generating_samples() {
+        let data = "TimeInSeconds,MsBetweenPresents,Dropped\n1.0,16.7,0\n1.0167,20.0,1\n";
+        let frames = parse_presentmon_csv(Cursor::new(data)).expect("CSV should parse");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].timestamp_seconds, 1.0);
+        assert_eq!(frames[0].frame_time_ms, 16.7);
+        assert!(frames[1].dropped);
+    }
+
+    #[test]
+    fn parses_presentmon_json_event_arrays() {
+        let data = r#"{"PresentEvents":[{"TimeInSeconds":2.0,"MsBetweenPresents":10.0}]}"#;
+        let frames = parse_presentmon_json(Cursor::new(data)).expect("JSON should parse");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].frame_time_ms, 10.0);
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_measurements() {
+        assert!(matches!(
+            parse_presentmon_csv(Cursor::new("TimeInSeconds\n1\n")),
+            Err(BenchmarkError::MissingField("MsBetweenPresents"))
+        ));
+        let invalid = r#"[{"TimeInSeconds":1,"MsBetweenPresents":0}]"#;
+        assert!(matches!(
+            parse_presentmon_json(Cursor::new(invalid)),
+            Err(BenchmarkError::InvalidFrame(_))
+        ));
+    }
+
+    #[test]
+    fn summarizes_only_measured_frame_records() {
+        let frames = [
+            FrameRecord {
+                timestamp_seconds: 0.0,
+                frame_time_ms: 10.0,
+                dropped: false,
+            },
+            FrameRecord {
+                timestamp_seconds: 0.01,
+                frame_time_ms: 20.0,
+                dropped: false,
+            },
+        ];
+        let fps = FpsRecord::from_frames(&frames).expect("measurements should summarize");
+        assert_eq!(fps.frame_count, 2);
+        assert!((fps.average_fps - (2000.0 / 30.0)).abs() < f64::EPSILON);
+        assert_eq!(fps.one_percent_low_fps, 50.0);
+    }
+
+    #[test]
+    fn validates_aa_and_ab_blocks_with_raw_samples() {
+        let frame = FrameRecord {
+            timestamp_seconds: 1.0,
+            frame_time_ms: 16.0,
+            dropped: false,
+        };
+        let block = |first_condition, second_condition| BenchmarkBlock {
+            index: 0,
+            first_condition,
+            second_condition,
+            raw_samples: vec![
+                RawSample {
+                    period: SamplePeriod::First,
+                    condition: first_condition,
+                    frame: frame.clone(),
+                },
+                RawSample {
+                    period: SamplePeriod::Second,
+                    condition: second_condition,
+                    frame: frame.clone(),
+                },
+            ],
+        };
+        assert!(
+            BlockComparison {
+                design: ComparisonDesign::Aa,
+                blocks: vec![block(Condition::A, Condition::A)],
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            BlockComparison {
+                design: ComparisonDesign::Ab,
+                blocks: vec![block(Condition::A, Condition::B)],
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            BlockComparison {
+                design: ComparisonDesign::Ab,
+                blocks: vec![block(Condition::A, Condition::A)],
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

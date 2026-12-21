@@ -1,0 +1,29 @@
+[package]
+name = "winopt-gui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui_plot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+winopt-benchmark = { path = "../benchmark" }
+winopt-gpu = { path = "../gpu" }
+winopt-hardware = { path = "../hardware" }
+winopt-osinfo = { path = "../osinfo" }
+winopt-recovery = { path = "../recovery" }
+winopt-storage = { path = "../storage" }
+winopt-telemetry = { path = "../telemetry" }
+winopt-power = { path = "../power" }
+winopt-rollback = { path = "../rollback" }
+serde_json.workspace = true
+sysinfo.workspace = true
+winopt-registry = { path = "../registry" }
+winopt-profiles = { path = "../profiles" }
+base64.workspace = true
+winopt-i18n = { path = "../i18n" }
+winopt-optimizer = { path = "../optimizer" }

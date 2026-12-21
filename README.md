@@ -1,0 +1,119 @@
+# WinOpt
+
+WinOpt is an open-source, evidence-driven Windows performance optimizer for
+Windows 10 and 11. It combines hardware discovery, live telemetry, PresentMon
+benchmarking, reversible setting transactions and statistical experiment
+analysis.
+
+WinOpt is not a universal tweaker. It must discover supported capabilities,
+explain candidates, require explicit approval and preserve exact rollback state.
+
+## Development status
+
+The project has working power-plan and documented registry transaction
+backends, SQLite history, external PresentMon capture support and a native
+egui interface. Privileged service infrastructure, full automatic profiles,
+firmware operations and real elevated game captures are not yet complete.
+
+No security feature is disabled automatically.
+
+## Supported platforms
+
+The implementation is intended for Windows 10/11 x64 and dynamically detects
+CPU/RAM/OS/NVIDIA telemetry where available. Intel and AMD CPU vendors,
+NVIDIA/AMD/Intel GPU vendors and desktop/laptop configurations are represented
+as compatibility inputs, not assumed hardware-specific defaults.
+
+Unavailable APIs, absent drivers and unsupported features are reported rather
+than fabricated.
+
+## CLI examples
+
+See [CLI documentation](docs/CLI.md). Mutating commands require explicit
+approval and generally require a SQLite transaction database.
+
+PresentMon capture may require administrator/elevated privileges. WinOpt
+reports elevation requirements and does not silently request elevation.
+
+## Privacy
+
+WinOpt has no telemetry upload. Transaction databases and benchmark files stay
+local unless the user exports or publishes them.
+
+## Applications
+
+- `crates/gui`: native eframe/egui desktop app with Dashboard, Hardware, CPU,
+  GPU, Memory, Latency, Benchmark, Optimizer, Profiles, Settings, History, and
+  Restore Center sections.
+- `crates/diag-cli`: live diagnostics, approved power-plan apply/restore,
+  PresentMon capture/summarization, profile commands, and transaction history.
+- `crates/telemetry`, `crates/gpu`, `crates/hardware`, `crates/osinfo`: live
+  CPU/memory telemetry, optional NVIDIA NVML probe, detected hardware and OS
+  information.
+- `crates/benchmark`: real external PresentMon capture and CSV/JSON parsing,
+  measured A/A or A/B comparison contracts.
+- `crates/power`: supported powercfg discovery, apply and exact active-plan verification.
+- `crates/optimizer`, `crates/profiles`: evidence-gated investigation and
+  explicit executable-path matching contracts.
+- `crates/storage`, `crates/rollback`, `crates/recovery`: SQLite WAL transaction
+  records, original/proposed/applied values, state transitions and rollback.
+- Remaining inventory crates define read-only observation and inventory
+  contracts; they are not setting writers or privileged system services.
+
+## Development
+
+```powershell
+cargo fmt --check
+cargo check --workspace
+cargo test --workspace
+cargo build --workspace --release
+```
+
+Run the applications:
+
+```powershell
+cargo run -p winopt-gui
+cargo run -p winopt-diag -- --json
+```
+
+## Release package
+
+Create a Windows x64 package and SHA-256 checksums:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version v0.1.0
+```
+
+The package is written to `release/WinOpt-v0.1.0-windows-x64.zip` with
+`release/SHA256SUMS.txt`. Extract the ZIP and launch `winopt-gui.exe`.
+
+See [integration documentation](docs/INTEGRATION.md) for CLI commands,
+measurement input requirements, and verified dependency versions.
+
+## Status and limitations
+
+- Real power-plan and REG_DWORD operations are connected to SQLite transactions.
+- Real `GameDVR\AppCaptureEnabled` was changed from `0` to `1` and restored to
+  `0` on the target machine; both verification and exact rollback succeeded.
+- Running process detection, optimization candidates and process-based
+  PresentMon CLI capture are implemented.
+- CLI experiment workflow performs baseline capture, apply, verification,
+  changed capture, measured keep/rollback decision and SQLite recording.
+- Automatic mode provides candidate assessment and explicitly refuses to change
+  settings when real baseline/changed measurements are unavailable.
+
+- Native GUI and CLI are compiled and launchable.
+- One reversible Windows power-plan operation has been applied and rolled back
+  on the target machine. The original High Performance scheme was verified as active.
+- PresentMon capture can start an installed PresentMon executable with caller
+  supplied process/timing arguments and parse the resulting real CSV.
+- The automatic benchmark-to-apply optimization loop, service/startup writers,
+  and privileged named-pipe service are not yet implemented.
+- GUI charts and in-session history contain only samples collected on this
+  machine. Missing or unsupported metrics are reported as such, not estimated.
+- Latency capture, process enumeration/profile discovery, benchmark capture,
+  optimizer-driven tuning, privileged service communication, and restore
+  execution are not implemented.
+- PresentMon analysis requires an externally captured CSV or JSON file.
+- Restore Center only inspects an existing transaction database using
+  read-only access. No Windows settings are modified anywhere in these stages.
