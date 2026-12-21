@@ -359,7 +359,15 @@ fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
         physical_cores: hardware.cpu.physical_cores,
         memory_gib,
         gpu_vendor: match probe_gpu() {
-            winopt_gpu::GpuProbeResult::Available(gpu) => format!("{:?}", gpu.vendor),
+            winopt_gpu::GpuProbeResult::Available(adapters) => {
+                let mut vendors: Vec<_> = adapters
+                    .iter()
+                    .map(|gpu| format!("{:?}", gpu.vendor))
+                    .collect();
+                vendors.sort();
+                vendors.dedup();
+                vendors.join(", ")
+            }
             _ => "Unknown".to_owned(),
         },
         ac_power,

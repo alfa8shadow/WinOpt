@@ -20,9 +20,9 @@ No security feature is disabled automatically.
 ## Supported platforms
 
 The implementation is intended for Windows 10/11 x64 and dynamically detects
-CPU/RAM/OS/NVIDIA telemetry where available. Intel and AMD CPU vendors,
-NVIDIA/AMD/Intel GPU vendors and desktop/laptop configurations are represented
-as compatibility inputs, not assumed hardware-specific defaults.
+CPU/RAM/OS telemetry plus every GPU adapter reported by Windows. NVIDIA live
+utilization, VRAM and temperature are sampled through NVML where supported;
+AMD/Intel adapters remain visible with unsupported live metrics left unknown.
 
 Unavailable APIs, absent drivers and unsupported features are reported rather
 than fabricated.
@@ -50,8 +50,8 @@ local unless the user exports or publishes them.
 - `crates/diag-cli`: live diagnostics, approved power-plan apply/restore,
   PresentMon capture/summarization, profile commands, and transaction history.
 - `crates/telemetry`, `crates/gpu`, `crates/hardware`, `crates/osinfo`: live
-  CPU/memory telemetry, optional NVIDIA NVML probe, detected hardware and OS
-  information.
+  CPU/memory/disk telemetry, all Windows-reported GPU adapters, and NVIDIA
+  NVML metrics where available; unsupported vendor metrics remain unavailable.
 - `crates/benchmark`: real external PresentMon capture and CSV/JSON parsing,
   measured A/A or A/B comparison contracts.
 - `crates/power`: supported powercfg discovery, apply and exact active-plan verification.

@@ -19,9 +19,12 @@ snapshot with each logical processor's reported frequency; physical-core
 mapping, NUMA placement, hybrid efficiency class and microcode stay explicitly
 unknown until a platform-specific provider exists. Samples are collected on a two-second cadence
 without rebuilding sampler state or blocking the UI thread. Missed intervals are skipped rather than
-queued as catch-up work. NVIDIA metrics are shown only when the optional NVML
-probe supplies them; unsupported metrics remain unavailable rather than being
-fabricated.
+queued as catch-up work. The GPU page lists all adapters reported by Windows,
+including hybrid integrated/discrete configurations. NVML enriches matching
+NVIDIA entries with utilization, VRAM and temperature where supported; AMD and
+Intel inventory is retained, and unavailable live metrics remain unknown
+rather than being fabricated. The slower WMI inventory is cached rather than
+queried on every telemetry interval.
 
 The GUI can launch a PresentMon capture, inspect registry values, apply an
 explicitly approved power plan, and restore recorded power/registry operations

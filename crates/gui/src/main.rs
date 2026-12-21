@@ -450,41 +450,46 @@ impl WinOptApp {
         self.heading(
             ui,
             self.localizer.text(TextKey::Gpu),
-            "GPU metrics are vendor-specific. Available values are shown; unsupported values are omitted.",
+            "Detected GPU adapters and vendor-supported live metrics. Unsupported values are never estimated.",
         );
         match self.latest().map(|reading| &reading.gpu) {
-            Some(GpuProbeResult::Available(gpu)) => {
-                ui.label(format!("Device: {}", gpu.name));
-                ui.label(format!(
-                    "Utilization: {}",
-                    gpu.utilization_percent
-                        .map_or_else(|| "not reported".to_owned(), |value| format!("{value}%"))
-                ));
-                ui.label(format!(
-                    "Temperature: {}",
-                    gpu.temperature_celsius
-                        .map_or_else(|| "not reported".to_owned(), |value| format!("{value} °C"))
-                ));
-                if let Some(memory) = &gpu.memory {
-                    match memory.used_bytes {
-                        Some(used) => ui.label(format!(
-                            "Memory: {} / {} MiB",
-                            used / (1024 * 1024),
-                            memory.total_bytes / (1024 * 1024)
-                        )),
-                        None => ui.label(format!(
-                            "Memory detected: {} MiB (used memory unavailable)",
-                            memory.total_bytes / (1024 * 1024)
-                        )),
-                    };
-                } else {
-                    ui.label("GPU memory usage is not reported.");
-                }
-                if !gpu.unsupported_metrics.is_empty() {
-                    ui.label(format!(
-                        "Unsupported metrics: {}",
-                        gpu.unsupported_metrics.join(", ")
-                    ));
+            Some(GpuProbeResult::Available(adapters)) => {
+                for gpu in adapters {
+                    ui.group(|ui| {
+                        ui.strong(&gpu.name);
+                        ui.label(format!("Vendor: {:?}", gpu.vendor));
+                        ui.label(format!(
+                            "Utilization: {}",
+                            gpu.utilization_percent
+                                .map_or_else(|| "not reported".to_owned(), |value| format!("{value}%"))
+                        ));
+                        ui.label(format!(
+                            "Temperature: {}",
+                            gpu.temperature_celsius
+                                .map_or_else(|| "not reported".to_owned(), |value| format!("{value} °C"))
+                        ));
+                        if let Some(memory) = &gpu.memory {
+                            match memory.used_bytes {
+                                Some(used) => ui.label(format!(
+                                    "Memory: {} / {} MiB",
+                                    used / (1024 * 1024),
+                                    memory.total_bytes / (1024 * 1024)
+                                )),
+                                None => ui.label(format!(
+                                    "Adapter memory reported: {} MiB (usage unavailable)",
+                                    memory.total_bytes / (1024 * 1024)
+                                )),
+                            };
+                        } else {
+                            ui.label("GPU memory usage is not reported.");
+                        }
+                        if !gpu.unsupported_metrics.is_empty() {
+                            ui.label(format!(
+                                "Unsupported metrics: {}",
+                                gpu.unsupported_metrics.join(", ")
+                            ));
+                        }
+                    });
                 }
             }
             Some(GpuProbeResult::Unavailable { reason }) => {
@@ -498,6 +503,7 @@ impl WinOptApp {
             }
         }
     }
+
 
     fn memory(&self, ui: &mut egui::Ui) {
         self.heading(

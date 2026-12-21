@@ -32,3 +32,4 @@
 - Automatic power-plan selection reads Windows AC-line state through `GetSystemPowerStatus`; unknown or failed readings stop automatic changes.
 - Added per-volume disk capacity and interval read/write throughput from sysinfo OS counters, refreshed without rebuilding telemetry state; the GUI has a dedicated Storage section.
 - Added read-only performance-profile detection against exact executable paths for all valid JSON profiles in a configured directory. A match does not apply or switch a profile.
+- GPU inventory now retains all Windows-reported adapters and enriches matching NVIDIA devices through NVML, including hybrid iGPU+dGPU systems. Unsupported AMD/Intel live metrics remain explicitly unavailable; WMI inventory is cached once rather than queried on every telemetry sample.
