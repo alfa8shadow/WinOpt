@@ -23,8 +23,8 @@ use winopt_benchmark::{
     parse_presentmon_file,
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
-use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_hardware::HardwareReport;
+use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_i18n::{Language, Localizer, TextKey};
 use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
 use winopt_osinfo::OsReport;
@@ -640,8 +640,7 @@ impl WinOptApp {
                         ui.label(format!(
                             "Received total: {:.2} GiB · Sent total: {:.2} GiB",
                             interface.total_received_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                            interface.total_transmitted_bytes as f64
-                                / (1024.0 * 1024.0 * 1024.0)
+                            interface.total_transmitted_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                         ));
                     });
                 }
