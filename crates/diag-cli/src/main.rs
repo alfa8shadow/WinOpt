@@ -880,94 +880,6 @@ fn candidate_list() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod automatic_tests {
-    use super::*;
-
-    #[test]
-    fn ac_power_parser_does_not_treat_unknown_as_online() {
-        assert_eq!(parse_ac_power_status("AC"), Some(true));
-        assert_eq!(parse_ac_power_status("OFFLINE"), Some(false));
-        assert_eq!(parse_ac_power_status("unknown"), None);
-    }
-
-    #[test]
-    fn candidate_limit_is_capped_by_the_selected_safety_policy() {
-        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Conservative), 1);
-        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::LowRisk), 2);
-        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Balanced), 4);
-    }
-
-    #[test]
-    fn automatic_selection_requires_every_smoothness_metric_to_pass() {
-        let report = serde_json::json!({
-            "decision": {
-                "decision": "Keep",
-                "statistics": {
-                    "average_fps_delta": {"lower_95": 1.4},
-                    "low_fps_delta": {"lower_95": 0.8},
-                    "p95_frametime_delta": {"upper_95": 1.2},
-                    "p99_frametime_delta": {"upper_95": 1.8},
-                    "frametime_variance_delta": {"upper_95": 4.0}
-                }
-            }
-        });
-        assert!(automatic_candidate_score(&report, "guid", "Balanced").is_some());
-
-        let mut regression = report.clone();
-        regression["decision"]["statistics"]["p99_frametime_delta"]["upper_95"] =
-            serde_json::json!(2.1);
-        assert!(automatic_candidate_score(&regression, "guid", "Balanced").is_none());
-    }
-
-    #[test]
-    fn standard_balanced_power_plan_is_tested_first_when_available() {
-        const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
-        const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
-        let state = winopt_power::PowerPlanState {
-            active_guid: Some(HIGH_PERFORMANCE.to_owned()),
-            plans: vec![
-                winopt_power::PowerPlan {
-                    guid: HIGH_PERFORMANCE.to_owned(),
-                    name: "High performance".to_owned(),
-                    active: true,
-                },
-                winopt_power::PowerPlan {
-                    guid: "a1841308-3541-4fab-bc81-f71556f20b4a".to_owned(),
-                    name: "Power saver".to_owned(),
-                    active: false,
-                },
-                winopt_power::PowerPlan {
-                    guid: BALANCED.to_owned(),
-                    name: "Balanced".to_owned(),
-                    active: false,
-                },
-            ],
-        };
-        let context = AdaptiveHardwareContext {
-            cpu_vendor: "GenuineIntel".to_owned(),
-            logical_processors: 8,
-            physical_cores: Some(4),
-            memory_gib: 16,
-            gpu_vendor: "NVIDIA".to_owned(),
-            ac_power: Some(true),
-        };
-
-        let candidates = power_plan_candidates(&state, &context);
-        assert_eq!(
-            candidates.first().map(|candidate| candidate.proposed_value.as_str()),
-            Some(BALANCED)
-        );
-    }
-
-    #[test]
-    fn inconclusive_candidates_are_never_selected() {
-        let report = serde_json::json!({
-            "decision": {"decision": "Inconclusive", "statistics": {}}
-        });
-        assert!(automatic_candidate_score(&report, "guid", "Candidate").is_none());
-    }
-}
 fn registry_status(args: &[String]) -> Result<()> {
     let hive = args
         .first()
@@ -1279,14 +1191,14 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
     let original = state
         .active_guid
         .context("powercfg did not report an active power plan")?;
-    if let Some(expected) = expected_current.as_deref() {
-        if !original.eq_ignore_ascii_case(expected) {
-            bail!(
-                "active power plan changed before the approved operation; expected {}, observed {}. No setting was changed.",
-                expected,
-                original
-            );
-        }
+    if let Some(expected) = expected_current.as_deref()
+        && !original.eq_ignore_ascii_case(expected)
+    {
+        bail!(
+            "active power plan changed before the approved operation; expected {}, observed {}. No setting was changed.",
+            expected,
+            original
+        );
     }
     if original.eq_ignore_ascii_case(target) {
         return Ok(serde_json::json!({
@@ -1701,4 +1613,93 @@ fn usage() -> &'static str {
   winopt-diag --help                Show this help
 
 Power-plan commands change Windows state only with --approved; diagnostics remain read-only."
+}
+
+#[cfg(test)]
+mod automatic_tests {
+    use super::*;
+
+    #[test]
+    fn ac_power_parser_does_not_treat_unknown_as_online() {
+        assert_eq!(parse_ac_power_status("AC"), Some(true));
+        assert_eq!(parse_ac_power_status("OFFLINE"), Some(false));
+        assert_eq!(parse_ac_power_status("unknown"), None);
+    }
+
+    #[test]
+    fn candidate_limit_is_capped_by_the_selected_safety_policy() {
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Conservative), 1);
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::LowRisk), 2);
+        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Balanced), 4);
+    }
+
+    #[test]
+    fn automatic_selection_requires_every_smoothness_metric_to_pass() {
+        let report = serde_json::json!({
+            "decision": {
+                "decision": "Keep",
+                "statistics": {
+                    "average_fps_delta": {"lower_95": 1.4},
+                    "low_fps_delta": {"lower_95": 0.8},
+                    "p95_frametime_delta": {"upper_95": 1.2},
+                    "p99_frametime_delta": {"upper_95": 1.8},
+                    "frametime_variance_delta": {"upper_95": 4.0}
+                }
+            }
+        });
+        assert!(automatic_candidate_score(&report, "guid", "Balanced").is_some());
+
+        let mut regression = report.clone();
+        regression["decision"]["statistics"]["p99_frametime_delta"]["upper_95"] =
+            serde_json::json!(2.1);
+        assert!(automatic_candidate_score(&regression, "guid", "Balanced").is_none());
+    }
+
+    #[test]
+    fn standard_balanced_power_plan_is_tested_first_when_available() {
+        const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+        const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        let state = winopt_power::PowerPlanState {
+            active_guid: Some(HIGH_PERFORMANCE.to_owned()),
+            plans: vec![
+                winopt_power::PowerPlan {
+                    guid: HIGH_PERFORMANCE.to_owned(),
+                    name: "High performance".to_owned(),
+                    active: true,
+                },
+                winopt_power::PowerPlan {
+                    guid: "a1841308-3541-4fab-bc81-f71556f20b4a".to_owned(),
+                    name: "Power saver".to_owned(),
+                    active: false,
+                },
+                winopt_power::PowerPlan {
+                    guid: BALANCED.to_owned(),
+                    name: "Balanced".to_owned(),
+                    active: false,
+                },
+            ],
+        };
+        let context = AdaptiveHardwareContext {
+            cpu_vendor: "GenuineIntel".to_owned(),
+            logical_processors: 8,
+            physical_cores: Some(4),
+            memory_gib: 16,
+            gpu_vendor: "NVIDIA".to_owned(),
+            ac_power: Some(true),
+        };
+
+        let candidates = power_plan_candidates(&state, &context);
+        assert_eq!(
+            candidates.first().map(|candidate| candidate.proposed_value.as_str()),
+            Some(BALANCED)
+        );
+    }
+
+    #[test]
+    fn inconclusive_candidates_are_never_selected() {
+        let report = serde_json::json!({
+            "decision": {"decision": "Inconclusive", "statistics": {}}
+        });
+        assert!(automatic_candidate_score(&report, "guid", "Candidate").is_none());
+    }
 }
