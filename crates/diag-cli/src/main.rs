@@ -1,3 +1,5 @@
+mod experiment;
+
 use anyhow::{Context, Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, path::PathBuf};
@@ -31,7 +33,7 @@ fn main() -> Result<()> {
         Some("--registry-restore") => registry_restore(&args[1..]),
         Some("--processes") => process_list(),
         Some("--candidates") => candidate_list(),
-        Some("--experiment-run") => experiment_run(&args[1..]),
+        Some("--experiment-run") => experiment::run(&args[1..]),
         Some("--presentmon-status") => presentmon_status(&args[1..]),
         Some("--automatic-status") => automatic_status(&args[1..]),
         Some("--automatic-run") => automatic_run(&args[1..]),
@@ -686,182 +688,6 @@ fn profile_apply(args: &[String]) -> Result<()> {
     )
 }
 
-fn experiment_run(args: &[String]) -> Result<()> {
-    if !args.iter().any(|argument| argument == "--approved") {
-        bail!("experiment execution requires --approved");
-    }
-    let executable = option_value(args, "--presentmon")
-        .context("--experiment-run requires --presentmon <PresentMon.exe>")?;
-    let process_name = option_text(args, "--process-name")
-        .context("--experiment-run requires --process-name <game.exe>")?;
-    let timed = option_text(args, "--timed")
-        .unwrap_or_else(|| "60".to_owned())
-        .parse::<u32>()
-        .context("--timed must be an integer")?;
-    if timed == 0 {
-        bail!("--timed must be greater than zero");
-    }
-    let baseline_output = option_value(args, "--baseline")
-        .unwrap_or_else(|| PathBuf::from("baseline-presentmon.csv"));
-    let changed_output =
-        option_value(args, "--changed").unwrap_or_else(|| PathBuf::from("changed-presentmon.csv"));
-    let database =
-        option_value(args, "--database").unwrap_or_else(|| PathBuf::from("winopt-transactions.db"));
-
-    let capture = |output: &PathBuf| -> Result<FpsRecord> {
-        let arguments = vec![
-            "--output_file".to_owned(),
-            output.display().to_string(),
-            "--process_name".to_owned(),
-            process_name.clone(),
-            "--timed".to_owned(),
-            timed.to_string(),
-            "--terminate_after_timed".to_owned(),
-        ];
-        let mut capture = PresentMonCapture::start(&executable, output, &arguments)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let status = capture
-            .wait()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        if !status.success() || !output.is_file() {
-            bail!("baseline/changed PresentMon capture failed or did not create CSV");
-        }
-        let frames = parse_presentmon_file(output, PresentMonFormat::Csv)
-            .context("failed to parse real PresentMon capture")?;
-        Ok(FpsRecord::from_frames(&frames)?)
-    };
-
-    let baseline = capture(&baseline_output).context("baseline capture failed")?;
-    let state = get_state().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let original = state
-        .active_guid
-        .context("powercfg did not report an active plan")?;
-    let proposed = "381b4222-f694-41f0-9685-ff5bb260df2e";
-    if original.eq_ignore_ascii_case(proposed) {
-        bail!(
-            "Balanced Gaming candidate is already active; no configuration change is being tested"
-        );
-    }
-
-    let now = unix_ms()?;
-    let transaction_id = format!("experiment-{now}");
-    let mut storage = Storage::open(&database)?;
-    storage.create_intent(&TransactionIntent {
-        transaction_id: transaction_id.clone(),
-        description: format!(
-            "Power experiment: {original} -> {proposed}; baseline and changed PresentMon captures"
-        ),
-        created_at_unix_ms: now,
-    })?;
-    let original_json = serde_json::json!(original);
-    let proposed_json = serde_json::json!(proposed);
-    storage.record_snapshots(
-        &transaction_id,
-        &[SettingSnapshot {
-            setting_id: "power.active_scheme".to_owned(),
-            original_value: original_json.clone(),
-        }],
-        now,
-    )?;
-
-    if let Err(error) = set_active(proposed) {
-        return match rollback_power_plan(
-            &mut storage,
-            &transaction_id,
-            &original_json,
-            &proposed_json,
-        ) {
-            Ok(()) => Err(anyhow::Error::from(error)
-                .context("candidate apply failed; original plan was restored")),
-            Err(rollback_error) => Err(anyhow::anyhow!(
-                "candidate apply failed: {error}; power-plan rollback also failed: {rollback_error}"
-            )),
-        };
-    }
-    let verified = get_state()?.active_guid;
-    if verified
-        .as_deref()
-        .map(|guid| guid.eq_ignore_ascii_case(proposed))
-        != Some(true)
-    {
-        rollback_power_plan(
-            &mut storage,
-            &transaction_id,
-            &original_json,
-            &proposed_json,
-        )?;
-        bail!("candidate verification failed; original power plan was restored");
-    }
-
-    let changed_result = capture(&changed_output);
-    let changed = match changed_result {
-        Ok(summary) => summary,
-        Err(error) => {
-            return match rollback_power_plan(
-                &mut storage,
-                &transaction_id,
-                &original_json,
-                &proposed_json,
-            ) {
-                Ok(()) => {
-                    Err(error.context("changed capture failed; original power plan was restored"))
-                }
-                Err(rollback_error) => Err(anyhow::anyhow!(
-                    "changed capture failed: {error}; power-plan rollback also failed: {rollback_error}"
-                )),
-            };
-        }
-    };
-
-    let average_delta = (changed.average_fps - baseline.average_fps) / baseline.average_fps * 100.0;
-    let one_percent_delta = (changed.one_percent_low_fps - baseline.one_percent_low_fps)
-        / baseline.one_percent_low_fps
-        * 100.0;
-    let point_one_delta = (changed.point_one_percent_low_fps - baseline.point_one_percent_low_fps)
-        / baseline.point_one_percent_low_fps
-        * 100.0;
-    let keep = average_delta >= 1.0 && one_percent_delta >= 1.0 && point_one_delta >= -2.0;
-
-    if keep {
-        storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: "power.active_scheme",
-                original_value: &original_json,
-                proposed_value: &proposed_json,
-                applied_value: Some(&serde_json::json!(proposed)),
-                status: "applied_verified_benchmark_keep",
-                recorded_at_unix_ms: unix_ms()?,
-            },
-        )?;
-        storage.mark_verified(&transaction_id, unix_ms()?)?;
-        storage.commit(&transaction_id, unix_ms()?)?;
-    } else {
-        rollback_power_plan(
-            &mut storage,
-            &transaction_id,
-            &original_json,
-            &proposed_json,
-        )?;
-    }
-
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "transaction_id": transaction_id,
-            "decision": if keep {"keep"} else {"rollback"},
-            "baseline": baseline,
-            "changed": changed,
-            "average_fps_delta_percent": average_delta,
-            "one_percent_low_delta_percent": one_percent_delta,
-            "point_one_percent_low_delta_percent": point_one_delta,
-            "baseline_capture": baseline_output,
-            "changed_capture": changed_output,
-        }))?
-    );
-    Ok(())
-}
-
 fn power_status() -> Result<()> {
     let state = get_state().map_err(|error| anyhow::anyhow!(error.to_string()))?;
     println!("{}", serde_json::to_string_pretty(&state)?);
@@ -1213,9 +1039,9 @@ fn usage() -> &'static str {
   winopt-diag --knowledge           List public optimization knowledge entries
   winopt-diag --automatic-status [--enabled] [--policy conservative|low-risk|balanced]
   winopt-diag --automatic-run --enabled --approved [--policy conservative|low-risk|balanced]
-  winopt-diag --experiment-run --presentmon <PresentMon.exe> --process-name <game.exe>
-                                    [--timed <seconds>] [--baseline <file>] [--changed <file>]
-                                    --approved [--database <file>]
+  winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
+                                    --candidate-power-plan <GUID> [--timed <seconds>] [--repetitions <3..10>]
+                                    [--capture-dir <directory>] --approved [--database <file>]
   winopt-diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>
   winopt-diag --registry-set <hive> <key> <value> <dword|qword|sz|expand_sz|binary> <value>
                                       --approved --database <file>

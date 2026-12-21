@@ -72,22 +72,20 @@ fn parse_guid_line(text: &str) -> Option<String> {
 }
 
 fn parse_guid(text: &str) -> Option<String> {
-    let mut fields = text
-        .trim_matches(|character| matches!(character, '(' | ')' | ':' | ',' | '*'))
-        .split('-');
+    let trimmed = text.trim_matches(|character| matches!(character, '(' | ')' | ':' | ',' | '*'));
+    let fields: Vec<_> = trimmed.split('-').collect();
     let lengths = [8usize, 4, 4, 4, 12];
-    let mut normalized = Vec::new();
-    for (field, length) in fields.by_ref().zip(lengths) {
+    if fields.len() != lengths.len() {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(lengths.len());
+    for (field, length) in fields.iter().zip(lengths) {
         if field.len() != length || !field.chars().all(|character| character.is_ascii_hexdigit()) {
             return None;
         }
         normalized.push(field.to_ascii_lowercase());
     }
-    if normalized.len() != 5 {
-        None
-    } else {
-        Some(normalized.join("-"))
-    }
+    Some(normalized.join("-"))
 }
 
 fn parse_plan_list(text: &str) -> Vec<PowerPlan> {
@@ -120,6 +118,12 @@ mod tests {
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].name, "Balanced");
         assert_eq!(plans[1].guid, "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
+    }
+
+    #[test]
+    fn rejects_guid_with_extra_or_missing_segments() {
+        assert!(parse_guid("381b4222-f694-41f0-9685-ff5bb260df2e-extra").is_none());
+        assert!(parse_guid("381b4222-f694-41f0-9685").is_none());
     }
 
     #[test]

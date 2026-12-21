@@ -23,3 +23,14 @@ measured data. Candidate generation requires explicit evidence identifiers
 and creates investigation hypotheses, not setting changes. Scoring vetoes
 candidates when the upper 95% interval exceeds configured frame-time or
 latency regression guardrails.
+
+
+## Эксперимент из CLI
+
+Команда \`--experiment-run\` соединяет измерения PresentMon, A/A-калибровку,
+статистический анализ и историю SQLite. Она создаёт повторяемые замеры до и
+после изменения схемы питания, сохраняет каждую сессию и анализирует результаты
+с помощью bootstrap из 5 000 повторных выборок. A/A-шум вычисляется отдельно
+для среднего FPS, 1% low и p99 frametime как медиана абсолютных парных
+процентных отклонений. Схема оставляется только при статистически подтверждённом
+улучшении; в остальных случаях выполняется безопасная попытка восстановления.

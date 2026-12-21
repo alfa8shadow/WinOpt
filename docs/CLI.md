@@ -40,3 +40,24 @@ cargo run -p winopt-diag -- --capture-presentmon `
   --executable "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
   --output .\capture.csv --process-id <pid> --timed 60
 ```
+
+
+## Повторяемый эксперимент с сохранением результатов
+
+Запусти команду из PowerShell с повышенными правами. GUID кандидата нужно
+явно выбрать из вывода \`--power-status\`; WinOpt не выбирает схему незаметно.
+
+\`\`\`powershell
+cargo run -p winopt-diag -- --experiment-run \`
+  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" \`
+  --process-name game.exe --candidate-power-plan <GUID> \`
+  --timed 30 --repetitions 3 --capture-dir .\winopt-captures \`
+  --approved --database .\winopt.db
+\`\`\`
+
+Вместо \`--process-name\` можно указать \`--process-id\`. Эксперимент выполняет
+несколько исходных замеров, A/A-калибровку шума и несколько замеров с выбранной
+схемой питания. Каждая сессия и итоговое решение сохраняются в SQLite. Принимается
+только статистически подтверждённое улучшение; регрессия или неопределённый
+результат приводят к попытке отката. Если схема питания изменилась независимо
+во время эксперимента, WinOpt не перезаписывает это изменение.

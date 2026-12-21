@@ -97,8 +97,9 @@ measurement input requirements, and verified dependency versions.
   `0` on the target machine; both verification and exact rollback succeeded.
 - Running process detection, optimization candidates and process-based
   PresentMon CLI capture are implemented.
-- CLI experiment workflow performs baseline capture, apply, verification,
-  changed capture, measured keep/rollback decision and SQLite recording.
+- CLI experiment workflow performs repeated baseline and candidate captures,
+  A/A noise calibration, bootstrap analysis, per-session SQLite persistence,
+  and guarded keep/rollback decisions. Candidate power plans are explicit.
 - Automatic mode provides candidate assessment and explicitly refuses to change
   settings when real baseline/changed measurements are unavailable.
 
