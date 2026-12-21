@@ -395,6 +395,20 @@ impl Storage {
         &self,
         transaction_id: &str,
     ) -> Result<Vec<SettingOperationEvent>, StorageError> {
+        // Read-only access to databases created by older WinOpt builds must
+        // remain safe: those databases have no operation-history table yet.
+        let history_exists: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'setting_operation_history'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !history_exists {
+            return Ok(Vec::new());
+        }
+
         let mut statement = self.connection.prepare(
             "SELECT sequence, operation_id, setting_id, original_value_json,
                     proposed_value_json, applied_value_json, status, recorded_at_unix_ms
@@ -1499,6 +1513,37 @@ mod tests {
             .expect("transaction lookup should succeed")
             .expect("persisted intent should exist");
         assert_eq!(record.state, TransactionState::Intent);
+    }
+
+    #[test]
+    fn read_only_open_handles_legacy_schema_without_operation_history() {
+        let database = TestDatabase::named("legacy-operation-history");
+        {
+            let mut storage =
+                Storage::open(&database.0).expect("database should initialize");
+            storage
+                .create_intent(&intent("legacy-history"))
+                .expect("legacy transaction should persist");
+            storage
+                .connection
+                .execute_batch("DROP TABLE setting_operation_history")
+                .expect("simulate a database from before operation history existed");
+        }
+
+        let storage =
+            Storage::open_read_only(&database.0).expect("legacy database should open read-only");
+        assert!(
+            storage
+                .setting_operation_events("legacy-history")
+                .expect("missing history table should be treated as empty")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .get_transaction("legacy-history")
+                .expect("legacy transaction should remain readable")
+                .is_some()
+        );
     }
 
     #[test]
