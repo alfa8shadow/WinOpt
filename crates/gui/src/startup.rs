@@ -1,4 +1,7 @@
-use std::{io::ErrorKind, path::{Path, PathBuf}};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use winreg::{
     RegKey,
@@ -8,6 +11,7 @@ use winreg::{
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "WinOpt";
 const BACKGROUND_ARGUMENT: &str = "--background";
+const OWNERSHIP_ARGUMENT: &str = "--winopt-startup-id=winopt-v1";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartupStatus {
@@ -81,7 +85,7 @@ pub fn status() -> Result<StartupStatus, String> {
 
 /// Adds or removes only WinOpt's own HKCU Run value. It never writes HKLM and
 /// refuses to overwrite/delete a value that does not launch this executable
-/// with the explicit --background argument.
+/// with both the --background argument and WinOpt's ownership marker.
 pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
     let executable = current_executable()?;
     let expected_command = startup_command(&executable);
@@ -163,7 +167,10 @@ fn current_executable() -> Result<PathBuf, String> {
 }
 
 fn startup_command(executable: &Path) -> String {
-    format!("\"{}\" {BACKGROUND_ARGUMENT}", executable.display())
+    format!(
+        "\"{}\" {BACKGROUND_ARGUMENT} {OWNERSHIP_ARGUMENT}",
+        executable.display()
+    )
 }
 
 fn command_belongs_to_executable(command: &str, expected_file_name: &std::ffi::OsStr) -> bool {
@@ -183,9 +190,15 @@ fn command_belongs_to_executable(command: &str, expected_file_name: &std::ffi::O
     Path::new(executable)
         .file_name()
         .is_some_and(|file_name| file_name.eq_ignore_ascii_case(expected_file_name))
-        && arguments
-            .split_ascii_whitespace()
-            .any(|argument| argument.eq_ignore_ascii_case(BACKGROUND_ARGUMENT))
+        && {
+            let arguments: Vec<_> = arguments.split_ascii_whitespace().collect();
+            arguments
+                .iter()
+                .any(|argument| argument.eq_ignore_ascii_case(&BACKGROUND_ARGUMENT))
+                && arguments
+                    .iter()
+                    .any(|argument| argument.eq_ignore_ascii_case(&OWNERSHIP_ARGUMENT))
+        }
 }
 
 #[cfg(test)]
@@ -197,7 +210,7 @@ mod tests {
         let executable = Path::new(r"C:\Program Files\WinOpt\winopt-gui.exe");
         assert_eq!(
             startup_command(executable),
-            r#""C:\Program Files\WinOpt\winopt-gui.exe" --background"#
+            r#""C:\Program Files\WinOpt\winopt-gui.exe" --background --winopt-startup-id=winopt-v1"#
         );
     }
 
@@ -205,19 +218,23 @@ mod tests {
     fn ownership_check_accepts_only_the_same_executable_and_background_flag() {
         let executable_name = std::ffi::OsStr::new("winopt-gui.exe");
         assert!(command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\winopt-gui.exe" --background"#,
+            r#""C:\Apps\WinOpt\winopt-gui.exe" --background --winopt-startup-id=winopt-v1"#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\other.exe" --background"#,
+            r#""C:\Apps\WinOpt\other.exe" --background --winopt-startup-id=winopt-v1"#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\winopt-gui.exe" --help"#,
+            r#""C:\Apps\WinOpt\winopt-gui.exe" --help --winopt-startup-id=winopt-v1"#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
             r#""C:\Apps\WinOpt\winopt-gui.exe""#,
+            executable_name
+        ));
+        assert!(!command_belongs_to_executable(
+            r#""C:\Apps\WinOpt\winopt-gui.exe" --background"#,
             executable_name
         ));
     }
