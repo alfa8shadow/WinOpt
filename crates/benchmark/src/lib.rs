@@ -304,16 +304,16 @@ pub fn parse_presentmon_metrics_csv(
     reader
         .records()
         .map(|row| {
-        let row = row?;
-        let optional_number = |index: Option<usize>, name: &'static str| {
-            index
-                .and_then(|column| row.get(column))
-                .filter(|value| {
-                    let value = value.trim();
-                    !value.is_empty()
-                        && !value.eq_ignore_ascii_case("na")
-                        && !value.eq_ignore_ascii_case("n/a")
-                })
+                let row = row?;
+                let optional_number = |index: Option<usize>, name: &'static str| {
+                    index
+                        .and_then(|column| row.get(column))
+                        .filter(|value| {
+                            let value = value.trim();
+                            !value.is_empty()
+                                && !value.eq_ignore_ascii_case("na")
+                                && !value.eq_ignore_ascii_case("n/a")
+                        })
                 .map(parse_number_text)
                 .transpose()
                 .map_err(|error| match error {
