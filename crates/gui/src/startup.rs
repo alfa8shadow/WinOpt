@@ -194,10 +194,10 @@ fn command_belongs_to_executable(command: &str, expected_file_name: &std::ffi::O
             let arguments: Vec<_> = arguments.split_ascii_whitespace().collect();
             arguments
                 .iter()
-                .any(|argument| argument.eq_ignore_ascii_case(&BACKGROUND_ARGUMENT))
+                .any(|argument| argument.eq_ignore_ascii_case(BACKGROUND_ARGUMENT))
                 && arguments
                     .iter()
-                    .any(|argument| argument.eq_ignore_ascii_case(&OWNERSHIP_ARGUMENT))
+                    .any(|argument| argument.eq_ignore_ascii_case(OWNERSHIP_ARGUMENT))
         }
 }
 
