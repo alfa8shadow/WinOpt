@@ -343,12 +343,17 @@ impl WinOptApp {
             columns[2].group(|ui| {
                 ui.strong(self.localizer.text(TextKey::Gpu));
                 match self.latest().map(|reading| &reading.gpu) {
-                    Some(GpuProbeResult::Available(gpu)) => {
-                        ui.heading(gpu.name.clone());
-                        ui.label(match gpu.temperature_celsius {
-                            Some(value) => format!("{value} °C"),
-                            None => self.localizer.text(TextKey::Unknown).to_owned(),
-                        });
+                    Some(GpuProbeResult::Available(adapters)) => {
+                        if let Some(gpu) = adapters.first() {
+                            ui.heading(gpu.name.clone());
+                            ui.label(match gpu.temperature_celsius {
+                                Some(value) => format!("{value} °C"),
+                                None => self.localizer.text(TextKey::Unknown).to_owned(),
+                            });
+                        }
+                        if adapters.len() > 1 {
+                            ui.label(format!("{} GPU adapters detected", adapters.len()));
+                        }
                     }
                     Some(GpuProbeResult::Unavailable { reason }) => {
                         ui.label(format!(
@@ -965,7 +970,15 @@ impl WinOptApp {
                 physical_cores: self.hardware.cpu.physical_cores,
                 memory_gib: self.hardware.memory.total_bytes / (1024 * 1024 * 1024),
                 gpu_vendor: match self.latest().map(|reading| &reading.gpu) {
-                    Some(GpuProbeResult::Available(gpu)) => format!("{:?}", gpu.vendor),
+                    Some(GpuProbeResult::Available(adapters)) => {
+                        let mut vendors: Vec<_> = adapters
+                            .iter()
+                            .map(|gpu| format!("{:?}", gpu.vendor))
+                            .collect();
+                        vendors.sort();
+                        vendors.dedup();
+                        vendors.join(", ")
+                    },
                     _ => "Unknown".to_owned(),
                 },
                 ac_power: None,
