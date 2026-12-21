@@ -304,51 +304,55 @@ pub fn parse_presentmon_metrics_csv(
     reader
         .records()
         .map(|row| {
-                let row = row?;
-                let optional_number = |index: Option<usize>, name: &'static str| {
-                    index
-                        .and_then(|column| row.get(column))
-                        .filter(|value| {
-                            let value = value.trim();
-                            !value.is_empty()
-                                && !value.eq_ignore_ascii_case("na")
-                                && !value.eq_ignore_ascii_case("n/a")
-                        })
-                .map(parse_number_text)
-                .transpose()
-                .map_err(|error| match error {
-                    BenchmarkError::InvalidNumber => BenchmarkError::InvalidOptionalMetric(name),
-                    other => other,
-                })
-        };
-        let frame = FrameRecord {
-            timestamp_seconds: parse_number_text(
-                row.get(timestamp_index).ok_or(BenchmarkError::InvalidFrameRow)?,
-            )?,
-            frame_time_ms: parse_number_text(
-                row.get(frame_time_index).ok_or(BenchmarkError::InvalidFrameRow)?,
-            )?,
-            dropped: dropped_index
-                .and_then(|index| row.get(index))
-                .map(parse_bool_text)
-                .transpose()?
-                .unwrap_or(false),
-        };
-        let metrics = PresentMonFrameMetrics {
-            frame,
-            present_api_ms: optional_number(present_api_index, "MsInPresentAPI")?,
-            gpu_time_ms: optional_number(gpu_time_index, "MsInGPU")?,
-            until_render_complete_ms: optional_number(
-                render_complete_index,
-                "MsUntilRenderComplete",
-            )?,
-            until_displayed_ms: optional_number(displayed_index, "MsUntilDisplayed")?,
-        };
-        metrics.validate()?;
-        Ok(metrics)
+            let row = row?;
+            let optional_number = |index: Option<usize>, name: &'static str| {
+                index
+                    .and_then(|column| row.get(column))
+                    .filter(|value| {
+                        let value = value.trim();
+                        !value.is_empty()
+                            && !value.eq_ignore_ascii_case("na")
+                            && !value.eq_ignore_ascii_case("n/a")
+                    })
+                    .map(parse_number_text)
+                    .transpose()
+                    .map_err(|error| match error {
+                        BenchmarkError::InvalidNumber => {
+                            BenchmarkError::InvalidOptionalMetric(name)
+                        }
+                        other => other,
+                    })
+            };
+            let frame = FrameRecord {
+                timestamp_seconds: parse_number_text(
+                    row.get(timestamp_index)
+                        .ok_or(BenchmarkError::InvalidFrameRow)?,
+                )?,
+                frame_time_ms: parse_number_text(
+                    row.get(frame_time_index)
+                        .ok_or(BenchmarkError::InvalidFrameRow)?,
+                )?,
+                dropped: dropped_index
+                    .and_then(|index| row.get(index))
+                    .map(parse_bool_text)
+                    .transpose()?
+                    .unwrap_or(false),
+            };
+            let metrics = PresentMonFrameMetrics {
+                frame,
+                present_api_ms: optional_number(present_api_index, "MsInPresentAPI")?,
+                gpu_time_ms: optional_number(gpu_time_index, "MsInGPU")?,
+                until_render_complete_ms: optional_number(
+                    render_complete_index,
+                    "MsUntilRenderComplete",
+                )?,
+                until_displayed_ms: optional_number(displayed_index, "MsUntilDisplayed")?,
+            };
+            metrics.validate()?;
+            Ok(metrics)
         })
         .collect()
-}
+    }
 
 /// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
 pub fn parse_presentmon_metrics_json(
@@ -368,178 +372,56 @@ pub fn parse_presentmon_metrics_json(
         _ => return Err(BenchmarkError::MissingFrameRows),
     };
 
-    rows
-        .iter()
-        .map(|row| {
-        let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
-        let required = |aliases: &[&str], field| {
-            find_json_value(object, aliases).ok_or(BenchmarkError::MissingField(field))
-        };
-        let optional = |aliases: &[&str], name: &'static str| {
-            find_json_value(object, aliases)
-                .filter(|value| !value.is_null())
-                .map(parse_number_value)
-                .transpose()
-                .map_err(|error| match error {
-                    BenchmarkError::InvalidNumber => BenchmarkError::InvalidOptionalMetric(name),
-                    other => other,
-                })
-        };
-        let dropped = find_json_value(object, &["Dropped", "dropped"])
-            .map(parse_bool_value)
-            .transpose()?
-            .unwrap_or(false);
-        let metrics = PresentMonFrameMetrics {
-            frame: FrameRecord {
-                timestamp_seconds: parse_number_value(required(
-                    &["TimeInSeconds", "timestamp_seconds", "timestamp"],
-                    "TimeInSeconds",
-                )?)?,
-                frame_time_ms: parse_number_value(required(
-                    &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
-                    "MsBetweenPresents",
-                )?)?,
-                dropped,
-            },
-            present_api_ms: optional(&["MsInPresentAPI", "present_api_ms"], "MsInPresentAPI")?,
-            gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms"], "MsInGPU")?,
-            until_render_complete_ms: optional(
-                &["MsUntilRenderComplete", "until_render_complete_ms"],
-                "MsUntilRenderComplete",
-            )?,
-            until_displayed_ms: optional(
-                &["MsUntilDisplayed", "until_displayed_ms"],
-                "MsUntilDisplayed",
-            )?,
-        };
-        metrics.validate()?;
-        Ok(metrics)
-        })
-        .collect()
-}
-
-pub trait FrameSource {
-    fn frames(&mut self) -> Result<Vec<FrameRecord>, BenchmarkError>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PresentMonFormat {
-    Json,
-    Csv,
-}
-
-pub struct PresentMonSource {
-    path: PathBuf,
-    format: PresentMonFormat,
-}
-
-impl PresentMonSource {
-    pub fn new(path: impl Into<PathBuf>, format: PresentMonFormat) -> Self {
-        Self {
-            path: path.into(),
-            format,
-        }
-    }
-}
-
-impl FrameSource for PresentMonSource {
-    fn frames(&mut self) -> Result<Vec<FrameRecord>, BenchmarkError> {
-        let file = File::open(&self.path)?;
-        match self.format {
-            PresentMonFormat::Json => parse_presentmon_json(BufReader::new(file)),
-            PresentMonFormat::Csv => parse_presentmon_csv(BufReader::new(file)),
-        }
-    }
-}
-
-pub fn parse_presentmon_json(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
-    let value: serde_json::Value = serde_json::from_reader(reader)?;
-    let rows = match &value {
-        serde_json::Value::Array(rows) => rows,
-        serde_json::Value::Object(object) => object
-            .iter()
-            .find(|(key, value)| {
-                ["presentevents", "events", "frames"].contains(&key.to_ascii_lowercase().as_str())
-                    && value.is_array()
-            })
-            .and_then(|(_, value)| value.as_array())
-            .ok_or(BenchmarkError::MissingFrameRows)?,
-        _ => return Err(BenchmarkError::MissingFrameRows),
-    };
-
     rows.iter()
         .map(|row| {
             let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
-            let timestamp =
-                find_json_value(object, &["TimeInSeconds", "timestamp_seconds", "timestamp"])
-                    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
-            let frame_time = find_json_value(
-                object,
-                &[
-                    "MsBetweenPresents",
-                    "frame_time_ms",
-                    "MsBetweenDisplayChange",
-                ],
-            )
-            .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+            let required = |aliases: &[&str], field| {
+                find_json_value(object, aliases).ok_or(BenchmarkError::MissingField(field))
+            };
+            let optional = |aliases: &[&str], name: &'static str| {
+                find_json_value(object, aliases)
+                    .filter(|value| !value.is_null())
+                    .map(parse_number_value)
+                    .transpose()
+                    .map_err(|error| match error {
+                        BenchmarkError::InvalidNumber => {
+                            BenchmarkError::InvalidOptionalMetric(name)
+                        }
+                        other => other,
+                    })
+            };
             let dropped = find_json_value(object, &["Dropped", "dropped"])
                 .map(parse_bool_value)
                 .transpose()?
                 .unwrap_or(false);
-            let frame = FrameRecord {
-                timestamp_seconds: parse_number_value(timestamp)?,
-                frame_time_ms: parse_number_value(frame_time)?,
-                dropped,
+            let metrics = PresentMonFrameMetrics {
+                frame: FrameRecord {
+                    timestamp_seconds: parse_number_value(required(
+                        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+                        "TimeInSeconds",
+                    )?)?,
+                    frame_time_ms: parse_number_value(required(
+                        &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
+                        "MsBetweenPresents",
+                    )?)?,
+                    dropped,
+                },
+                present_api_ms: optional(
+                    &["MsInPresentAPI", "present_api_ms"],
+                    "MsInPresentAPI",
+                )?,
+                gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms"], "MsInGPU")?,
+                until_render_complete_ms: optional(
+                    &["MsUntilRenderComplete", "until_render_complete_ms"],
+                    "MsUntilRenderComplete",
+                )?,
+                until_displayed_ms: optional(
+                    &["MsUntilDisplayed", "until_displayed_ms"],
+                    "MsUntilDisplayed",
+                )?,
             };
-            frame.validate()?;
-            Ok(frame)
-        })
-        .collect()
-}
-
-pub fn parse_presentmon_csv(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
-    let headers = reader.headers()?.clone();
-    let timestamp_index = find_header(
-        &headers,
-        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
-    )
-    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
-    let frame_time_index = find_header(
-        &headers,
-        &[
-            "MsBetweenPresents",
-            "frame_time_ms",
-            "MsBetweenDisplayChange",
-        ],
-    )
-    .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
-    let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
-
-    reader
-        .records()
-        .map(|row| {
-            let row = row?;
-            let timestamp_seconds = parse_number_text(
-                row.get(timestamp_index)
-                    .ok_or(BenchmarkError::InvalidFrameRow)?,
-            )?;
-            let frame_time_ms = parse_number_text(
-                row.get(frame_time_index)
-                    .ok_or(BenchmarkError::InvalidFrameRow)?,
-            )?;
-            let dropped = dropped_index
-                .and_then(|index| row.get(index))
-                .map(parse_bool_text)
-                .transpose()?
-                .unwrap_or(false);
-            let frame = FrameRecord {
-                timestamp_seconds,
-                frame_time_ms,
-                dropped,
-            };
-            frame.validate()?;
-            Ok(frame)
+            metrics.validate()?;
+            Ok(metrics)
         })
         .collect()
 }
