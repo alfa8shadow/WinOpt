@@ -56,12 +56,8 @@ impl TelemetrySampler {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
 
-        let per_core_usage_percent: Vec<f32> = self
-            .system
-            .cpus()
-            .iter()
-            .map(|cpu| cpu.usage())
-            .collect();
+        let per_core_usage_percent: Vec<f32> =
+            self.system.cpus().iter().map(|cpu| cpu.usage()).collect();
         if let Some(invalid) = per_core_usage_percent
             .iter()
             .copied()
@@ -144,10 +140,12 @@ mod tests {
 
     #[test]
     fn persistent_sampler_reports_per_core_and_memory_usage() {
-        let mut sampler = TelemetrySampler::new()
-            .expect("system should provide CPU and memory telemetry");
+        let mut sampler =
+            TelemetrySampler::new().expect("system should provide CPU and memory telemetry");
         thread::sleep(Duration::from_millis(100));
-        let sample = sampler.sample().expect("sampler should refresh successfully");
+        let sample = sampler
+            .sample()
+            .expect("sampler should refresh successfully");
 
         assert!(sample.cpu.usage_percent.is_finite());
         assert!(sample.cpu.logical_processors > 0);
@@ -155,11 +153,13 @@ mod tests {
             sample.cpu.logical_processors,
             sample.cpu.per_core_usage_percent.len()
         );
-        assert!(sample
-            .cpu
-            .per_core_usage_percent
-            .iter()
-            .all(|usage| usage.is_finite() && (0.0..=100.0).contains(usage)));
+        assert!(
+            sample
+                .cpu
+                .per_core_usage_percent
+                .iter()
+                .all(|usage| usage.is_finite() && (0.0..=100.0).contains(usage))
+        );
         assert!(sample.memory.total_bytes > 0);
         assert!(sample.memory.used_bytes <= sample.memory.total_bytes);
         assert!(sample.memory.available_bytes <= sample.memory.total_bytes);

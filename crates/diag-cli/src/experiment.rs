@@ -1,22 +1,18 @@
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use winopt_benchmark::{
-    diagnose_presentmon_elevation, parse_presentmon_file, FpsRecord, PresentMonCapture,
-    PresentMonFormat,
+    FpsRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
+    parse_presentmon_file,
 };
-use winopt_optimizer::{
-    evaluate_statistical_experiment, ExperimentDecision, RepetitionResult,
-};
+use winopt_optimizer::{ExperimentDecision, RepetitionResult, evaluate_statistical_experiment};
 use winopt_power::{get_state, set_active};
 use winopt_rollback::{SettingSnapshot, TransactionIntent};
-use winopt_storage::{
-    BenchmarkSession, ExperimentRecord, SettingOperationInput, Storage,
-};
+use winopt_storage::{BenchmarkSession, ExperimentRecord, SettingOperationInput, Storage};
 
 const DEFAULT_CAPTURE_SECONDS: u32 = 30;
 const DEFAULT_REPETITIONS: usize = 3;
@@ -36,7 +32,10 @@ pub fn run(args: &[String]) -> Result<()> {
     require_approval(args)?;
     let presentmon = required_path(args, "--presentmon")?;
     if !presentmon.is_file() {
-        bail!("PresentMon executable was not found: {}", presentmon.display());
+        bail!(
+            "PresentMon executable was not found: {}",
+            presentmon.display()
+        );
     }
 
     let process_name = option(args, "--process-name")
@@ -44,7 +43,11 @@ pub fn run(args: &[String]) -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let process_id = option(args, "--process-id")
-        .map(|value| value.parse::<u32>().context("--process-id must be an integer"))
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .context("--process-id must be an integer")
+        })
         .transpose()?;
     if process_id == Some(0) || process_name.is_some() == process_id.is_some() {
         bail!("specify exactly one of --process-name or --process-id; PID must be positive");
@@ -59,7 +62,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     let repetitions = option(args, "--repetitions")
-        .map(|value| value.parse::<usize>().context("--repetitions must be an integer"))
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .context("--repetitions must be an integer")
+        })
         .transpose()?
         .unwrap_or(DEFAULT_REPETITIONS);
     if !(3..=MAX_REPETITIONS).contains(&repetitions) {
@@ -68,7 +75,11 @@ pub fn run(args: &[String]) -> Result<()> {
     let aa_repetitions = calibration_repetitions(repetitions);
 
     let capture_seconds = option(args, "--timed")
-        .map(|value| value.parse::<u32>().context("--timed must be a positive integer"))
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .context("--timed must be a positive integer")
+        })
         .transpose()?
         .unwrap_or(DEFAULT_CAPTURE_SECONDS);
     if !(1..=600).contains(&capture_seconds) {
@@ -86,9 +97,10 @@ pub fn run(args: &[String]) -> Result<()> {
     if !elevation.present_elevated {
         bail!(
             "{}",
-            elevation.exact_blocker.as_deref().unwrap_or(
-                "PresentMon capture requires an administrator/elevated process"
-            )
+            elevation
+                .exact_blocker
+                .as_deref()
+                .unwrap_or("PresentMon capture requires an administrator/elevated process")
         );
     }
 
@@ -166,25 +178,46 @@ pub fn run(args: &[String]) -> Result<()> {
         capture_seconds,
     };
     let baseline = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &capture_context,
-        &original_guid, "baseline", repetitions,
+        &mut storage,
+        &mut experiment,
+        &mut sessions,
+        &capture_context,
+        &original_guid,
+        "baseline",
+        repetitions,
     );
     let baseline = match baseline {
         Ok(samples) => samples,
         Err(error) => {
-            mark_experiment_failed(&mut storage, &mut experiment, "baseline_failed", &error.to_string());
-            return Err(error).context("baseline capture failed; Windows settings were not changed");
+            mark_experiment_failed(
+                &mut storage,
+                &mut experiment,
+                "baseline_failed",
+                &error.to_string(),
+            );
+            return Err(error)
+                .context("baseline capture failed; Windows settings were not changed");
         }
     };
 
     let aa = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &capture_context,
-        &original_guid, "aa", aa_repetitions,
+        &mut storage,
+        &mut experiment,
+        &mut sessions,
+        &capture_context,
+        &original_guid,
+        "aa",
+        aa_repetitions,
     );
     let aa = match aa {
         Ok(samples) => samples,
         Err(error) => {
-            mark_experiment_failed(&mut storage, &mut experiment, "aa_calibration_failed", &error.to_string());
+            mark_experiment_failed(
+                &mut storage,
+                &mut experiment,
+                "aa_calibration_failed",
+                &error.to_string(),
+            );
             return Err(error).context("A/A calibration failed; Windows settings were not changed");
         }
     };
@@ -237,14 +270,24 @@ pub fn run(args: &[String]) -> Result<()> {
     storage.update_experiment(&experiment)?;
 
     if let Err(error) = set_active(&candidate_guid) {
-        let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+        let rollback = rollback_power_plan(
+            &mut storage,
+            &transaction_id,
+            &original_guid,
+            &candidate_guid,
+        )?;
         let final_decision = json!({
             "decision": "Inconclusive",
             "reason": format!("candidate apply failed: {error}"),
         });
         complete_experiment(
-            &mut storage, &mut experiment, &mut sessions, final_decision,
-            json!({"candidate_apply_succeeded": false}), Some(rollback), "apply_failed",
+            &mut storage,
+            &mut experiment,
+            &mut sessions,
+            final_decision,
+            json!({"candidate_apply_succeeded": false}),
+            Some(rollback),
+            "apply_failed",
         )?;
         bail!("candidate power-plan apply failed: {error}");
     }
@@ -253,87 +296,146 @@ pub fn run(args: &[String]) -> Result<()> {
         Ok(active) => active,
         Err(error) => {
             let rollback = rollback_power_plan(
-                &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                &mut storage,
+                &transaction_id,
+                &original_guid,
+                &candidate_guid,
             )?;
             complete_experiment(
-                &mut storage, &mut experiment, &mut sessions,
+                &mut storage,
+                &mut experiment,
+                &mut sessions,
                 json!({"decision":"Inconclusive","reason":format!("candidate verification failed: {error}")}),
                 json!({"candidate_apply_succeeded":true,"final_active_power_plan":null}),
-                Some(rollback), "candidate_verification_failed",
+                Some(rollback),
+                "candidate_verification_failed",
             )?;
             return Err(error).context("could not inspect the active candidate power plan");
         }
     };
     if !active.eq_ignore_ascii_case(&candidate_guid) {
-        let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+        let rollback = rollback_power_plan(
+            &mut storage,
+            &transaction_id,
+            &original_guid,
+            &candidate_guid,
+        )?;
         complete_experiment(
-            &mut storage, &mut experiment, &mut sessions,
+            &mut storage,
+            &mut experiment,
+            &mut sessions,
             json!({"decision":"Inconclusive","reason":"candidate did not remain active"}),
-            json!({"observed_power_plan":active}), Some(rollback), "candidate_verification_failed",
+            json!({"observed_power_plan":active}),
+            Some(rollback),
+            "candidate_verification_failed",
         )?;
         bail!("candidate power plan verification failed");
     }
 
     if let Err(error) = record_power_operation(
-        &mut storage, &transaction_id, &original_guid, &candidate_guid,
-        Some(json!(active)), "applied_verified", unix_ms()?,
+        &mut storage,
+        &transaction_id,
+        &original_guid,
+        &candidate_guid,
+        Some(json!(active)),
+        "applied_verified",
+        unix_ms()?,
     ) {
         let rollback = rollback_power_plan(
-            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+            &mut storage,
+            &transaction_id,
+            &original_guid,
+            &candidate_guid,
         )?;
         complete_experiment(
-            &mut storage, &mut experiment, &mut sessions,
+            &mut storage,
+            &mut experiment,
+            &mut sessions,
             json!({"decision":"Inconclusive","reason":format!("could not persist applied candidate state: {error}")}),
             json!({"candidate_plan_verified":true}),
-            Some(rollback), "operation_persistence_failed",
+            Some(rollback),
+            "operation_persistence_failed",
         )?;
-        return Err(error).context("candidate was applied but the verified state could not be persisted");
+        return Err(error)
+            .context("candidate was applied but the verified state could not be persisted");
     }
 
     experiment.state = "candidate_applied".to_owned();
     experiment.updated_at_unix_ms = unix_ms()?;
     if let Err(error) = storage.update_experiment(&experiment) {
         let rollback = rollback_power_plan(
-            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+            &mut storage,
+            &transaction_id,
+            &original_guid,
+            &candidate_guid,
         )?;
         complete_experiment(
-            &mut storage, &mut experiment, &mut sessions,
+            &mut storage,
+            &mut experiment,
+            &mut sessions,
             json!({"decision":"Inconclusive","reason":format!("could not persist candidate experiment state: {error}")}),
             json!({"candidate_plan_verified":true}),
-            Some(rollback), "experiment_persistence_failed",
+            Some(rollback),
+            "experiment_persistence_failed",
         )?;
-        return Err(error).context("candidate was applied but experiment state could not be persisted");
+        return Err(error)
+            .context("candidate was applied but experiment state could not be persisted");
     }
 
     let changed = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &capture_context,
-        &candidate_guid, "changed", repetitions,
+        &mut storage,
+        &mut experiment,
+        &mut sessions,
+        &capture_context,
+        &candidate_guid,
+        "changed",
+        repetitions,
     );
     let changed = match changed {
         Ok(samples) => samples,
         Err(error) => {
-            let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+            let rollback = rollback_power_plan(
+                &mut storage,
+                &transaction_id,
+                &original_guid,
+                &candidate_guid,
+            )?;
             complete_experiment(
-                &mut storage, &mut experiment, &mut sessions,
+                &mut storage,
+                &mut experiment,
+                &mut sessions,
                 json!({"decision":"Inconclusive","reason":format!("changed capture failed: {error}")}),
                 json!({"final_active_power_plan":current_active_plan().ok()}),
-                Some(rollback), "changed_capture_failed",
+                Some(rollback),
+                "changed_capture_failed",
             )?;
             return Err(error).context("changed capture failed; guarded rollback was attempted");
         }
     };
 
     let analysis = match evaluate_statistical_experiment(
-        &baseline, &aa, &changed, BOOTSTRAP_RESAMPLES, created_at,
+        &baseline,
+        &aa,
+        &changed,
+        BOOTSTRAP_RESAMPLES,
+        created_at,
     ) {
         Ok(result) => result,
         Err(error) => {
-            let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+            let rollback = rollback_power_plan(
+                &mut storage,
+                &transaction_id,
+                &original_guid,
+                &candidate_guid,
+            )?;
             complete_experiment(
-                &mut storage, &mut experiment, &mut sessions,
+                &mut storage,
+                &mut experiment,
+                &mut sessions,
                 json!({"decision":"Inconclusive","reason":error.to_string()}),
                 json!({"final_active_power_plan":current_active_plan().ok()}),
-                Some(rollback), "analysis_failed",
+                Some(rollback),
+                "analysis_failed",
             )?;
             return Err(anyhow::anyhow!(error)).context("statistical experiment analysis failed");
         }
@@ -344,7 +446,10 @@ pub fn run(args: &[String]) -> Result<()> {
         ExperimentDecision::Keep => match current_active_plan() {
             Err(error) => {
                 let rollback = rollback_power_plan(
-                    &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                    &mut storage,
+                    &transaction_id,
+                    &original_guid,
+                    &candidate_guid,
                 )?;
                 (
                     json!({
@@ -359,7 +464,10 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             Ok(current) if !current.eq_ignore_ascii_case(&candidate_guid) => {
                 let rollback = rollback_power_plan(
-                    &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                    &mut storage,
+                    &transaction_id,
+                    &original_guid,
+                    &candidate_guid,
                 )?;
                 (
                     json!({
@@ -375,8 +483,13 @@ pub fn run(args: &[String]) -> Result<()> {
             Ok(current) => {
                 let result = (|| -> Result<()> {
                     record_power_operation(
-                        &mut storage, &transaction_id, &original_guid, &candidate_guid,
-                        Some(json!(current)), "benchmark_keep", unix_ms()?,
+                        &mut storage,
+                        &transaction_id,
+                        &original_guid,
+                        &candidate_guid,
+                        Some(json!(current)),
+                        "benchmark_keep",
+                        unix_ms()?,
                     )?;
                     storage.mark_verified(&transaction_id, unix_ms()?)?;
                     storage.commit(&transaction_id, unix_ms()?)?;
@@ -398,7 +511,10 @@ pub fn run(args: &[String]) -> Result<()> {
                     ),
                     Err(error) => {
                         let rollback = rollback_power_plan(
-                            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                            &mut storage,
+                            &transaction_id,
+                            &original_guid,
+                            &candidate_guid,
                         )?;
                         (
                             json!({
@@ -415,8 +531,16 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         },
         ExperimentDecision::Rollback | ExperimentDecision::Inconclusive => {
-            let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
-            let restored = rollback.get("restored").and_then(Value::as_bool).unwrap_or(false);
+            let rollback = rollback_power_plan(
+                &mut storage,
+                &transaction_id,
+                &original_guid,
+                &candidate_guid,
+            )?;
+            let restored = rollback
+                .get("restored")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             (
                 json!({
                     "decision": format!("{:?}", analysis.decision),
@@ -430,7 +554,11 @@ pub fn run(args: &[String]) -> Result<()> {
                     "original_plan_restored":restored,
                 }),
                 Some(rollback),
-                if restored {"rolled_back"} else {"restore_conflict"},
+                if restored {
+                    "rolled_back"
+                } else {
+                    "restore_conflict"
+                },
             )
         }
     };
@@ -452,8 +580,13 @@ pub fn run(args: &[String]) -> Result<()> {
     });
 
     complete_experiment(
-        &mut storage, &mut experiment, &mut sessions, decision,
-        verification, rollback, final_state,
+        &mut storage,
+        &mut experiment,
+        &mut sessions,
+        decision,
+        verification,
+        rollback,
+        final_state,
     )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -524,7 +657,10 @@ fn capture_sample(
         .capture_dir
         .join(format!("{experiment_id}-{phase}-{index:02}.csv"));
     if output.exists() {
-        bail!("refusing to overwrite existing capture {}", output.display());
+        bail!(
+            "refusing to overwrite existing capture {}",
+            output.display()
+        );
     }
     let start = unix_ms()?;
     let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
@@ -540,12 +676,9 @@ fn capture_sample(
         "--terminate_after_timed".to_owned(),
     ]);
 
-    let mut capture = PresentMonCapture::start(
-        context.presentmon.to_path_buf(),
-        output.clone(),
-        &arguments,
-    )
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut capture =
+        PresentMonCapture::start(context.presentmon.to_path_buf(), output.clone(), &arguments)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let status = capture
         .wait()
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -621,17 +754,29 @@ fn rollback_power_plan(
     let _ = storage.require_rollback(transaction_id, timestamp);
     if current.eq_ignore_ascii_case(original_guid) {
         record_power_operation(
-            storage, transaction_id, original_guid, candidate_guid,
-            Some(json!(original_guid)), "restored_verified", timestamp,
+            storage,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            Some(json!(original_guid)),
+            "restored_verified",
+            timestamp,
         )?;
         storage.mark_rolled_back(transaction_id, timestamp)?;
-        return Ok(json!({"attempted":false,"restored":true,"reason":"original plan is already active"}));
+        return Ok(
+            json!({"attempted":false,"restored":true,"reason":"original plan is already active"}),
+        );
     }
 
     if !current.eq_ignore_ascii_case(candidate_guid) {
         record_power_operation(
-            storage, transaction_id, original_guid, candidate_guid,
-            Some(json!(current)), "restore_conflict", timestamp,
+            storage,
+            transaction_id,
+            original_guid,
+            candidate_guid,
+            Some(json!(current)),
+            "restore_conflict",
+            timestamp,
         )?;
         storage.mark_failed(transaction_id, timestamp)?;
         return Ok(json!({
@@ -641,15 +786,25 @@ fn rollback_power_plan(
         }));
     }
 
-    let command_error = set_active(original_guid).err().map(|error| error.to_string());
+    let command_error = set_active(original_guid)
+        .err()
+        .map(|error| error.to_string());
     let final_active = current_active_plan().ok();
-    let restored = final_active.as_deref()
+    let restored = final_active
+        .as_deref()
         .map(|value| value.eq_ignore_ascii_case(original_guid))
         .unwrap_or(false);
     record_power_operation(
-        storage, transaction_id, original_guid, candidate_guid,
+        storage,
+        transaction_id,
+        original_guid,
+        candidate_guid,
         final_active.as_ref().map(|value| json!(value)),
-        if restored {"restored_verified"} else {"rollback_failed"},
+        if restored {
+            "restored_verified"
+        } else {
+            "rollback_failed"
+        },
         timestamp,
     )?;
     if restored {

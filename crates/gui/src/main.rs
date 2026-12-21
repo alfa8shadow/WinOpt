@@ -4,9 +4,9 @@ use std::{
     collections::VecDeque,
     path::Path,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
-        Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -128,7 +128,8 @@ impl WinOptApp {
                             elapsed_seconds: 0.0,
                             telemetry: Err(error.to_string()),
                             gpu: GpuProbeResult::Unavailable {
-                                reason: "CPU and memory telemetry could not be initialized".to_owned(),
+                                reason: "CPU and memory telemetry could not be initialized"
+                                    .to_owned(),
                             },
                         });
                         return;
@@ -370,9 +371,10 @@ impl WinOptApp {
             ui.label("Per-logical-processor utilization");
             ui.columns(4, |columns| {
                 for (index, usage) in sample.cpu.per_core_usage_percent.iter().enumerate() {
-                    columns[index % 4].add(egui::ProgressBar::new(
-                        (*usage / 100.0).clamp(0.0, 1.0),
-                    ).text(format!("CPU {index:02}: {usage:.1}%")));
+                    columns[index % 4].add(
+                        egui::ProgressBar::new((*usage / 100.0).clamp(0.0, 1.0))
+                            .text(format!("CPU {index:02}: {usage:.1}%")),
+                    );
                 }
             });
             self.cpu_plot(ui);
@@ -632,9 +634,8 @@ impl WinOptApp {
             && !capture.is_running()
         {
             self.capture_running = false;
-            self.capture_status = Some(
-                "Capture process completed; validate and import the output CSV.".to_owned(),
-            );
+            self.capture_status =
+                Some("Capture process completed; validate and import the output CSV.".to_owned());
         }
         ui.horizontal(|ui| {
             ui.label("PresentMon file:");
