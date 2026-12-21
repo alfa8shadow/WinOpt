@@ -1,5 +1,5 @@
 use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, TrayIconId,
     menu::{Menu, MenuEvent, MenuId, MenuItem},
 };
 
@@ -12,6 +12,7 @@ pub enum TrayAction {
 pub struct TrayIntegration {
     // Keeping the native handle alive keeps the icon visible in the system tray.
     _icon: TrayIcon,
+    icon_id: TrayIconId,
     show_item_id: MenuId,
     exit_item_id: MenuId,
 }
@@ -21,13 +22,13 @@ impl TrayIntegration {
         let menu = Menu::new();
         let show_item = MenuItem::with_id(
             "winopt-show",
-            "Open WinOpt",
+            "Открыть WinOpt / Open WinOpt",
             true,
             None,
         );
         let exit_item = MenuItem::with_id(
             "winopt-exit",
-            "Exit WinOpt",
+            "Выход / Exit WinOpt",
             true,
             None,
         );
@@ -42,13 +43,16 @@ impl TrayIntegration {
         let icon = create_icon()?;
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("WinOpt — running in the background")
+            .with_menu_on_left_click(false)
+            .with_tooltip("WinOpt — работает в фоне / running in the background")
             .with_icon(icon)
             .build()
             .map_err(|error| format!("could not create the WinOpt tray icon: {error}"))?;
+        let icon_id = tray_icon.id().clone();
 
         Ok(Self {
             _icon: tray_icon,
+            icon_id,
             show_item_id,
             exit_item_id,
         })
@@ -58,6 +62,22 @@ impl TrayIntegration {
     /// worker thread or permanent event handler is required.
     pub fn poll_action(&self) -> Option<TrayAction> {
         let mut action = None;
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            match event {
+                TrayIconEvent::Click {
+                    id,
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    id,
+                    button: MouseButton::Left,
+                    ..
+                } if id == self.icon_id => action = Some(TrayAction::ShowWindow),
+                _ => {}
+            }
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.show_item_id {
                 action = Some(TrayAction::ShowWindow);
