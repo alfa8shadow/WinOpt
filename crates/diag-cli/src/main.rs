@@ -695,6 +695,12 @@ fn power_status() -> Result<()> {
 }
 
 fn power_set(args: &[String]) -> Result<()> {
+    let report = power_set_report(args)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
     let target = args
         .first()
         .context("usage: winopt-diag --power-set <GUID> --approved --database <file>")?;
@@ -717,15 +723,11 @@ fn power_set(args: &[String]) -> Result<()> {
         .active_guid
         .context("powercfg did not report an active power plan")?;
     if original.eq_ignore_ascii_case(target) {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "changed": false,
-                "active_guid": original,
-                "reason": "target plan is already active",
-            }))?
-        );
-        return Ok(());
+        return Ok(serde_json::json!({
+            "changed": false,
+            "active_guid": original,
+            "reason": "target plan is already active",
+        }));
     }
 
     let now = unix_ms()?;
@@ -780,18 +782,14 @@ fn power_set(args: &[String]) -> Result<()> {
             )?;
             storage.mark_verified(&transaction_id, unix_ms()?)?;
             storage.commit(&transaction_id, unix_ms()?)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "changed": true,
-                    "transaction_id": transaction_id,
-                    "database": database,
-                    "original_guid": original,
-                    "active_guid": target,
-                    "verified": true,
-                }))?
-            );
-            Ok(())
+            Ok(serde_json::json!({
+                "changed": true,
+                "transaction_id": transaction_id,
+                "database": database,
+                "original_guid": original,
+                "active_guid": target,
+                "verified": true,
+            }))
         }
         Err(error) => {
             storage.require_rollback(&transaction_id, unix_ms()?)?;
@@ -820,6 +818,12 @@ fn power_set(args: &[String]) -> Result<()> {
 }
 
 fn power_restore(args: &[String]) -> Result<()> {
+    let report = power_restore_report(args)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
     let transaction_id = args.first().context(
         "usage: winopt-diag --power-restore <transaction-id> --approved --database <file>",
     )?;
@@ -901,15 +905,11 @@ fn power_restore(args: &[String]) -> Result<()> {
         },
     )?;
     storage.mark_rolled_back(transaction_id, timestamp)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "restored": true,
-            "transaction_id": transaction_id,
-            "active_guid": original,
-        }))?
-    );
-    Ok(())
+    Ok(serde_json::json!({
+        "restored": true,
+        "transaction_id": transaction_id,
+        "active_guid": original,
+    }))
 }
 
 fn option_text(args: &[String], name: &str) -> Option<String> {
