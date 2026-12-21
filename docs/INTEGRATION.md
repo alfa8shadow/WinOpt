@@ -12,17 +12,19 @@ The GUI provides Dashboard, Hardware, CPU, GPU, Memory, Storage, Latency, Benchm
 Optimizer, Profiles, Settings, History and Restore Center sections. CPU and
 memory readings use a persistent `sysinfo` sampler on a dedicated worker
 thread, with per-logical-processor utilization, used/available memory, and
-per-volume read/write throughput. Disk I/O rates use OS counters over the
-sampling interval; capacity information is refreshed less often to avoid
-unnecessary storage queries. CLI JSON diagnostics also include a CPU inventory
+per-volume read/write throughput. The same worker keeps a persistent network
+counter sampler and shows per-interface RX/TX throughput in the Storage page.
+Disk and network rates use actual OS counter deltas over the elapsed interval;
+capacity information is refreshed less often to avoid unnecessary storage
+queries. CLI JSON diagnostics also include a CPU inventory
 snapshot with each logical processor's reported frequency; physical-core
 mapping, NUMA placement, hybrid efficiency class and microcode stay explicitly
 unknown until a platform-specific provider exists. The CLI memory inventory
 reports physical RAM and, when available, Windows commit charge/limit through
 GetPerformanceInfo; unavailable fields remain unknown rather than being
-estimated from pagefile size. The CLI network inventory separately samples
-per-interface RX/TX counters and throughput; it does not infer TCP connection
-or process ownership. Samples are collected on a two-second cadence
+estimated from pagefile size. The CLI network inventory uses the same reusable per-interface counter
+sampler and returns RX/TX totals and throughput. Neither GUI nor CLI infers
+TCP connection states or process ownership from these counters. Samples are collected on a two-second cadence
 without rebuilding sampler state or blocking the UI thread. Missed intervals are skipped rather than
 queued as catch-up work. The GPU page lists all adapters reported by Windows,
 including hybrid integrated/discrete configurations. NVML enriches matching

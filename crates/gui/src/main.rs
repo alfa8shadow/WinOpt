@@ -23,6 +23,7 @@ use winopt_benchmark::{
     parse_presentmon_file,
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
+use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_hardware::HardwareReport;
 use winopt_i18n::{Language, Localizer, TextKey};
 use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
@@ -74,6 +75,7 @@ struct TelemetryReading {
     elapsed_seconds: f64,
     telemetry: Result<TelemetrySample, String>,
     gpu: GpuProbeResult,
+    network: Result<NetworkObservation, String>,
 }
 
 #[derive(Clone)]
@@ -161,11 +163,13 @@ impl WinOptApp {
                                 reason: "CPU and memory telemetry could not be initialized"
                                     .to_owned(),
                             },
+                            network: Err("Network telemetry was not initialized".to_owned()),
                         });
                         return;
                     }
                 };
                 let mut gpu_sampler = GpuSampler::new();
+                let mut network_sampler = NetworkSampler::new().ok();
                 let started_at = Instant::now();
                 let mut next_sample = Instant::now() + SAMPLE_INTERVAL;
                 loop {
@@ -185,6 +189,12 @@ impl WinOptApp {
                         elapsed_seconds: started_at.elapsed().as_secs_f64(),
                         telemetry: sampler.sample().map_err(|error| error.to_string()),
                         gpu: gpu_sampler.sample(),
+                        network: network_sampler
+                            .as_mut()
+                            .map(|network| network.sample())
+                            .ok_or_else(|| {
+                                "Network telemetry provider could not be initialized".to_owned()
+                            }),
                     };
                     if sender.send(reading).is_err() {
                         break;
@@ -545,59 +555,114 @@ impl WinOptApp {
             self.localizer.text(TextKey::Storage),
             self.localizer.text(TextKey::StorageDescription),
         );
-        let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) else {
-            ui.label("No valid disk telemetry sample is currently available.");
-            return;
-        };
-        if sample.disks.is_empty() {
-            ui.label("No local disk volumes were reported by Windows.");
-            return;
-        }
-        for disk in &sample.disks {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(if disk.mount_point.is_empty() {
-                        &disk.name
-                    } else {
-                        &disk.mount_point
+
+        match self.latest().map(|reading| &reading.telemetry) {
+            Some(Ok(sample)) if sample.disks.is_empty() => {
+                ui.label("No local disk volumes were reported by Windows.");
+            }
+            Some(Ok(sample)) => {
+                for disk in &sample.disks {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(if disk.mount_point.is_empty() {
+                                &disk.name
+                            } else {
+                                &disk.mount_point
+                            });
+                            if !disk.name.is_empty() && disk.name != disk.mount_point {
+                                ui.label(&disk.name);
+                            }
+                            if !disk.file_system.is_empty() {
+                                ui.label(format!("({})", disk.file_system));
+                            }
+                        });
+                        let total = disk.total_bytes;
+                        let available = disk.available_bytes.min(total);
+                        let used = total.saturating_sub(available);
+                        let used_percent = if total == 0 {
+                            0.0
+                        } else {
+                            (used as f64 / total as f64).clamp(0.0, 1.0)
+                        };
+                        ui.add(egui::ProgressBar::new(used_percent as f32).text(format!(
+                            "{}: {:.1}% · {:.1} / {:.1} GiB",
+                            self.localizer.text(TextKey::DiskCapacity),
+                            used_percent * 100.0,
+                            bytes_to_gib(used),
+                            bytes_to_gib(total)
+                        )));
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{}: {:.2} MiB/s",
+                                self.localizer.text(TextKey::DiskReadRate),
+                                disk.read_bytes_per_second / (1024.0 * 1024.0)
+                            ));
+                            ui.separator();
+                            ui.label(format!(
+                                "{}: {:.2} MiB/s",
+                                self.localizer.text(TextKey::DiskWriteRate),
+                                disk.write_bytes_per_second / (1024.0 * 1024.0)
+                            ));
+                        });
+                        ui.label(format!("Available: {:.1} GiB", bytes_to_gib(available)));
                     });
-                    if !disk.name.is_empty() && disk.name != disk.mount_point {
-                        ui.label(&disk.name);
-                    }
-                    if !disk.file_system.is_empty() {
-                        ui.label(format!("({})", disk.file_system));
-                    }
-                });
-                let total = disk.total_bytes;
-                let available = disk.available_bytes.min(total);
-                let used = total.saturating_sub(available);
-                let used_percent = if total == 0 {
-                    0.0
-                } else {
-                    (used as f64 / total as f64).clamp(0.0, 1.0)
-                };
-                ui.add(egui::ProgressBar::new(used_percent as f32).text(format!(
-                    "{}: {:.1}% · {:.1} / {:.1} GiB",
-                    self.localizer.text(TextKey::DiskCapacity),
-                    used_percent * 100.0,
-                    bytes_to_gib(used),
-                    bytes_to_gib(total)
-                )));
-                ui.horizontal(|ui| {
-                    ui.label(format!(
-                        "{}: {:.2} MiB/s",
-                        self.localizer.text(TextKey::DiskReadRate),
-                        disk.read_bytes_per_second / (1024.0 * 1024.0)
-                    ));
-                    ui.separator();
-                    ui.label(format!(
-                        "{}: {:.2} MiB/s",
-                        self.localizer.text(TextKey::DiskWriteRate),
-                        disk.write_bytes_per_second / (1024.0 * 1024.0)
-                    ));
-                });
-                ui.label(format!("Available: {:.1} GiB", bytes_to_gib(available)));
-            });
+                }
+            }
+            Some(Err(error)) => {
+                ui.label(format!("Disk telemetry unavailable: {error}"));
+            }
+            None => {
+                ui.label("Waiting for disk telemetry…");
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.heading("Network interfaces");
+        match self.latest().map(|reading| &reading.network) {
+            Some(Ok(observation)) if !observation.interfaces.is_empty() => {
+                for interface in &observation.interfaces {
+                    ui.group(|ui| {
+                        ui.strong(&interface.name);
+                        let rx_rate = interface
+                            .received_bytes_per_second
+                            .map(|rate| format!("{:.2}", rate as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "n/a".to_owned());
+                        let tx_rate = interface
+                            .transmitted_bytes_per_second
+                            .map(|rate| format!("{:.2}", rate as f64 / (1024.0 * 1024.0)))
+                            .unwrap_or_else(|| "n/a".to_owned());
+                        ui.horizontal(|ui| {
+                            ui.label(format!("↓ {rx_rate} MiB/s"));
+                            ui.separator();
+                            ui.label(format!("↑ {tx_rate} MiB/s"));
+                        });
+                        ui.label(format!(
+                            "Received total: {:.2} GiB · Sent total: {:.2} GiB",
+                            interface.total_received_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            interface.total_transmitted_bytes as f64
+                                / (1024.0 * 1024.0 * 1024.0)
+                        ));
+                    });
+                }
+                ui.label(
+                    "Rates use per-interface OS byte counters; TCP connections and per-process attribution are not included.",
+                );
+            }
+            Some(Ok(observation)) => {
+                ui.label(
+                    observation
+                        .reason
+                        .as_deref()
+                        .unwrap_or("No network interfaces were reported."),
+                );
+            }
+            Some(Err(error)) => {
+                ui.label(format!("Network telemetry unavailable: {error}"));
+            }
+            None => {
+                ui.label("Waiting for network telemetry…");
+            }
         }
     }
 

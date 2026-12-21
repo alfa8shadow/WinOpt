@@ -62,31 +62,31 @@ pub enum NetworkProbeError {
     Unsupported(String),
 }
 
-/// Portable per-interface byte-counter provider. It samples two OS counter
-/// snapshots over a short window and never changes routing, DNS, MTU or QoS.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SysinfoNetworkProbe;
+/// Holds interface counters between samples so rates use the real elapsed
+/// interval without rebuilding the OS interface list or blocking the caller.
+pub struct NetworkSampler {
+    networks: Networks,
+    last_sample: Instant,
+}
 
-impl NetworkProbe for SysinfoNetworkProbe {
-    fn snapshot(&self) -> Result<NetworkObservation, NetworkProbeError> {
-        let mut networks = Networks::new_with_refreshed_list()
+impl NetworkSampler {
+    pub fn new() -> Result<Self, NetworkProbeError> {
+        let networks = Networks::new_with_refreshed_list()
             .map_err(|error| NetworkProbeError::Unavailable(error.to_string()))?;
-        if networks.is_empty() {
-            return Ok(NetworkObservation {
-                connections: Vec::new(),
-                interfaces: Vec::new(),
-                status: ProbeStatus::Unavailable,
-                observed_at_unix_ms: unix_ms(),
-                reason: Some("The OS did not report any network interfaces.".to_owned()),
-            });
-        }
+        Ok(Self {
+            networks,
+            last_sample: Instant::now(),
+        })
+    }
 
-        let started = Instant::now();
-        std::thread::sleep(NETWORK_SAMPLE_WINDOW);
-        networks.refresh(true);
-        let elapsed = started.elapsed();
+    pub fn sample(&mut self) -> NetworkObservation {
+        self.networks.refresh(true);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_sample);
+        self.last_sample = now;
 
-        let mut interfaces: Vec<_> = networks
+        let mut interfaces: Vec<_> = self
+            .networks
             .iter()
             .map(|(name, data)| NetworkInterfaceObservation {
                 name: name.to_string_lossy().into_owned(),
@@ -102,16 +102,33 @@ impl NetworkProbe for SysinfoNetworkProbe {
                 .cmp(&right.name.to_ascii_lowercase())
         });
 
-        Ok(NetworkObservation {
+        let available = !interfaces.is_empty();
+        NetworkObservation {
             connections: Vec::new(),
             interfaces,
-            status: ProbeStatus::Available,
+            status: if available {
+                ProbeStatus::Available
+            } else {
+                ProbeStatus::Unavailable
+            },
             observed_at_unix_ms: unix_ms(),
             reason: Some(
                 "Per-interface byte counters are sampled. TCP connection states and process endpoint mapping are not provided by this portable provider."
                     .to_owned(),
             ),
-        })
+        }
+    }
+}
+
+/// Portable per-interface byte-counter probe for one-shot CLI diagnostics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SysinfoNetworkProbe;
+
+impl NetworkProbe for SysinfoNetworkProbe {
+    fn snapshot(&self) -> Result<NetworkObservation, NetworkProbeError> {
+        let mut sampler = NetworkSampler::new()?;
+        std::thread::sleep(NETWORK_SAMPLE_WINDOW);
+        Ok(sampler.sample())
     }
 }
 
@@ -157,6 +174,28 @@ mod tests {
         );
         assert_eq!(bytes_per_second(1, Duration::ZERO), None);
         assert_eq!(bytes_per_second(u64::MAX, Duration::from_nanos(1)), None);
+    }
+
+    #[test]
+    fn persistent_sampler_can_be_reused_without_reinitializing_interfaces() {
+        let mut sampler = NetworkSampler::new().expect("sampler initializes");
+        std::thread::sleep(Duration::from_millis(25));
+        let first = sampler.sample();
+        std::thread::sleep(Duration::from_millis(25));
+        let second = sampler.sample();
+
+        assert!(first.observed_at_unix_ms.is_some());
+        assert!(second.observed_at_unix_ms.is_some());
+        assert!(matches!(
+            first.status,
+            ProbeStatus::Available | ProbeStatus::Unavailable
+        ));
+        assert!(matches!(
+            second.status,
+            ProbeStatus::Available | ProbeStatus::Unavailable
+        ));
+        assert!(first.connections.is_empty());
+        assert!(second.connections.is_empty());
     }
 
     #[test]

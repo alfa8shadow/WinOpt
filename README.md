@@ -44,9 +44,9 @@ local unless the user exports or publishes them.
 
 - `crates/gui`: native eframe/egui desktop app with Dashboard, Hardware, CPU,
   GPU, Memory, Storage, Latency, Benchmark, Optimizer, Profiles, Settings,
-  History and Restore Center sections. Storage shows measured per-volume I/O
-  rates and capacity; user-level Windows startup and tray menu are available
-  on Windows builds.
+  History and Restore Center sections. Storage shows per-volume capacity and
+  disk I/O, plus per-interface network RX/TX rates; user-level Windows startup
+  and system-tray controls are available on Windows builds.
 - `crates/diag-cli`: live diagnostics, approved power-plan apply/restore,
   PresentMon capture/summarization, profile commands, and transaction history.
 - `crates/telemetry`, `crates/gpu`, `crates/hardware`, `crates/osinfo`: live

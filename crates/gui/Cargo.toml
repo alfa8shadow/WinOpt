@@ -12,6 +12,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 winopt-benchmark = { path = "../benchmark" }
 winopt-gpu = { path = "../gpu" }
+winopt-network = { path = "../network" }
 winopt-hardware = { path = "../hardware" }
 winopt-osinfo = { path = "../osinfo" }
 winopt-recovery = { path = "../recovery" }
