@@ -245,6 +245,167 @@ impl FpsRecord {
     }
 }
 
+/// Optional timing fields exported by PresentMon. Missing fields remain
+/// unknown; they are never synthesized from frame time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PresentMonFrameMetrics {
+    pub frame: FrameRecord,
+    /// Time spent inside the application's Present API call.
+    pub present_api_ms: Option<f64>,
+    /// GPU execution time reported by PresentMon (MsInGPU).
+    pub gpu_time_ms: Option<f64>,
+    /// Time from present to render completion, when exported by the provider.
+    pub until_render_complete_ms: Option<f64>,
+    /// Time from present to display, when exported by the provider.
+    pub until_displayed_ms: Option<f64>,
+}
+
+impl PresentMonFrameMetrics {
+    fn validate(&self) -> Result<(), BenchmarkError> {
+        self.frame.validate()?;
+        for (name, value) in [
+            ("MsInPresentAPI", self.present_api_ms),
+            ("MsInGPU", self.gpu_time_ms),
+            ("MsUntilRenderComplete", self.until_render_complete_ms),
+            ("MsUntilDisplayed", self.until_displayed_ms),
+        ] {
+            if value.is_some_and(|number| !number.is_finite() || number < 0.0) {
+                return Err(BenchmarkError::InvalidOptionalMetric(name));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse frame timing plus optional CPU/GPU timing columns from PresentMon CSV.
+pub fn parse_presentmon_metrics_csv(
+    reader: impl Read,
+) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+    let headers = reader.headers()?.clone();
+    let timestamp_index = find_header(
+        &headers,
+        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+    )
+    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
+    let frame_time_index = find_header(
+        &headers,
+        &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
+    )
+    .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+    let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
+    let optional_index = |aliases: &[&str]| find_header(&headers, aliases);
+    let present_api_index = optional_index(&["MsInPresentAPI", "present_api_ms"]);
+    let gpu_time_index = optional_index(&["MsInGPU", "gpu_time_ms"]);
+    let render_complete_index =
+        optional_index(&["MsUntilRenderComplete", "until_render_complete_ms"]);
+    let displayed_index = optional_index(&["MsUntilDisplayed", "until_displayed_ms"]);
+
+    reader.records().map(|row| {
+        let row = row?;
+        let optional_number = |index: Option<usize>, name: &'static str| {
+            index
+                .and_then(|column| row.get(column))
+                .filter(|value| !value.trim().is_empty())
+                .map(parse_number_text)
+                .transpose()
+                .map_err(|error| match error {
+                    BenchmarkError::InvalidNumber => BenchmarkError::InvalidOptionalMetric(name),
+                    other => other,
+                })
+        };
+        let frame = FrameRecord {
+            timestamp_seconds: parse_number_text(
+                row.get(timestamp_index).ok_or(BenchmarkError::InvalidFrameRow)?,
+            )?,
+            frame_time_ms: parse_number_text(
+                row.get(frame_time_index).ok_or(BenchmarkError::InvalidFrameRow)?,
+            )?,
+            dropped: dropped_index
+                .and_then(|index| row.get(index))
+                .map(parse_bool_text)
+                .transpose()?
+                .unwrap_or(false),
+        };
+        let metrics = PresentMonFrameMetrics {
+            frame,
+            present_api_ms: optional_number(present_api_index, "MsInPresentAPI")?,
+            gpu_time_ms: optional_number(gpu_time_index, "MsInGPU")?,
+            until_render_complete_ms: optional_number(
+                render_complete_index,
+                "MsUntilRenderComplete",
+            )?,
+            until_displayed_ms: optional_number(displayed_index, "MsUntilDisplayed")?,
+        };
+        metrics.validate()?;
+        Ok(metrics)
+    }).collect()
+}
+
+/// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
+pub fn parse_presentmon_metrics_json(
+    reader: impl Read,
+) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    let value: serde_json::Value = serde_json::from_reader(reader)?;
+    let rows = match &value {
+        serde_json::Value::Array(rows) => rows,
+        serde_json::Value::Object(object) => object
+            .iter()
+            .find(|(key, value)| {
+                ["presentevents", "events", "frames"].contains(&key.to_ascii_lowercase().as_str())
+                    && value.is_array()
+            })
+            .and_then(|(_, value)| value.as_array())
+            .ok_or(BenchmarkError::MissingFrameRows)?,
+        _ => return Err(BenchmarkError::MissingFrameRows),
+    };
+
+    rows.iter().map(|row| {
+        let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
+        let required = |aliases: &[&str], field| {
+            find_json_value(object, aliases).ok_or(BenchmarkError::MissingField(field))
+        };
+        let optional = |aliases: &[&str], name: &'static str| {
+            find_json_value(object, aliases)
+                .map(parse_number_value)
+                .transpose()
+                .map_err(|error| match error {
+                    BenchmarkError::InvalidNumber => BenchmarkError::InvalidOptionalMetric(name),
+                    other => other,
+                })
+        };
+        let dropped = find_json_value(object, &["Dropped", "dropped"])
+            .map(parse_bool_value)
+            .transpose()?
+            .unwrap_or(false);
+        let metrics = PresentMonFrameMetrics {
+            frame: FrameRecord {
+                timestamp_seconds: parse_number_value(required(
+                    &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+                    "TimeInSeconds",
+                )?)?,
+                frame_time_ms: parse_number_value(required(
+                    &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
+                    "MsBetweenPresents",
+                )?)?,
+                dropped,
+            },
+            present_api_ms: optional(&["MsInPresentAPI", "present_api_ms"], "MsInPresentAPI")?,
+            gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms"], "MsInGPU")?,
+            until_render_complete_ms: optional(
+                &["MsUntilRenderComplete", "until_render_complete_ms"],
+                "MsUntilRenderComplete",
+            )?,
+            until_displayed_ms: optional(
+                &["MsUntilDisplayed", "until_displayed_ms"],
+                "MsUntilDisplayed",
+            )?,
+        };
+        metrics.validate()?;
+        Ok(metrics)
+    }).collect()
+}
+
 pub trait FrameSource {
     fn frames(&mut self) -> Result<Vec<FrameRecord>, BenchmarkError>;
 }
@@ -535,6 +696,8 @@ pub enum BenchmarkError {
     InvalidNumber,
     #[error("PresentMon data contains an invalid dropped-frame flag")]
     InvalidBoolean,
+    #[error("PresentMon optional timing field {0} is invalid")]
+    InvalidOptionalMetric(&'static str),
     #[error("invalid frame: {0}")]
     InvalidFrame(String),
     #[error("no frame records were provided")]
@@ -594,6 +757,38 @@ mod tests {
         let frames = parse_presentmon_json(Cursor::new(data)).expect("JSON should parse");
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].frame_time_ms, 10.0);
+    }
+
+    #[test]
+    fn parses_optional_gpu_and_cpu_timing_from_presentmon_csv() {
+        let data = "TimeInSeconds,MsBetweenPresents,MsInPresentAPI,MsInGPU,MsUntilRenderComplete,MsUntilDisplayed\\n1.0,16.0,0.4,8.5,9.0,12.0\\n1.016,17.0,0.5,9.5,,13.0\\n";
+        let frames = parse_presentmon_metrics_csv(Cursor::new(data))
+            .expect("optional timing columns should parse");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].present_api_ms, Some(0.4));
+        assert_eq!(frames[0].gpu_time_ms, Some(8.5));
+        assert_eq!(frames[0].until_render_complete_ms, Some(9.0));
+        assert_eq!(frames[1].until_render_complete_ms, None);
+        assert_eq!(frames[1].until_displayed_ms, Some(13.0));
+    }
+
+    #[test]
+    fn parses_optional_gpu_timing_from_presentmon_json() {
+        let data = r#"[{"TimeInSeconds":1.0,"MsBetweenPresents":16.0,"MsInGPU":8.5,"MsInPresentAPI":0.4}]"#;
+        let frames = parse_presentmon_metrics_json(Cursor::new(data))
+            .expect("optional JSON timing should parse");
+        assert_eq!(frames[0].gpu_time_ms, Some(8.5));
+        assert_eq!(frames[0].present_api_ms, Some(0.4));
+        assert_eq!(frames[0].until_displayed_ms, None);
+    }
+
+    #[test]
+    fn rejects_negative_optional_presentmon_timings() {
+        let data = "TimeInSeconds,MsBetweenPresents,MsInGPU\\n1.0,16.0,-0.5\\n";
+        assert!(matches!(
+            parse_presentmon_metrics_csv(Cursor::new(data)),
+            Err(BenchmarkError::InvalidOptionalMetric("MsInGPU"))
+        ));
     }
 
     #[test]
