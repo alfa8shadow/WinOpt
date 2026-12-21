@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS setting_operations (
     status TEXT NOT NULL,
     recorded_at_unix_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS setting_operation_history (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL,
+    transaction_id TEXT NOT NULL REFERENCES transactions(transaction_id),
+    setting_id TEXT NOT NULL,
+    original_value_json TEXT NOT NULL,
+    proposed_value_json TEXT NOT NULL,
+    applied_value_json TEXT,
+    status TEXT NOT NULL,
+    recorded_at_unix_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_setting_operation_history_transaction
+    ON setting_operation_history(transaction_id, sequence);
 CREATE TABLE IF NOT EXISTS benchmark_sessions (
     session_id TEXT PRIMARY KEY NOT NULL,
     game_name TEXT,
@@ -279,11 +292,19 @@ impl Storage {
         if operation.setting_id.trim().is_empty() {
             return Err(StorageError::InvalidSnapshot);
         }
+        if operation.status.trim().is_empty() {
+            return Err(StorageError::InvalidOperation);
+        }
         let applied_json = operation
             .applied_value
             .map(serde_json::to_string)
             .transpose()?;
-        self.connection.execute(
+        let original_json = serde_json::to_string(operation.original_value)?;
+        let proposed_json = serde_json::to_string(operation.proposed_value)?;
+        let operation_id = format!("{transaction_id}:{}", operation.setting_id);
+        let recorded_at = to_i64(operation.recorded_at_unix_ms)?;
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
             "INSERT INTO setting_operations
              (operation_id, transaction_id, setting_id, original_value_json,
               proposed_value_json, applied_value_json, status, recorded_at_unix_ms)
@@ -293,16 +314,33 @@ impl Storage {
                status = excluded.status,
                recorded_at_unix_ms = excluded.recorded_at_unix_ms",
             params![
-                format!("{transaction_id}:{}", operation.setting_id),
+                &operation_id,
                 transaction_id,
                 operation.setting_id,
-                serde_json::to_string(operation.original_value)?,
-                serde_json::to_string(operation.proposed_value)?,
-                applied_json,
+                &original_json,
+                &proposed_json,
+                applied_json.as_deref(),
                 operation.status,
-                to_i64(operation.recorded_at_unix_ms)?,
+                recorded_at,
             ],
         )?;
+        transaction.execute(
+            "INSERT INTO setting_operation_history
+             (operation_id, transaction_id, setting_id, original_value_json,
+              proposed_value_json, applied_value_json, status, recorded_at_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                operation_id,
+                transaction_id,
+                operation.setting_id,
+                original_json,
+                proposed_json,
+                applied_json,
+                operation.status,
+                recorded_at,
+            ],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -339,6 +377,56 @@ impl Storage {
                 recorded,
             ) = row?;
             Ok(SettingOperation {
+                operation_id,
+                setting_id,
+                original_value: serde_json::from_str(&original_json)?,
+                proposed_value: serde_json::from_str(&proposed_json)?,
+                applied_value: applied_json
+                    .map(|value| serde_json::from_str(&value))
+                    .transpose()?,
+                status,
+                recorded_at_unix_ms: from_i64(recorded)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn setting_operation_events(
+        &self,
+        transaction_id: &str,
+    ) -> Result<Vec<SettingOperationEvent>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, operation_id, setting_id, original_value_json,
+                    proposed_value_json, applied_value_json, status, recorded_at_unix_ms
+             FROM setting_operation_history
+             WHERE transaction_id = ?1
+             ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([transaction_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                sequence,
+                operation_id,
+                setting_id,
+                original_json,
+                proposed_json,
+                applied_json,
+                status,
+                recorded,
+            ) = row?;
+            Ok(SettingOperationEvent {
+                sequence: from_i64(sequence)?,
                 operation_id,
                 setting_id,
                 original_value: serde_json::from_str(&original_json)?,
@@ -1005,6 +1093,18 @@ pub struct SettingOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingOperationEvent {
+    pub sequence: u64,
+    pub operation_id: String,
+    pub setting_id: String,
+    pub original_value: serde_json::Value,
+    pub proposed_value: serde_json::Value,
+    pub applied_value: Option<serde_json::Value>,
+    pub status: String,
+    pub recorded_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransactionRecord {
     pub intent: TransactionIntent,
     pub state: TransactionState,
@@ -1105,6 +1205,8 @@ pub enum StorageError {
     EmptySnapshots,
     #[error("snapshot setting ID must not be empty")]
     InvalidSnapshot,
+    #[error("setting operation status must not be empty")]
+    InvalidOperation,
     #[error("duplicate snapshot for setting {0}")]
     DuplicateSnapshot(String),
     #[error("timestamp is outside SQLite's supported integer range: {0}")]
@@ -1292,6 +1394,65 @@ mod tests {
                 .iter()
                 .any(|item| item.state == TransactionState::Failed)
         );
+    }
+
+    #[test]
+    fn setting_operation_updates_keep_an_append_only_event_history() {
+        let mut storage = store();
+        let transaction_id = "operation-history";
+        storage
+            .create_intent(&intent(transaction_id))
+            .expect("intent persists");
+        storage
+            .record_snapshots(transaction_id, &[snapshot()], 110)
+            .expect("snapshot persists");
+
+        let original = serde_json::json!({"power_plan":"balanced"});
+        let proposed = serde_json::json!({"power_plan":"high-performance"});
+        let applied = serde_json::json!({"power_plan":"high-performance"});
+        storage
+            .record_setting_operation(
+                transaction_id,
+                SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original,
+                    proposed_value: &proposed,
+                    applied_value: None,
+                    status: "planned",
+                    recorded_at_unix_ms: 120,
+                },
+            )
+            .expect("planned operation persists");
+        storage
+            .record_setting_operation(
+                transaction_id,
+                SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original,
+                    proposed_value: &proposed,
+                    applied_value: Some(&applied),
+                    status: "applied_verified",
+                    recorded_at_unix_ms: 130,
+                },
+            )
+            .expect("verified operation persists");
+
+        let current = storage
+            .setting_operations(transaction_id)
+            .expect("current operation loads");
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].status, "applied_verified");
+        assert_eq!(current[0].applied_value, Some(applied.clone()));
+
+        let events = storage
+            .setting_operation_events(transaction_id)
+            .expect("operation event history loads");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].sequence + 1, events[1].sequence);
+        assert_eq!(events[0].status, "planned");
+        assert_eq!(events[0].applied_value, None);
+        assert_eq!(events[1].status, "applied_verified");
+        assert_eq!(events[1].applied_value, Some(applied));
     }
 
     #[test]
