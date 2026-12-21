@@ -1016,9 +1016,9 @@ mod tests {
             sample(100.0, 70.0, 18.0),
         ];
         let changed = [
-            sample(105.0, 72.0, 21.6),
-            sample(105.0, 72.0, 21.6),
-            sample(105.0, 72.0, 21.6),
+            sample(105.0, 72.0, 20.8),
+            sample(105.0, 72.0, 20.8),
+            sample(105.0, 72.0, 20.8),
         ];
 
         let result = evaluate_statistical_experiment(&baseline, &aa, &changed, 2000, 19)
