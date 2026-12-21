@@ -83,15 +83,15 @@ performance benchmark.
 CLI поддерживает эксперимент baseline/A-A/candidate с сохранением всех
 PresentMon-сессий в SQLite:
 
-\`\`\`powershell
-cargo run -p winopt-diag -- --experiment-run \`
-  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" \`
-  --process-name game.exe --candidate-power-plan <GUID> \`
+```powershell
+cargo run -p winopt-diag -- --experiment-run `
+  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --process-name game.exe --candidate-power-plan <GUID> `
   --timed 30 --repetitions 3 --approved --database .\winopt.db
-\`\`\`
+```
 
 Запускай из повышенного PowerShell. Укажи установленный GUID схемы питания и
-ровно один идентификатор процесса: \`--process-name\` или \`--process-id\`.
+ровно один идентификатор процесса: `--process-name` или `--process-id`.
 Калибровка A/A выполняет не менее четырёх замеров, исходное и изменённое
 состояния — от трёх до десяти. Неопределённый результат не сохраняет изменение.
 Откат выполняется только когда кандидат всё ещё активен; независимые изменения

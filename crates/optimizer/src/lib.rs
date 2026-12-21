@@ -909,7 +909,7 @@ mod tests {
             frametime_variance_ms2: 1.0,
         };
         let baseline = [sample(100.0), sample(100.0), sample(100.0)];
-        let aa = [sample(100.0), sample(99.5), sample(100.5)];
+        let aa = [sample(100.0), sample(99.5), sample(100.5), sample(100.0)];
         let changed = [sample(99.0), sample(99.5), sample(99.5)];
         let result = evaluate_statistical_experiment(&baseline, &aa, &changed, 1000, 42)
             .expect("three repetitions and A/A data should evaluate");

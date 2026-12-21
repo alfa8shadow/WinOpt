@@ -216,7 +216,21 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("candidate power-plan apply failed: {error}");
     }
 
-    let active = current_active_plan()?;
+    let active = match current_active_plan() {
+        Ok(active) => active,
+        Err(error) => {
+            let rollback = rollback_power_plan(
+                &mut storage, &transaction_id, &original_guid, &candidate_guid,
+            )?;
+            complete_experiment(
+                &mut storage, &mut experiment, &mut sessions,
+                json!({"decision":"Inconclusive","reason":format!("candidate verification failed: {error}")}),
+                json!({"candidate_apply_succeeded":true,"final_active_power_plan":null}),
+                Some(rollback), "candidate_verification_failed",
+            )?;
+            return Err(error).context("could not inspect the active candidate power plan");
+        }
+    };
     if !active.eq_ignore_ascii_case(&candidate_guid) {
         let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
         complete_experiment(
@@ -227,13 +241,36 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("candidate power plan verification failed");
     }
 
-    record_power_operation(
+    if let Err(error) = record_power_operation(
         &mut storage, &transaction_id, &original_guid, &candidate_guid,
         Some(json!(active)), "applied_verified", unix_ms()?,
-    )?;
+    ) {
+        let rollback = rollback_power_plan(
+            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+        )?;
+        complete_experiment(
+            &mut storage, &mut experiment, &mut sessions,
+            json!({"decision":"Inconclusive","reason":format!("could not persist applied candidate state: {error}")}),
+            json!({"candidate_plan_verified":true}),
+            Some(rollback), "operation_persistence_failed",
+        )?;
+        return Err(error).context("candidate was applied but the verified state could not be persisted");
+    }
+
     experiment.state = "candidate_applied".to_owned();
     experiment.updated_at_unix_ms = unix_ms()?;
-    storage.update_experiment(&experiment)?;
+    if let Err(error) = storage.update_experiment(&experiment) {
+        let rollback = rollback_power_plan(
+            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+        )?;
+        complete_experiment(
+            &mut storage, &mut experiment, &mut sessions,
+            json!({"decision":"Inconclusive","reason":format!("could not persist candidate experiment state: {error}")}),
+            json!({"candidate_plan_verified":true}),
+            Some(rollback), "experiment_persistence_failed",
+        )?;
+        return Err(error).context("candidate was applied but experiment state could not be persisted");
+    }
 
     let changed = capture_phase(
         &mut storage, &mut experiment, &mut sessions, &presentmon, &capture_dir,
@@ -273,17 +310,31 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let (decision, verification, rollback, final_state) = match analysis.decision {
         ExperimentDecision::Keep => {
-            let current = current_active_plan()?;
-            if !current.eq_ignore_ascii_case(&candidate_guid) {
-                let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+            let current_result = current_active_plan();
+            if let Err(error) = current_result {
+                let rollback = rollback_power_plan(
+                    &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                )?;
                 (
-                    json!({"decision":"Inconclusive","reason":"power plan changed before commit","statistics":analysis}),
-                    json!({"final_active_power_plan":current}),
+                    json!({"decision":"Inconclusive","reason":format!("final plan verification failed: {error}"),"statistics":analysis}),
+                    json!({"final_active_power_plan":null}),
                     Some(rollback),
-                    "restore_conflict",
+                    "commit_verification_failed",
                 )
             } else {
-                let result = (|| -> Result<()> {
+                let current = current_result.expect("checked above");
+                if !current.eq_ignore_ascii_case(&candidate_guid) {
+                    let rollback = rollback_power_plan(
+                        &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                    )?;
+                    (
+                        json!({"decision":"Inconclusive","reason":"power plan changed before commit","statistics":analysis}),
+                        json!({"final_active_power_plan":current}),
+                        Some(rollback),
+                        "restore_conflict",
+                    )
+                } else {
+                    let result = (|| -> Result<()> {
                     record_power_operation(
                         &mut storage, &transaction_id, &original_guid, &candidate_guid,
                         Some(json!(current)), "benchmark_keep", unix_ms()?,
@@ -307,6 +358,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             Some(rollback),
                             "commit_failed",
                         )
+                    }
                     }
                 }
             }
