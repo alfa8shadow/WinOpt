@@ -416,15 +416,13 @@ fn detect_windows_language() -> Language {
             "(Get-Culture).Name",
         ])
         .output()
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("ru")
     {
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("ru")
-        {
-            return Language::Russian;
-        }
+        return Language::Russian;
     }
     let value = env::var("LANG")
         .ok()
