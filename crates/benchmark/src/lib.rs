@@ -306,7 +306,12 @@ pub fn parse_presentmon_metrics_csv(
         let optional_number = |index: Option<usize>, name: &'static str| {
             index
                 .and_then(|column| row.get(column))
-                .filter(|value| !value.trim().is_empty())
+                .filter(|value| {
+                    let value = value.trim();
+                    !value.is_empty()
+                        && !value.eq_ignore_ascii_case("na")
+                        && !value.eq_ignore_ascii_case("n/a")
+                })
                 .map(parse_number_text)
                 .transpose()
                 .map_err(|error| match error {
@@ -367,6 +372,7 @@ pub fn parse_presentmon_metrics_json(
         };
         let optional = |aliases: &[&str], name: &'static str| {
             find_json_value(object, aliases)
+                .filter(|value| !value.is_null())
                 .map(parse_number_value)
                 .transpose()
                 .map_err(|error| match error {
@@ -774,7 +780,7 @@ mod tests {
 
     #[test]
     fn parses_optional_gpu_timing_from_presentmon_json() {
-        let data = r#"[{"TimeInSeconds":1.0,"MsBetweenPresents":16.0,"MsInGPU":8.5,"MsInPresentAPI":0.4}]"#;
+        let data = r#"[{"TimeInSeconds":1.0,"MsBetweenPresents":16.0,"MsInGPU":8.5,"MsInPresentAPI":0.4,"MsUntilDisplayed":null}]"#;
         let frames = parse_presentmon_metrics_json(Cursor::new(data))
             .expect("optional JSON timing should parse");
         assert_eq!(frames[0].gpu_time_ms, Some(8.5));
