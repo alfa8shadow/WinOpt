@@ -301,7 +301,9 @@ pub fn parse_presentmon_metrics_csv(
         optional_index(&["MsUntilRenderComplete", "until_render_complete_ms"]);
     let displayed_index = optional_index(&["MsUntilDisplayed", "until_displayed_ms"]);
 
-    reader.records().map(|row| {
+    reader
+        .records()
+        .map(|row| {
         let row = row?;
         let optional_number = |index: Option<usize>, name: &'static str| {
             index
@@ -344,7 +346,8 @@ pub fn parse_presentmon_metrics_csv(
         };
         metrics.validate()?;
         Ok(metrics)
-    }).collect()
+        })
+        .collect()
 }
 
 /// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
@@ -365,7 +368,9 @@ pub fn parse_presentmon_metrics_json(
         _ => return Err(BenchmarkError::MissingFrameRows),
     };
 
-    rows.iter().map(|row| {
+    rows
+        .iter()
+        .map(|row| {
         let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
         let required = |aliases: &[&str], field| {
             find_json_value(object, aliases).ok_or(BenchmarkError::MissingField(field))
@@ -409,7 +414,8 @@ pub fn parse_presentmon_metrics_json(
         };
         metrics.validate()?;
         Ok(metrics)
-    }).collect()
+        })
+        .collect()
 }
 
 pub trait FrameSource {
