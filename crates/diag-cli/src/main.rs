@@ -410,7 +410,7 @@ fn power_plan_candidates(
     let Some(active_guid) = state.active_guid.as_deref() else {
         return Vec::new();
     };
-    state
+    let mut candidates: Vec<_> = state
         .plans
         .iter()
         .filter(|plan| !plan.guid.eq_ignore_ascii_case(active_guid))
@@ -448,7 +448,22 @@ fn power_plan_candidates(
             candidate.rollback_supported = true;
             candidate
         })
-        .collect()
+        .collect();
+
+    // powercfg enumeration order is not a tuning priority. Test Windows'
+    // standard Balanced scheme first, then performance-oriented schemes,
+    // followed by power-saving and custom schemes.
+    candidates.sort_by_key(|candidate| {
+        let rank = match candidate.proposed_value.to_ascii_lowercase().as_str() {
+            "381b4222-f694-41f0-9685-ff5bb260df2e" => 0_u8,
+            "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => 1,
+            "e9a42b02-d5df-448d-aa00-03f14749eb61" => 2,
+            "a1841308-3541-4fab-bc81-f71556f20b4a" => 3,
+            _ => 4,
+        };
+        (rank, candidate.proposed_value.to_ascii_lowercase())
+    });
+    candidates
 }
 
 fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
