@@ -24,6 +24,14 @@ const MAX_REPETITIONS: usize = 10;
 const BOOTSTRAP_RESAMPLES: usize = 5_000;
 const POWER_SETTING_ID: &str = "power.active_scheme";
 
+struct CaptureContext<'a> {
+    presentmon: &'a Path,
+    capture_dir: &'a Path,
+    process_name: Option<&'a str>,
+    process_id: Option<u32>,
+    capture_seconds: u32,
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     require_approval(args)?;
     let presentmon = required_path(args, "--presentmon")?;
@@ -150,10 +158,16 @@ pub fn run(args: &[String]) -> Result<()> {
     storage.create_experiment(&experiment)?;
 
     let mut sessions = Vec::with_capacity(repetitions * 2 + aa_repetitions);
+    let capture_context = CaptureContext {
+        presentmon: &presentmon,
+        capture_dir: &capture_dir,
+        process_name: process_name.as_deref(),
+        process_id,
+        capture_seconds,
+    };
     let baseline = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &presentmon, &capture_dir,
-        process_name.as_deref(), process_id, capture_seconds, &original_guid,
-        "baseline", repetitions,
+        &mut storage, &mut experiment, &mut sessions, &capture_context,
+        &original_guid, "baseline", repetitions,
     );
     let baseline = match baseline {
         Ok(samples) => samples,
@@ -164,9 +178,8 @@ pub fn run(args: &[String]) -> Result<()> {
     };
 
     let aa = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &presentmon, &capture_dir,
-        process_name.as_deref(), process_id, capture_seconds, &original_guid,
-        "aa", aa_repetitions,
+        &mut storage, &mut experiment, &mut sessions, &capture_context,
+        &original_guid, "aa", aa_repetitions,
     );
     let aa = match aa {
         Ok(samples) => samples,
@@ -189,7 +202,6 @@ pub fn run(args: &[String]) -> Result<()> {
         created_at_unix_ms: unix_ms()?,
     })?;
     let original_value = json!(original_guid);
-    let proposed_value = json!(candidate_guid);
     storage.record_snapshots(
         &transaction_id,
         &[SettingSnapshot {
@@ -273,9 +285,8 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 
     let changed = capture_phase(
-        &mut storage, &mut experiment, &mut sessions, &presentmon, &capture_dir,
-        process_name.as_deref(), process_id, capture_seconds, &candidate_guid,
-        "changed", repetitions,
+        &mut storage, &mut experiment, &mut sessions, &capture_context,
+        &candidate_guid, "changed", repetitions,
     );
     let changed = match changed {
         Ok(samples) => samples,
@@ -309,32 +320,39 @@ pub fn run(args: &[String]) -> Result<()> {
     experiment.statistical_analysis = Some(serde_json::to_value(&analysis)?);
 
     let (decision, verification, rollback, final_state) = match analysis.decision {
-        ExperimentDecision::Keep => {
-            let current_result = current_active_plan();
-            if let Err(error) = current_result {
+        ExperimentDecision::Keep => match current_active_plan() {
+            Err(error) => {
                 let rollback = rollback_power_plan(
                     &mut storage, &transaction_id, &original_guid, &candidate_guid,
                 )?;
                 (
-                    json!({"decision":"Inconclusive","reason":format!("final plan verification failed: {error}"),"statistics":analysis}),
+                    json!({
+                        "decision":"Inconclusive",
+                        "reason":format!("final plan verification failed: {error}"),
+                        "statistics":analysis,
+                    }),
                     json!({"final_active_power_plan":null}),
                     Some(rollback),
                     "commit_verification_failed",
                 )
-            } else {
-                let current = current_result.expect("checked above");
-                if !current.eq_ignore_ascii_case(&candidate_guid) {
-                    let rollback = rollback_power_plan(
-                        &mut storage, &transaction_id, &original_guid, &candidate_guid,
-                    )?;
-                    (
-                        json!({"decision":"Inconclusive","reason":"power plan changed before commit","statistics":analysis}),
-                        json!({"final_active_power_plan":current}),
-                        Some(rollback),
-                        "restore_conflict",
-                    )
-                } else {
-                    let result = (|| -> Result<()> {
+            }
+            Ok(current) if !current.eq_ignore_ascii_case(&candidate_guid) => {
+                let rollback = rollback_power_plan(
+                    &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                )?;
+                (
+                    json!({
+                        "decision":"Inconclusive",
+                        "reason":"power plan changed before commit",
+                        "statistics":analysis,
+                    }),
+                    json!({"final_active_power_plan":current}),
+                    Some(rollback),
+                    "restore_conflict",
+                )
+            }
+            Ok(current) => {
+                let result = (|| -> Result<()> {
                     record_power_operation(
                         &mut storage, &transaction_id, &original_guid, &candidate_guid,
                         Some(json!(current)), "benchmark_keep", unix_ms()?,
@@ -345,24 +363,36 @@ pub fn run(args: &[String]) -> Result<()> {
                 })();
                 match result {
                     Ok(()) => (
-                        json!({"decision":"Keep","statistics":analysis,"bootstrap_resamples":BOOTSTRAP_RESAMPLES}),
-                        json!({"candidate_plan_verified":true,"final_active_power_plan":candidate_guid}),
+                        json!({
+                            "decision":"Keep",
+                            "statistics":analysis,
+                            "bootstrap_resamples":BOOTSTRAP_RESAMPLES,
+                        }),
+                        json!({
+                            "candidate_plan_verified":true,
+                            "final_active_power_plan":candidate_guid,
+                        }),
                         None,
                         "completed",
                     ),
                     Err(error) => {
-                        let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
+                        let rollback = rollback_power_plan(
+                            &mut storage, &transaction_id, &original_guid, &candidate_guid,
+                        )?;
                         (
-                            json!({"decision":"Inconclusive","reason":format!("keep commit failed: {error}"),"statistics":analysis}),
+                            json!({
+                                "decision":"Inconclusive",
+                                "reason":format!("keep commit failed: {error}"),
+                                "statistics":analysis,
+                            }),
                             json!({"final_active_power_plan":current_active_plan().ok()}),
                             Some(rollback),
                             "commit_failed",
                         )
                     }
-                    }
                 }
             }
-        }
+        },
         ExperimentDecision::Rollback | ExperimentDecision::Inconclusive => {
             let rollback = rollback_power_plan(&mut storage, &transaction_id, &original_guid, &candidate_guid)?;
             let restored = rollback.get("restored").and_then(Value::as_bool).unwrap_or(false);
@@ -412,11 +442,7 @@ fn capture_phase(
     storage: &mut Storage,
     experiment: &mut ExperimentRecord,
     sessions: &mut Vec<BenchmarkSession>,
-    presentmon: &Path,
-    capture_dir: &Path,
-    process_name: Option<&str>,
-    process_id: Option<u32>,
-    capture_seconds: u32,
+    context: &CaptureContext<'_>,
     expected_power_plan: &str,
     phase: &str,
     count: usize,
@@ -429,8 +455,11 @@ fn capture_phase(
         }
 
         let (mut session, repetition) = capture_sample(
-            presentmon, capture_dir, &experiment.experiment_id,
-            process_name, process_id, capture_seconds, expected_power_plan, phase, index,
+            context,
+            &experiment.experiment_id,
+            expected_power_plan,
+            phase,
+            index,
         )?;
         let after = current_active_plan()?;
         if !after.eq_ignore_ascii_case(expected_power_plan) {
@@ -464,38 +493,41 @@ fn capture_phase(
 }
 
 fn capture_sample(
-    presentmon: &Path,
-    capture_dir: &Path,
+    context: &CaptureContext<'_>,
     experiment_id: &str,
-    process_name: Option<&str>,
-    process_id: Option<u32>,
-    capture_seconds: u32,
     power_plan: &str,
     phase: &str,
     index: usize,
 ) -> Result<(BenchmarkSession, RepetitionResult)> {
-    let output = capture_dir.join(format!("{experiment_id}-{phase}-{index:02}.csv"));
+    let output = context
+        .capture_dir
+        .join(format!("{experiment_id}-{phase}-{index:02}.csv"));
     if output.exists() {
         bail!("refusing to overwrite existing capture {}", output.display());
     }
     let start = unix_ms()?;
     let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
-    if let Some(name) = process_name {
+    if let Some(name) = context.process_name {
         arguments.extend(["--process_name".to_owned(), name.to_owned()]);
     }
-    if let Some(pid) = process_id {
+    if let Some(pid) = context.process_id {
         arguments.extend(["--process_id".to_owned(), pid.to_string()]);
     }
     arguments.extend([
         "--timed".to_owned(),
-        capture_seconds.to_string(),
+        context.capture_seconds.to_string(),
         "--terminate_after_timed".to_owned(),
     ]);
 
     let mut capture = PresentMonCapture::start(
-        presentmon.to_path_buf(), output.clone(), &arguments,
-    ).map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let status = capture.wait().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        context.presentmon.to_path_buf(),
+        output.clone(),
+        &arguments,
+    )
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let status = capture
+        .wait()
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let end = unix_ms()?;
     if !status.success() || !output.is_file() {
         bail!("PresentMon failed or did not create {}", output.display());
@@ -515,10 +547,12 @@ fn capture_sample(
     };
     let session = BenchmarkSession {
         session_id: format!("{experiment_id}-{phase}-{index:02}"),
-        game_name: process_name.map(str::to_owned)
-            .or_else(|| process_id.map(|pid| format!("PID {pid}"))),
+        game_name: context
+            .process_name
+            .map(str::to_owned)
+            .or_else(|| context.process_id.map(|pid| format!("PID {pid}"))),
         executable_path: None,
-        process_id,
+        process_id: context.process_id,
         capture_path: output.display().to_string(),
         captured_at_unix_ms: end,
         duration_seconds: Some(summary.elapsed_seconds),
@@ -527,8 +561,11 @@ fn capture_sample(
         driver_version: None,
         summary: Some(serde_json::to_value(&summary)?),
         validity: json!({
-            "valid":true,"source":"PresentMon CSV","phase":phase,
-            "repetition":index,"frame_count":summary.frame_count,
+            "valid":true,
+            "source":"PresentMon CSV",
+            "phase":phase,
+            "repetition":index,
+            "frame_count":summary.frame_count,
         }),
         capture_start_unix_ms: Some(start),
         capture_end_unix_ms: Some(end),
@@ -683,7 +720,7 @@ fn require_approval(args: &[String]) -> Result<()> {
 
 fn calibration_repetitions(repetitions: usize) -> usize {
     let count = repetitions.max(4);
-    if count % 2 == 0 { count } else { count + 1 }
+    if count & 1 == 0 { count } else { count + 1 }
 }
 
 fn required_path(args: &[String], name: &str) -> Result<PathBuf> {
@@ -700,12 +737,12 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 fn unix_ms() -> Result<u64> {
-    Ok(SystemTime::now()
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
         .as_millis()
         .try_into()
-        .context("Unix timestamp is out of range")?)
+        .context("Unix timestamp is out of range")
 }
 
 fn unix_nanos() -> Result<u128> {
