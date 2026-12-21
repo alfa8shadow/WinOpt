@@ -9,6 +9,7 @@ cargo run -p winopt-diag -- --presentmon-status
 cargo run -p winopt-diag -- --processes
 cargo run -p winopt-diag -- --candidates
 cargo run -p winopt-diag -- --power-status
+cargo run -p winopt-diag -- --profile-detect .\profiles
 cargo run -p winopt-diag -- --benchmark .\capture.csv
 cargo run -p winopt-diag -- --automatic-status --enabled --policy balanced
 cargo run -p winopt-diag -- --automatic-run --enabled --approved `
@@ -16,6 +17,17 @@ cargo run -p winopt-diag -- --automatic-run --enabled --approved `
   --process-name game.exe --database .\winopt.db `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
 ```
+
+## Game-profile detection
+
+Place versioned profile JSON files in a directory and run
+`winopt-diag --profile-detect <directory>`. WinOpt scans running processes
+and matches only exact full executable paths (case-insensitive). Invalid
+profiles are reported instead of being silently loaded. Detection is
+read-only: a match never applies a profile. Apply a selected profile
+separately with `--profile-apply <file> --approved --database <file>`;
+currently only profiles with a validated power-plan GUID have an implemented
+reversible operation.
 
 ## Automatic power-plan sweep
 

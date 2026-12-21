@@ -15,7 +15,9 @@ use winopt_optimizer::{
 };
 use winopt_osinfo::OsReport;
 use winopt_power::{get_state, set_active};
-use winopt_profiles::{built_in_profiles, load_profile};
+use winopt_profiles::{
+    built_in_profiles, detect_performance_profiles, load_profile, ProcessObservation,
+};
 use winopt_recovery::detect_pending;
 use winopt_registry::{RegistryData, RegistryProbeError, WindowsRegistry};
 use winopt_rollback::{SettingSnapshot, TransactionIntent};
@@ -47,6 +49,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--profile-load") => profile_load(&args[1..]),
+        Some("--profile-detect") => profile_detect(&args[1..]),
         Some("--profile-apply") => profile_apply(&args[1..]),
         Some("--json") => diagnostics_report(),
         Some(argument) => bail!("unknown argument: {argument}\n\n{}", usage()),
@@ -1176,6 +1179,69 @@ fn profile_load(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn profile_detect(args: &[String]) -> Result<()> {
+    let directory = args.first().context(
+        "usage: winopt-diag --profile-detect <profile-directory>",
+    )?;
+    let directory = PathBuf::from(directory);
+    if !directory.is_dir() {
+        bail!("profile directory does not exist: {}", directory.display());
+    }
+
+    let mut profile_paths = std::fs::read_dir(&directory)
+        .with_context(|| format!("could not read profile directory {}", directory.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    profile_paths.retain(|path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    });
+    profile_paths.sort();
+
+    let mut loaded_profiles = Vec::new();
+    let mut rejected_profiles = Vec::new();
+    for path in profile_paths {
+        match load_profile(&path) {
+            Ok(profile) => loaded_profiles.push(profile),
+            Err(error) => rejected_profiles.push(serde_json::json!({
+                "path": path,
+                "error": error.to_string(),
+            })),
+        }
+    }
+
+    let mut system = System::new().context("failed to initialize process inventory")?;
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let observed_at = unix_ms()?;
+    let observations: Vec<_> = system
+        .processes()
+        .values()
+        .filter_map(|process| {
+            process.exe().map(|path| ProcessObservation {
+                process_id: process.pid().as_u32(),
+                executable_path: path.display().to_string(),
+                observed_at_unix_ms: observed_at,
+            })
+        })
+        .collect();
+    let detected = detect_performance_profiles(&observations, &loaded_profiles);
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "read_only": true,
+            "settings_modified": false,
+            "profile_directory": directory,
+            "loaded_profile_count": loaded_profiles.len(),
+            "rejected_profiles": rejected_profiles,
+            "detected": detected,
+            "apply_requires_explicit_approval": true,
+        }))?
+    );
+    Ok(())
+}
+
 fn profile_apply(args: &[String]) -> Result<()> {
     let path = args.first().context(
         "usage: winopt-diag --profile-apply <profile.json> --approved --database <file>",
@@ -1634,6 +1700,7 @@ fn usage() -> &'static str {
                                     Restore the original power plan from a transaction
   winopt-diag --profiles             List built-in optimization profile definitions
   winopt-diag --profile-load <file>  Import and inspect a JSON profile
+  winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)
   winopt-diag --profile-apply <file> --approved --database <file>
   winopt-diag --processes            List running executable processes
   winopt-diag --candidates           List discovered reversible optimization candidates

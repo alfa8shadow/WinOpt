@@ -29,3 +29,4 @@
 - A left click on the tray icon opens WinOpt; right click opens the bilingual Open/Exit menu. Tray click routing has unit coverage for left/right buttons and icon ownership.
 - Automatic power-plan selection reads Windows AC-line state through `GetSystemPowerStatus`; unknown or failed readings stop automatic changes.
 - Added per-volume disk capacity and interval read/write throughput from sysinfo OS counters, refreshed without rebuilding telemetry state; the GUI has a dedicated Storage section.
+- Added read-only performance-profile detection against exact executable paths for all valid JSON profiles in a configured directory. A match does not apply or switch a profile.

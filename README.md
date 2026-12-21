@@ -99,6 +99,9 @@ measurement input requirements, and verified dependency versions.
   `0` on the target machine; both verification and exact rollback succeeded.
 - Running process detection, optimization candidates and process-based
   PresentMon CLI capture are implemented.
+- Versioned profiles can be matched against the exact full paths of running
+  executables with the read-only `--profile-detect <dir>` command; applying
+  a profile remains a separate approved operation.
 - CLI experiment workflow performs repeated baseline and A/A noise calibration,
   then randomized counterbalanced paired A/B captures with a 5,000-resample
   bootstrap. It persists per-session captures and setting-operation events,

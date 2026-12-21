@@ -191,6 +191,32 @@ pub fn detect_profiles(
         .collect()
 }
 
+/// Matches running process observations against the executable paths saved
+/// in versioned performance profiles. This is detection only; it never applies
+/// a profile or changes a Windows setting.
+pub fn detect_performance_profiles(
+    observations: &[ProcessObservation],
+    profiles: &[PerformanceProfile],
+) -> Vec<DetectedProfile> {
+    observations
+        .iter()
+        .flat_map(|process| {
+            profiles
+                .iter()
+                .filter(move |profile| {
+                    profile.executable_paths.iter().any(|path| {
+                        path.eq_ignore_ascii_case(&process.executable_path)
+                    })
+                })
+                .map(move |profile| DetectedProfile {
+                    profile_id: profile.id.clone(),
+                    process_id: process.process_id,
+                    observed_at_unix_ms: process.observed_at_unix_ms,
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +296,39 @@ mod tests {
             validate_profile(&profile),
             Err(ProfileStoreError::Invalid)
         ));
+    }
+
+    #[test]
+    fn performance_profile_detection_uses_exact_full_executable_paths() {
+        let observations = [
+            ProcessObservation {
+                process_id: 21,
+                executable_path: r"C:\Games\Example\game.exe".to_owned(),
+                observed_at_unix_ms: 100,
+            },
+            ProcessObservation {
+                process_id: 22,
+                executable_path: r"C:\Games\Other\game.exe".to_owned(),
+                observed_at_unix_ms: 101,
+            },
+        ];
+        let profiles = [PerformanceProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            id: "example-game".to_owned(),
+            name: "Example Game".to_owned(),
+            kind: ProfileKind::BalancedGaming,
+            power_plan_guid: None,
+            executable_paths: vec![r"c:\games\example\GAME.exe".to_owned()],
+        }];
+
+        assert_eq!(
+            detect_performance_profiles(&observations, &profiles),
+            [DetectedProfile {
+                profile_id: "example-game".to_owned(),
+                process_id: 21,
+                observed_at_unix_ms: 100,
+            }]
+        );
     }
 
     #[test]
