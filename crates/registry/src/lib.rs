@@ -275,7 +275,10 @@ fn split_registry_path(key_path: &str) -> Result<(&str, &str), RegistryProbeErro
             "registry key path is empty".to_owned(),
         ));
     }
-    if !matches!(hive.to_ascii_uppercase().as_str(), "HKCR" | "HKCU" | "HKLM" | "HKU") {
+    if !matches!(
+        hive.to_ascii_uppercase().as_str(),
+        "HKCR" | "HKCU" | "HKLM" | "HKU"
+    ) {
         return Err(RegistryProbeError::Unsupported(format!(
             "unsupported registry hive: {hive}"
         )));
@@ -312,8 +315,8 @@ fn unix_ms() -> Result<u64, RegistryProbeError> {
 
 #[cfg(windows)]
 fn hive_root(hive: &str) -> Result<winreg::RegKey, RegistryProbeError> {
-    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
     use winreg::RegKey;
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
     let key = match hive.to_ascii_uppercase().as_str() {
         "HKCR" => RegKey::predef(HKEY_CLASSES_ROOT),
         "HKCU" => RegKey::predef(HKEY_CURRENT_USER),
@@ -405,7 +408,7 @@ fn supported_other_type(type_code: u32) -> bool {
         REG_RESOURCE_REQUIREMENTS_LIST,
     ]
     .iter()
-    .any(|kind| *kind as u32 == type_code)
+    .any(|kind| kind.clone() as u32 == type_code)
 }
 
 #[cfg(windows)]
@@ -428,10 +431,12 @@ fn registry_type(type_code: u32) -> Result<winreg::enums::RegType, RegistryProbe
 }
 
 #[cfg(windows)]
-fn encode_registry_data(value: &RegistryData) -> Result<winreg::RegValue<'static>, RegistryProbeError> {
+fn encode_registry_data(
+    value: &RegistryData,
+) -> Result<winreg::RegValue<'static>, RegistryProbeError> {
     use std::borrow::Cow;
-    use winreg::enums::*;
     use winreg::RegValue;
+    use winreg::enums::*;
     let (vtype, bytes) = match value {
         RegistryData::U32(value) => (REG_DWORD, value.to_le_bytes().to_vec()),
         RegistryData::U64(value) => (REG_QWORD, value.to_le_bytes().to_vec()),
@@ -509,8 +514,7 @@ fn decode_utf16_string(bytes: &[u8]) -> Result<String, RegistryProbeError> {
     while units.last() == Some(&0) {
         units.pop();
     }
-    String::from_utf16(&units)
-        .map_err(|error| RegistryProbeError::Unavailable(error.to_string()))
+    String::from_utf16(&units).map_err(|error| RegistryProbeError::Unavailable(error.to_string()))
 }
 
 #[cfg(windows)]
@@ -533,16 +537,18 @@ fn decode_multi_string(bytes: &[u8]) -> Result<Vec<String>, RegistryProbeError> 
     let mut start = 0;
     for (index, unit) in units.iter().enumerate() {
         if *unit == 0 {
-            values.push(String::from_utf16(&units[start..index]).map_err(|error| {
-                RegistryProbeError::Unavailable(error.to_string())
-            })?);
+            values.push(
+                String::from_utf16(&units[start..index])
+                    .map_err(|error| RegistryProbeError::Unavailable(error.to_string()))?,
+            );
             start = index + 1;
         }
     }
     if start < units.len() {
-        values.push(String::from_utf16(&units[start..]).map_err(|error| {
-            RegistryProbeError::Unavailable(error.to_string())
-        })?);
+        values.push(
+            String::from_utf16(&units[start..])
+                .map_err(|error| RegistryProbeError::Unavailable(error.to_string()))?,
+        );
     }
     Ok(values)
 }
@@ -636,15 +642,18 @@ mod tests {
                     .expect("test system clock should be after the Unix epoch")
                     .as_nanos();
                 Self {
-                    path: format!("Software\\WinOptTests\\registry-{}-{suffix}", std::process::id()),
+                    path: format!(
+                        "Software\\WinOptTests\\registry-{}-{suffix}",
+                        std::process::id()
+                    ),
                 }
             }
         }
 
         impl Drop for TemporaryHkcuKey {
             fn drop(&mut self) {
-                let result = RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-                    .delete_subkey_all(&self.path);
+                let result =
+                    RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(&self.path);
                 if let Err(error) = result {
                     if error.kind() != std::io::ErrorKind::NotFound {
                         eprintln!("failed to remove temporary test key {}: {error}", self.path);
@@ -664,7 +673,11 @@ mod tests {
                 .inspect("HKCU", &fixture.path, "absent")
                 .expect("missing value should be reported, not treated as a read error");
             assert!(!missing.existed);
-            assert!(WindowsRegistry.inspect("INVALID", &fixture.path, "absent").is_err());
+            assert!(
+                WindowsRegistry
+                    .inspect("INVALID", &fixture.path, "absent")
+                    .is_err()
+            );
         }
 
         #[test]

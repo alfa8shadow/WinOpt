@@ -843,12 +843,13 @@ impl WinOptApp {
                     Ok(()) => format!("Original power plan {original} restored."),
                     Err(error) => format!("Power-plan restore failed: {error}"),
                 },
-                None => "No original power plan was recorded; restore was not attempted.".to_owned(),
+                None => {
+                    "No original power plan was recorded; restore was not attempted.".to_owned()
+                }
             };
             self.experiment_running = false;
-            self.experiment_status_text = Some(format!(
-                "Experiment interrupt requested. {restore_status}"
-            ));
+            self.experiment_status_text =
+                Some(format!("Experiment interrupt requested. {restore_status}"));
         }
         if let Some(status) = &self.experiment_status_text {
             ui.label(status);
@@ -930,9 +931,9 @@ impl WinOptApp {
             );
             self.power_error = Some(match rollback {
                 Ok(()) => format!("Power-plan apply failed: {error}; original plan restored."),
-                Err(rollback_error) => format!(
-                    "Power-plan apply failed: {error}; rollback failed: {rollback_error}"
-                ),
+                Err(rollback_error) => {
+                    format!("Power-plan apply failed: {error}; rollback failed: {rollback_error}")
+                }
             });
             return;
         }
@@ -947,7 +948,9 @@ impl WinOptApp {
                     now,
                 );
                 self.power_error = Some(match rollback {
-                    Ok(()) => format!("Power-plan verification could not run: {error}; original plan restored."),
+                    Ok(()) => format!(
+                        "Power-plan verification could not run: {error}; original plan restored."
+                    ),
                     Err(rollback_error) => format!(
                         "Power-plan verification could not run: {error}; rollback failed: {rollback_error}"
                     ),
@@ -969,9 +972,9 @@ impl WinOptApp {
             );
             self.power_error = Some(match rollback {
                 Ok(()) => "Power-plan verification failed; original plan restored.".to_owned(),
-                Err(error) => format!(
-                    "Power-plan verification failed; rollback also failed: {error}"
-                ),
+                Err(error) => {
+                    format!("Power-plan verification failed; rollback also failed: {error}")
+                }
             });
             return;
         }
@@ -995,7 +998,9 @@ impl WinOptApp {
                 now,
             );
             self.power_error = Some(match rollback {
-                Ok(()) => format!("Power-plan result could not be stored: {error}; original plan restored."),
+                Ok(()) => format!(
+                    "Power-plan result could not be stored: {error}; original plan restored."
+                ),
                 Err(rollback_error) => format!(
                     "Power-plan result could not be stored: {error}; rollback failed: {rollback_error}"
                 ),
@@ -1011,7 +1016,9 @@ impl WinOptApp {
                 now,
             );
             self.power_error = Some(match rollback {
-                Ok(()) => format!("Could not verify transaction state: {error}; original plan restored."),
+                Ok(()) => {
+                    format!("Could not verify transaction state: {error}; original plan restored.")
+                }
                 Err(rollback_error) => format!(
                     "Could not verify transaction state: {error}; rollback failed: {rollback_error}"
                 ),
@@ -1320,7 +1327,8 @@ impl WinOptApp {
                 return;
             }
         };
-        let proposed: RegistryData = match serde_json::from_value(operation.proposed_value.clone()) {
+        let proposed: RegistryData = match serde_json::from_value(operation.proposed_value.clone())
+        {
             Ok(value) => value,
             Err(error) => {
                 self.registry_status_text =
@@ -1566,9 +1574,8 @@ impl WinOptApp {
                             &mut storage,
                             &transaction_id,
                             &original,
-                            &original_json,
                             &proposed,
-                            &proposed_json,
+                            (&original_json, &proposed_json),
                             &setting_id,
                             now,
                         );
@@ -1594,9 +1601,8 @@ impl WinOptApp {
                         &mut storage,
                         &transaction_id,
                         &original,
-                        &original_json,
                         &proposed,
-                        &proposed_json,
+                        (&original_json, &proposed_json),
                         &setting_id,
                         now,
                     );
@@ -1611,9 +1617,8 @@ impl WinOptApp {
                         &mut storage,
                         &transaction_id,
                         &original,
-                        &original_json,
                         &proposed,
-                        &proposed_json,
+                        (&original_json, &proposed_json),
                         &setting_id,
                         now,
                     );
@@ -1628,9 +1633,8 @@ impl WinOptApp {
                         &mut storage,
                         &transaction_id,
                         &original,
-                        &original_json,
                         &proposed,
-                        &proposed_json,
+                        (&original_json, &proposed_json),
                         &setting_id,
                         now,
                     );
@@ -1641,17 +1645,15 @@ impl WinOptApp {
                     return;
                 }
                 self.registry_transaction_id = Some(transaction_id);
-                self.registry_status_text =
-                    Some("Registry value applied and verified.".to_owned());
+                self.registry_status_text = Some("Registry value applied and verified.".to_owned());
             }
             Ok(_) => {
                 let rollback = rollback_registry_gui(
                     &mut storage,
                     &transaction_id,
                     &original,
-                    &original_json,
                     &proposed,
-                    &proposed_json,
+                    (&original_json, &proposed_json),
                     &setting_id,
                     now,
                 );
@@ -1665,9 +1667,8 @@ impl WinOptApp {
                     &mut storage,
                     &transaction_id,
                     &original,
-                    &original_json,
                     &proposed,
-                    &proposed_json,
+                    (&original_json, &proposed_json),
                     &setting_id,
                     now,
                 );
@@ -2014,10 +2015,7 @@ fn rollback_power_plan_gui(
         .as_str()
         .ok_or_else(|| "stored original power plan GUID is invalid".to_owned())?;
     let restore_result = set_active(original);
-    let restore_error = restore_result
-        .as_ref()
-        .err()
-        .map(|error| error.to_string());
+    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
     let observed = get_state()
         .ok()
         .and_then(|state| state.active_guid)
@@ -2031,10 +2029,10 @@ fn rollback_power_plan_gui(
         transaction_id,
         winopt_storage::SettingOperationInput {
             setting_id: "power.active_scheme",
-            original_value: original_value,
-            proposed_value: proposed_value,
+            original_value,
+            proposed_value,
             applied_value: observed.as_ref(),
-            status: status,
+            status,
             recorded_at_unix_ms: timestamp,
         },
     ) {
@@ -2068,7 +2066,10 @@ fn rollback_power_plan_gui(
     }
 }
 
-fn registry_state_matches(left: &winopt_registry::RegistryState, right: &winopt_registry::RegistryState) -> bool {
+fn registry_state_matches(
+    left: &winopt_registry::RegistryState,
+    right: &winopt_registry::RegistryState,
+) -> bool {
     left.hive.eq_ignore_ascii_case(&right.hive)
         && left.key.eq_ignore_ascii_case(&right.key)
         && left.value_name.eq_ignore_ascii_case(&right.value_name)
@@ -2085,9 +2086,8 @@ fn rollback_registry_gui(
     storage: &mut Storage,
     transaction_id: &str,
     original: &winopt_registry::RegistryState,
-    original_value: &serde_json::Value,
     proposed: &RegistryData,
-    proposed_value: &serde_json::Value,
+    (original_value, proposed_value): (&serde_json::Value, &serde_json::Value),
     setting_id: &str,
     timestamp: u64,
 ) -> Result<(), String> {
@@ -2100,10 +2100,9 @@ fn rollback_registry_gui(
         .map_err(|error| format!("could not inspect before rollback: {error}"));
     let restore_result = match &current {
         Ok(current) if registry_state_matches(current, original) => Ok(()),
-        Ok(current) if registry_matches_value(current, proposed) => {
-            WindowsRegistry.restore_if_unchanged(original, proposed)
-                .map_err(|error| error.to_string())
-        }
+        Ok(current) if registry_matches_value(current, proposed) => WindowsRegistry
+            .restore_if_unchanged(original, proposed)
+            .map_err(|error| error.to_string()),
         Ok(_) => Err("current registry value conflicts with both snapshot and proposal".to_owned()),
         Err(error) => Err(error.clone()),
     };
@@ -2127,11 +2126,15 @@ fn rollback_registry_gui(
     if let Err(error) = storage.record_setting_operation(
         transaction_id,
         winopt_storage::SettingOperationInput {
-            setting_id: setting_id,
-            original_value: original_value,
-            proposed_value: proposed_value,
+            setting_id,
+            original_value,
+            proposed_value,
             applied_value: observed_json.as_ref(),
-            status: if restored { "restored_verified" } else { "rollback_failed" },
+            status: if restored {
+                "restored_verified"
+            } else {
+                "rollback_failed"
+            },
             recorded_at_unix_ms: timestamp,
         },
     ) {

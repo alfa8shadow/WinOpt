@@ -333,7 +333,7 @@ fn process_list() -> Result<()> {
 fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
     let hardware = HardwareReport::detect();
     const GIB: u64 = 1024 * 1024 * 1024;
-    let memory_gib = (hardware.memory.total_bytes + GIB - 1) / GIB;
+    let memory_gib = hardware.memory.total_bytes.div_ceil(GIB);
     let ac_power = None;
     Ok(AdaptiveHardwareContext {
         cpu_vendor: hardware.cpu.vendor,
@@ -771,7 +771,8 @@ fn experiment_run(args: &[String]) -> Result<()> {
             &original_json,
             &proposed_json,
         ) {
-            Ok(()) => Err(error.context("candidate apply failed; original plan was restored")),
+            Ok(()) => Err(anyhow::Error::from(error)
+                .context("candidate apply failed; original plan was restored")),
             Err(rollback_error) => Err(anyhow::anyhow!(
                 "candidate apply failed: {error}; power-plan rollback also failed: {rollback_error}"
             )),
@@ -802,7 +803,9 @@ fn experiment_run(args: &[String]) -> Result<()> {
                 &original_json,
                 &proposed_json,
             ) {
-                Ok(()) => Err(error.context("changed capture failed; original power plan was restored")),
+                Ok(()) => {
+                    Err(error.context("changed capture failed; original power plan was restored"))
+                }
                 Err(rollback_error) => Err(anyhow::anyhow!(
                     "changed capture failed: {error}; power-plan rollback also failed: {rollback_error}"
                 )),
@@ -1119,10 +1122,7 @@ fn rollback_power_plan(
         .as_str()
         .context("stored original power plan GUID is invalid")?;
     let restore_result = set_active(original);
-    let restore_error = restore_result
-        .as_ref()
-        .err()
-        .map(|error| error.to_string());
+    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
     let observed = get_state()
         .ok()
         .and_then(|state| state.active_guid)
@@ -1136,10 +1136,10 @@ fn rollback_power_plan(
         transaction_id,
         winopt_storage::SettingOperationInput {
             setting_id: "power.active_scheme",
-            original_value: original_value,
-            proposed_value: proposed_value,
+            original_value,
+            proposed_value,
             applied_value: observed.as_ref(),
-            status: status,
+            status,
             recorded_at_unix_ms: timestamp,
         },
     ) {
@@ -1161,7 +1161,10 @@ fn rollback_power_plan(
             if persistence_errors.is_empty() {
                 String::new()
             } else {
-                format!("; transaction persistence errors: {}", persistence_errors.join("; "))
+                format!(
+                    "; transaction persistence errors: {}",
+                    persistence_errors.join("; ")
+                )
             }
         );
     }
@@ -1175,12 +1178,12 @@ fn rollback_power_plan(
 }
 
 fn unix_ms() -> Result<u64> {
-    Ok(SystemTime::now()
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
         .as_millis()
         .try_into()
-        .context("Unix timestamp is out of range")?)
+        .context("Unix timestamp is out of range")
 }
 
 fn print_help() -> Result<()> {
