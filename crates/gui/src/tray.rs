@@ -160,7 +160,13 @@ mod tests {
     fn tray_icon_bitmap_has_valid_rgba_dimensions_and_visible_pixels() {
         let pixels = create_icon_pixels(32);
         assert_eq!(pixels.len(), 32 * 32 * 4);
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
-        assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 0 || pixel[3] == 255));
+        let (rgba_pixels, remainder) = pixels.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        assert!(rgba_pixels.iter().any(|pixel| pixel[3] != 0));
+        assert!(
+            rgba_pixels
+                .iter()
+                .all(|pixel| pixel[3] == 0 || pixel[3] == 255)
+        );
     }
 }
