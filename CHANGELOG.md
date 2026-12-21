@@ -24,3 +24,4 @@
 - Startup registration verifies the written command, protects conflicting Run values, and reports stale executable paths.
 - Added an approved automatic sweep of installed Windows power plans: verified AC power, common baseline/A/A, counterbalanced paired captures, restoration between candidates and guarded application of the measured winner.
 - Automatic power-plan selection stops on external state changes, unknown AC power, failed captures or unconfirmed rollback; it does not apply unmeasured registry, CPU, GPU, service or firmware changes.
+- A left click on the tray icon opens WinOpt; right click opens the bilingual Open/Exit menu. Tray click routing has unit coverage for left/right buttons and icon ownership.

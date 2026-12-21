@@ -119,7 +119,8 @@ measurement input requirements, and verified dependency versions.
 - Privileged named-pipe service and a complete background service are not
   implemented.
 - The GUI's own per-user startup registration and system-tray integration are
-  implemented; they do not enable or modify startup entries for other apps.
+  implemented; left-click opens the window, right-click exposes Open/Exit, and
+  the integration does not enable or modify startup entries for other apps.
 - GUI charts and in-session history contain only samples collected on this
   machine. Missing or unsupported metrics are reported as such, not estimated.
 - Integrated DPC/ISR/ETW latency analysis, automatic optimization of registry,

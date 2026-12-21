@@ -25,9 +25,10 @@ database read-only and only lists pending transactions; it does not perform
 restores from that inspection view. The Optimizer page is not yet a complete
 automatic Windows-tuning engine.
 
-On Windows, the GUI creates a system-tray icon with **Open WinOpt** and
-**Exit WinOpt** commands. Closing the main window hides it in the tray rather
-than terminating the process. The tray's Exit command fully quits WinOpt.
+On Windows, the GUI creates a system-tray icon. A left click opens the main
+window; a right click opens the bilingual **Открыть WinOpt / Open WinOpt** and
+**Выход / Exit WinOpt** menu. Closing the main window hides it in the tray
+rather than terminating the process. The Exit command fully quits WinOpt.
 
 The Settings page includes **Start WinOpt with Windows (hidden in the tray)**.
 When enabled, WinOpt writes only its own value under the current user's
