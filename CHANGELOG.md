@@ -6,6 +6,7 @@
 - GUI telemetry runs on a cancellable worker thread and reuses system counters instead of rebuilding sampler state each cycle.
 - Updated SQLite and JSON dependencies to patched releases; removed the GUI Tokio runtime dependency.
 - Optimizer scoring now has hard vetoes for 1% low FPS, p95/p99 frametime and frametime-variance regressions.
+- Repeated experiments refuse to accept changes when A/A noise exceeds conservative FPS and p99 frametime limits.
 - PresentMon CSV/JSON parsing and external capture launcher.
 - SQLite benchmark and experiment persistence.
 - Power-plan discovery, application, verification and rollback.

@@ -690,6 +690,9 @@ pub struct StatisticalExperimentDecision {
     pub sample_count_changed: usize,
 }
 
+const MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT: f64 = 5.0;
+const MAX_ACCEPTABLE_AA_P99_NOISE_PERCENT: f64 = 3.0;
+
 pub fn evaluate_statistical_experiment(
     baseline: &[RepetitionResult],
     aa: &[RepetitionResult],
@@ -732,9 +735,16 @@ pub fn evaluate_statistical_experiment(
         &baseline_p99, &changed_p99, resamples, seed.wrapping_add(2),
     )?;
 
-    let stable_average = average_ci.lower_95 > 1.0 + aa_noise_average;
-    let stable_low = low_ci.lower_95 > 0.5 + aa_noise_low;
-    let stable_frametime = p99_ci.upper_95 <= 2.0 + aa_noise_p99;
+    // A very noisy A/A run cannot justify wider regression margins. Treat the
+    // environment as unstable and leave the configuration unchanged instead.
+    let aa_noise_is_acceptable = aa_noise_average <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
+        && aa_noise_low <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
+        && aa_noise_p99 <= MAX_ACCEPTABLE_AA_P99_NOISE_PERCENT;
+    let stable_average = aa_noise_is_acceptable
+        && average_ci.lower_95 > 1.0 + aa_noise_average;
+    let stable_low = aa_noise_is_acceptable && low_ci.lower_95 > 0.5 + aa_noise_low;
+    let stable_frametime =
+        aa_noise_is_acceptable && p99_ci.upper_95 <= 2.0 + aa_noise_p99;
     let harmful_average = average_ci.upper_95 < -2.0;
     let harmful_low = low_ci.upper_95 < -2.0;
     let harmful_frametime = p99_ci.lower_95 > 5.0;
@@ -980,6 +990,42 @@ mod tests {
         assert!((result.aa_noise_average_fps_percent - 10.0).abs() < 0.001);
         assert!((result.aa_noise_low_fps_percent - 10.0).abs() < 0.001);
         assert!((result.aa_noise_p99_frametime_percent - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn excessive_aa_frametime_noise_never_authorizes_a_candidate() {
+        let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| {
+            RepetitionResult {
+                average_fps,
+                one_percent_low_fps,
+                point_one_percent_low_fps: 60.0,
+                p95_frametime_ms: 16.0,
+                p99_frametime_ms,
+                frametime_variance_ms2: 1.0,
+            }
+        };
+        let baseline = [
+            sample(100.0, 70.0, 20.0),
+            sample(100.0, 70.0, 20.0),
+            sample(100.0, 70.0, 20.0),
+        ];
+        let aa = [
+            sample(100.0, 70.0, 20.0),
+            sample(100.0, 70.0, 22.0),
+            sample(100.0, 70.0, 20.0),
+            sample(100.0, 70.0, 18.0),
+        ];
+        let changed = [
+            sample(105.0, 72.0, 21.6),
+            sample(105.0, 72.0, 21.6),
+            sample(105.0, 72.0, 21.6),
+        ];
+
+        let result = evaluate_statistical_experiment(&baseline, &aa, &changed, 2000, 19)
+            .expect("valid measurements should produce a decision");
+
+        assert_eq!(result.aa_noise_p99_frametime_percent, 10.0);
+        assert_eq!(result.decision, ExperimentDecision::Inconclusive);
     }
 
     #[test]
