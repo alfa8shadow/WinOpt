@@ -497,13 +497,14 @@ fn encode_utf16_z(value: &str) -> Vec<u8> {
 
 #[cfg(windows)]
 fn decode_utf16_units(bytes: &[u8]) -> Result<Vec<u16>, RegistryProbeError> {
-    if bytes.len() % 2 != 0 {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(RegistryProbeError::Unavailable(
             "registry UTF-16 data has an odd byte count".to_owned(),
         ));
     }
-    Ok(bytes
-        .chunks_exact(2)
+    Ok(pairs
+        .iter()
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect())
 }

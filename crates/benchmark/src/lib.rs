@@ -198,7 +198,7 @@ impl FpsRecord {
         let elapsed_ms: f64 = frame_times.iter().sum();
         let median_frame_time = {
             let middle = frame_times.len() / 2;
-            if frame_times.len() % 2 == 0 {
+            if frame_times.len().is_multiple_of(2) {
                 frame_times[middle - 1] * 0.5 + frame_times[middle] * 0.5
             } else {
                 frame_times[middle]
