@@ -41,8 +41,8 @@ pub struct SysinfoMemoryProbe;
 
 impl MemoryProbe for SysinfoMemoryProbe {
     fn snapshot(&self) -> Result<MemoryInventory, MemoryProbeError> {
-        let mut system = System::new()
-            .map_err(|error| MemoryProbeError::Unavailable(error.to_string()))?;
+        let mut system =
+            System::new().map_err(|error| MemoryProbeError::Unavailable(error.to_string()))?;
         system.refresh_memory();
 
         let physical_total_bytes = positive(system.total_memory());
@@ -261,10 +261,10 @@ mod tests {
         assert_eq!(inventory.status, ProbeStatus::Available);
         assert!(inventory.physical_total_bytes.is_some());
         assert!(inventory.physical_available_bytes.is_some());
-        assert!(inventory
-            .physical_available_bytes
-            .unwrap_or(0)
-            <= inventory.physical_total_bytes.unwrap_or(0));
+        assert!(
+            inventory.physical_available_bytes.unwrap_or(0)
+                <= inventory.physical_total_bytes.unwrap_or(0)
+        );
         assert!(inventory.observed_at_unix_ms.is_some());
     }
 }

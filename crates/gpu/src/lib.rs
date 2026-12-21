@@ -337,9 +337,11 @@ mod tests {
         assert_eq!(adapters[1].vendor, GpuVendor::Nvidia);
         assert_eq!(adapters[2].vendor, GpuVendor::Amd);
         assert_eq!(adapters[1].memory, None);
-        assert!(adapters[1]
-            .unsupported_metrics
-            .contains(&"memory".to_owned()));
+        assert!(
+            adapters[1]
+                .unsupported_metrics
+                .contains(&"memory".to_owned())
+        );
     }
 
     #[test]
@@ -393,12 +395,17 @@ mod tests {
         assert_eq!(inventory[1].utilization_percent, Some(67));
         assert_eq!(inventory[1].temperature_celsius, Some(65));
         assert_eq!(
-            inventory[1].memory.as_ref().and_then(|memory| memory.used_bytes),
+            inventory[1]
+                .memory
+                .as_ref()
+                .and_then(|memory| memory.used_bytes),
             Some(4 * 1024 * 1024 * 1024)
         );
-        assert!(!inventory[1]
-            .unsupported_metrics
-            .contains(&"utilization_percent".to_owned()));
+        assert!(
+            !inventory[1]
+                .unsupported_metrics
+                .contains(&"utilization_percent".to_owned())
+        );
     }
 
     #[test]
@@ -406,8 +413,7 @@ mod tests {
         let samples = vec![gpu("Intel UHD", GpuVendor::Intel)];
         let json = serde_json::to_string(&GpuProbeResult::Available(samples.clone()))
             .expect("GPU samples serialize");
-        let decoded: GpuProbeResult =
-            serde_json::from_str(&json).expect("GPU samples deserialize");
+        let decoded: GpuProbeResult = serde_json::from_str(&json).expect("GPU samples deserialize");
         assert_eq!(decoded, GpuProbeResult::Available(samples));
     }
 

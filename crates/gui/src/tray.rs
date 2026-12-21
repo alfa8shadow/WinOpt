@@ -20,18 +20,9 @@ pub struct TrayIntegration {
 impl TrayIntegration {
     pub fn new() -> Result<Self, String> {
         let menu = Menu::new();
-        let show_item = MenuItem::with_id(
-            "winopt-show",
-            "Открыть WinOpt / Open WinOpt",
-            true,
-            None,
-        );
-        let exit_item = MenuItem::with_id(
-            "winopt-exit",
-            "Выход / Exit WinOpt",
-            true,
-            None,
-        );
+        let show_item =
+            MenuItem::with_id("winopt-show", "Открыть WinOpt / Open WinOpt", true, None);
+        let exit_item = MenuItem::with_id("winopt-exit", "Выход / Exit WinOpt", true, None);
         let show_item_id = show_item.id().clone();
         let exit_item_id = exit_item.id().clone();
 
@@ -136,12 +127,7 @@ fn create_icon_pixels(size: usize) -> Vec<u8> {
     pixels
 }
 
-fn draw_line(
-    pixels: &mut [u8],
-    size: usize,
-    start: (i32, i32),
-    end: (i32, i32),
-) {
+fn draw_line(pixels: &mut [u8], size: usize, start: (i32, i32), end: (i32, i32)) {
     let dx = end.0 - start.0;
     let dy = end.1 - start.1;
     let steps = dx.abs().max(dy.abs()).max(1) * 2;
@@ -163,13 +149,7 @@ fn draw_line(
     }
 }
 
-fn set_pixel(
-    pixels: &mut [u8],
-    size: usize,
-    x: i32,
-    y: i32,
-    color: [u8; 4],
-) {
+fn set_pixel(pixels: &mut [u8], size: usize, x: i32, y: i32, color: [u8; 4]) {
     if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 {
         return;
     }

@@ -1,25 +1,25 @@
 mod experiment;
 
 use anyhow::{Context, Result, bail};
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, path::PathBuf};
 #[cfg(windows)]
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, path::PathBuf};
 use sysinfo::{ProcessesToUpdate, System};
 use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat, parse_presentmon_file};
 use winopt_cpu::{CpuProbe, SysinfoCpuProbe};
-use winopt_memory::{MemoryProbe, SysinfoMemoryProbe};
-use winopt_network::{NetworkProbe, SysinfoNetworkProbe};
 use winopt_gpu::probe as probe_gpu;
 use winopt_hardware::HardwareReport;
 use winopt_knowledge::built_in_knowledge;
+use winopt_memory::{MemoryProbe, SysinfoMemoryProbe};
+use winopt_network::{NetworkProbe, SysinfoNetworkProbe};
 use winopt_optimizer::{
     AdaptiveHardwareContext, AutomaticSafetyPolicy, OptimizationCandidate, assess_automatic,
 };
 use winopt_osinfo::OsReport;
 use winopt_power::{get_state, set_active};
 use winopt_profiles::{
-    built_in_profiles, detect_performance_profiles, load_profile, ProcessObservation,
+    ProcessObservation, built_in_profiles, detect_performance_profiles, load_profile,
 };
 use winopt_recovery::detect_pending;
 use winopt_registry::{RegistryData, RegistryProbeError, WindowsRegistry};
@@ -559,10 +559,7 @@ fn automatic_candidate_score(
     guid: &str,
     name: &str,
 ) -> Option<AutomaticCandidateScore> {
-    let decision = report
-        .get("decision")?
-        .get("decision")?
-        .as_str()?;
+    let decision = report.get("decision")?.get("decision")?.as_str()?;
     if decision != "Keep" {
         return None;
     }
@@ -571,10 +568,7 @@ fn automatic_candidate_score(
         .get("average_fps_delta")?
         .get("lower_95")?
         .as_f64()?;
-    let one_percent_low_lower_95 = statistics
-        .get("low_fps_delta")?
-        .get("lower_95")?
-        .as_f64()?;
+    let one_percent_low_lower_95 = statistics.get("low_fps_delta")?.get("lower_95")?.as_f64()?;
     let p95_frametime_upper_95 = statistics
         .get("p95_frametime_delta")?
         .get("upper_95")?
@@ -621,7 +615,9 @@ fn automatic_status(args: &[String]) -> Result<()> {
         Some("conservative") => AutomaticSafetyPolicy::Conservative,
         Some("low-risk") => AutomaticSafetyPolicy::LowRisk,
         Some("balanced") | None => AutomaticSafetyPolicy::Balanced,
-        Some(other) => bail!("unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"),
+        Some(other) => bail!(
+            "unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"
+        ),
     };
     let enabled = args.iter().any(|argument| argument == "--enabled");
     let context = automatic_hardware_context()?;
@@ -685,7 +681,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
         Some("conservative") => AutomaticSafetyPolicy::Conservative,
         Some("low-risk") => AutomaticSafetyPolicy::LowRisk,
         Some("balanced") | None => AutomaticSafetyPolicy::Balanced,
-        Some(other) => bail!("unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"),
+        Some(other) => bail!(
+            "unsupported automatic policy '{other}'; choose conservative, low-risk, or balanced"
+        ),
     };
     let policy_limit = automatic_policy_limit(policy);
     let requested_limit = option_text(args, "--max-candidates")
@@ -703,7 +701,10 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let presentmon = option_value(args, "--presentmon")
         .context("--automatic-run requires --presentmon <PresentMon.exe>")?;
     if !presentmon.is_file() {
-        bail!("PresentMon executable was not found: {}", presentmon.display());
+        bail!(
+            "PresentMon executable was not found: {}",
+            presentmon.display()
+        );
     }
     let process_name = option_text(args, "--process-name")
         .map(|value| value.trim().to_owned())
@@ -713,16 +714,18 @@ fn automatic_run(args: &[String]) -> Result<()> {
         bail!("specify exactly one of --process-name or --process-id for automatic benchmarking");
     }
     if let Some(pid) = process_id.as_deref() {
-        let parsed = pid.parse::<u32>().context("--process-id must be a positive integer")?;
+        let parsed = pid
+            .parse::<u32>()
+            .context("--process-id must be a positive integer")?;
         if parsed == 0 {
             bail!("--process-id must be a positive integer");
         }
     }
 
-    let database = option_value(args, "--database")
-        .context("--automatic-run requires --database <file>")?;
-    let capture_dir = option_value(args, "--capture-dir")
-        .unwrap_or_else(|| PathBuf::from("winopt-captures"));
+    let database =
+        option_value(args, "--database").context("--automatic-run requires --database <file>")?;
+    let capture_dir =
+        option_value(args, "--capture-dir").unwrap_or_else(|| PathBuf::from("winopt-captures"));
     let assessment = assess_automatic(true, policy, &candidates, &[]);
     let selected_candidates: Vec<_> = candidates.into_iter().take(candidate_limit).collect();
     let mut results = Vec::with_capacity(selected_candidates.len());
@@ -786,7 +789,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
                                 == Some(true) => {}
                         Ok(restore) => {
                             let active = get_state()
-                                .context("could not inspect active plan after failed candidate restore")?
+                                .context(
+                                    "could not inspect active plan after failed candidate restore",
+                                )?
                                 .active_guid
                                 .unwrap_or_default();
                             bail!(
@@ -798,7 +803,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
                         }
                         Err(error) => {
                             let active = get_state()
-                                .context("could not inspect active plan after candidate restore error")?
+                                .context(
+                                    "could not inspect active plan after candidate restore error",
+                                )?
                                 .active_guid
                                 .unwrap_or_default();
                             bail!(
@@ -811,7 +818,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
                 }
 
                 let active = get_state()
-                    .context("could not verify the power plan after an automatic candidate experiment")?
+                    .context(
+                        "could not verify the power plan after an automatic candidate experiment",
+                    )?
                     .active_guid
                     .context("powercfg did not report an active plan after the experiment")?;
                 if !active.eq_ignore_ascii_case(&original_guid) {
@@ -875,13 +884,22 @@ fn automatic_run(args: &[String]) -> Result<()> {
         right
             .average_fps_lower_95
             .total_cmp(&left.average_fps_lower_95)
-            .then_with(|| right.one_percent_low_lower_95.total_cmp(&left.one_percent_low_lower_95))
-            .then_with(|| left.p99_frametime_upper_95.total_cmp(&right.p99_frametime_upper_95))
+            .then_with(|| {
+                right
+                    .one_percent_low_lower_95
+                    .total_cmp(&left.one_percent_low_lower_95)
+            })
+            .then_with(|| {
+                left.p99_frametime_upper_95
+                    .total_cmp(&right.p99_frametime_upper_95)
+            })
     });
     let selected = scores.first().cloned();
     let final_apply = if let Some(best) = &selected {
         if detect_ac_power_status() != Some(true) {
-            bail!("AC power was lost or could not be verified immediately before applying the measured winner");
+            bail!(
+                "AC power was lost or could not be verified immediately before applying the measured winner"
+            );
         }
         let active_before_apply = current_active_plan()?;
         if !active_before_apply.eq_ignore_ascii_case(&original_guid) {
@@ -1217,9 +1235,9 @@ fn profile_load(args: &[String]) -> Result<()> {
 }
 
 fn profile_detect(args: &[String]) -> Result<()> {
-    let directory = args.first().context(
-        "usage: winopt-diag --profile-detect <profile-directory>",
-    )?;
+    let directory = args
+        .first()
+        .context("usage: winopt-diag --profile-detect <profile-directory>")?;
     let directory = PathBuf::from(directory);
     if !directory.is_dir() {
         bail!("profile directory does not exist: {}", directory.display());
@@ -1574,8 +1592,8 @@ fn rollback_power_plan(
     }
 
     // Never overwrite a plan selected independently during an experiment.
-    let before_restore = current_active_plan()
-        .context("could not inspect active power plan before rollback")?;
+    let before_restore =
+        current_active_plan().context("could not inspect active power plan before rollback")?;
     if !before_restore.eq_ignore_ascii_case(original)
         && !before_restore.eq_ignore_ascii_case(proposed)
     {
@@ -1776,7 +1794,10 @@ mod automatic_tests {
 
     #[test]
     fn candidate_limit_is_capped_by_the_selected_safety_policy() {
-        assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Conservative), 1);
+        assert_eq!(
+            automatic_policy_limit(AutomaticSafetyPolicy::Conservative),
+            1
+        );
         assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::LowRisk), 2);
         assert_eq!(automatic_policy_limit(AutomaticSafetyPolicy::Balanced), 4);
     }
@@ -1838,7 +1859,9 @@ mod automatic_tests {
 
         let candidates = power_plan_candidates(&state, &context);
         assert_eq!(
-            candidates.first().map(|candidate| candidate.proposed_value.as_str()),
+            candidates
+                .first()
+                .map(|candidate| candidate.proposed_value.as_str()),
             Some(BALANCED)
         );
     }
@@ -1867,4 +1890,3 @@ mod tests {
         assert_eq!(parse_ac_power_status("AC maybe"), None);
     }
 }
-

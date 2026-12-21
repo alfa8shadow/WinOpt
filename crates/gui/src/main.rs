@@ -465,13 +465,17 @@ impl WinOptApp {
                         ui.label(format!("Vendor: {:?}", gpu.vendor));
                         ui.label(format!(
                             "Utilization: {}",
-                            gpu.utilization_percent
-                                .map_or_else(|| "not reported".to_owned(), |value| format!("{value}%"))
+                            gpu.utilization_percent.map_or_else(
+                                || "not reported".to_owned(),
+                                |value| format!("{value}%")
+                            )
                         ));
                         ui.label(format!(
                             "Temperature: {}",
-                            gpu.temperature_celsius
-                                .map_or_else(|| "not reported".to_owned(), |value| format!("{value} °C"))
+                            gpu.temperature_celsius.map_or_else(
+                                || "not reported".to_owned(),
+                                |value| format!("{value} °C")
+                            )
                         ));
                         if let Some(memory) = &gpu.memory {
                             match memory.used_bytes {
@@ -508,7 +512,6 @@ impl WinOptApp {
             }
         }
     }
-
 
     fn memory(&self, ui: &mut egui::Ui) {
         self.heading(
@@ -573,15 +576,13 @@ impl WinOptApp {
                 } else {
                     (used as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                ui.add(
-                    egui::ProgressBar::new(used_percent as f32).text(format!(
-                        "{}: {:.1}% · {:.1} / {:.1} GiB",
-                        self.localizer.text(TextKey::DiskCapacity),
-                        used_percent * 100.0,
-                        bytes_to_gib(used),
-                        bytes_to_gib(total)
-                    )),
-                );
+                ui.add(egui::ProgressBar::new(used_percent as f32).text(format!(
+                    "{}: {:.1}% · {:.1} / {:.1} GiB",
+                    self.localizer.text(TextKey::DiskCapacity),
+                    used_percent * 100.0,
+                    bytes_to_gib(used),
+                    bytes_to_gib(total)
+                )));
                 ui.horizontal(|ui| {
                     ui.label(format!(
                         "{}: {:.2} MiB/s",
@@ -978,7 +979,7 @@ impl WinOptApp {
                         vendors.sort();
                         vendors.dedup();
                         vendors.join(", ")
-                    },
+                    }
                     _ => "Unknown".to_owned(),
                 },
                 ac_power: None,
@@ -1935,10 +1936,7 @@ impl WinOptApp {
                 "Start WinOpt with Windows (hidden in the tray)"
             };
             if ui
-                .add_enabled(
-                    can_change_startup,
-                    egui::Checkbox::new(&mut desired, label),
-                )
+                .add_enabled(can_change_startup, egui::Checkbox::new(&mut desired, label))
                 .changed()
             {
                 match startup::set_enabled(desired) {
@@ -1971,7 +1969,9 @@ impl WinOptApp {
         #[cfg(not(windows))]
         {
             ui.separator();
-            ui.label("Windows startup and system-tray integration are available on Windows builds.");
+            ui.label(
+                "Windows startup and system-tray integration are available on Windows builds.",
+            );
         }
     }
 
@@ -2162,7 +2162,11 @@ impl eframe::App for WinOptApp {
 
         #[cfg(windows)]
         {
-            if let Some(action) = self.tray.as_ref().and_then(tray::TrayIntegration::poll_action) {
+            if let Some(action) = self
+                .tray
+                .as_ref()
+                .and_then(tray::TrayIntegration::poll_action)
+            {
                 match action {
                     tray::TrayAction::ShowWindow => {
                         context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2175,8 +2179,7 @@ impl eframe::App for WinOptApp {
                 }
             }
 
-            let close_requested =
-                context.input(|input| input.viewport().close_requested());
+            let close_requested = context.input(|input| input.viewport().close_requested());
             if close_requested && self.tray.is_some() && !self.exit_requested {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 context.send_viewport_cmd(egui::ViewportCommand::Visible(false));

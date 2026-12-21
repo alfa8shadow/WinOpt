@@ -818,11 +818,7 @@ pub fn evaluate_paired_statistical_experiment(
     resamples: usize,
     seed: u64,
 ) -> Result<PairedStatisticalExperimentDecision, AnalysisError> {
-    if baseline.len() < 3
-        || aa.len() < 4
-        || !aa.len().is_multiple_of(2)
-        || pairs.len() < 3
-    {
+    if baseline.len() < 3 || aa.len() < 4 || !aa.len().is_multiple_of(2) || pairs.len() < 3 {
         return Err(AnalysisError::InsufficientBlocks);
     }
     if resamples < 1000 {
@@ -842,18 +838,12 @@ pub fn evaluate_paired_statistical_experiment(
         .filter(|pair| pair.capture_order == PairedCaptureOrder::OriginalThenCandidate)
         .count();
     let candidate_first = pairs.len() - original_first;
-    if original_first == 0
-        || candidate_first == 0
-        || original_first.abs_diff(candidate_first) > 1
-    {
+    if original_first == 0 || candidate_first == 0 || original_first.abs_diff(candidate_first) > 1 {
         return Err(AnalysisError::InvalidComparison);
     }
 
     let aa_average: Vec<_> = aa.iter().map(|sample| sample.average_fps).collect();
-    let aa_low: Vec<_> = aa
-        .iter()
-        .map(|sample| sample.one_percent_low_fps)
-        .collect();
+    let aa_low: Vec<_> = aa.iter().map(|sample| sample.one_percent_low_fps).collect();
     let aa_p95: Vec<_> = aa.iter().map(|sample| sample.p95_frametime_ms).collect();
     let aa_p99: Vec<_> = aa.iter().map(|sample| sample.p99_frametime_ms).collect();
     let aa_variance: Vec<_> = aa
@@ -867,27 +857,30 @@ pub fn evaluate_paired_statistical_experiment(
     let aa_noise_p99 = paired_aa_noise(&aa_p99)?;
     let aa_noise_variance = paired_aa_noise_nonnegative(&aa_variance)?;
 
-    let deltas = pairs.iter().map(|pair| {
-        Ok([
-            percent_change(pair.original.average_fps, pair.candidate.average_fps)?,
-            percent_change(
-                pair.original.one_percent_low_fps,
-                pair.candidate.one_percent_low_fps,
-            )?,
-            percent_change(
-                pair.original.p95_frametime_ms,
-                pair.candidate.p95_frametime_ms,
-            )?,
-            percent_change(
-                pair.original.p99_frametime_ms,
-                pair.candidate.p99_frametime_ms,
-            )?,
-            nonnegative_percent_change(
-                pair.original.frametime_variance_ms2,
-                pair.candidate.frametime_variance_ms2,
-            )?,
-        ])
-    }).collect::<Result<Vec<_>, AnalysisError>>()?;
+    let deltas = pairs
+        .iter()
+        .map(|pair| {
+            Ok([
+                percent_change(pair.original.average_fps, pair.candidate.average_fps)?,
+                percent_change(
+                    pair.original.one_percent_low_fps,
+                    pair.candidate.one_percent_low_fps,
+                )?,
+                percent_change(
+                    pair.original.p95_frametime_ms,
+                    pair.candidate.p95_frametime_ms,
+                )?,
+                percent_change(
+                    pair.original.p99_frametime_ms,
+                    pair.candidate.p99_frametime_ms,
+                )?,
+                nonnegative_percent_change(
+                    pair.original.frametime_variance_ms2,
+                    pair.candidate.frametime_variance_ms2,
+                )?,
+            ])
+        })
+        .collect::<Result<Vec<_>, AnalysisError>>()?;
 
     let metric_deltas = |index: usize| deltas.iter().map(|block| block[index]).collect::<Vec<_>>();
     let average_ci = bootstrap_paired_median(&metric_deltas(0), resamples, seed)?;

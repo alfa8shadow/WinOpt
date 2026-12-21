@@ -45,8 +45,8 @@ pub struct SysinfoCpuProbe;
 
 impl CpuProbe for SysinfoCpuProbe {
     fn snapshot(&self) -> Result<CpuInventory, CpuProbeError> {
-        let mut system = System::new()
-            .map_err(|error| CpuProbeError::Unavailable(error.to_string()))?;
+        let mut system =
+            System::new().map_err(|error| CpuProbeError::Unavailable(error.to_string()))?;
         system.refresh_cpu_all();
         system.refresh_cpu_frequency();
 
@@ -153,21 +153,20 @@ mod tests {
 
         assert_eq!(inventory.status, ProbeStatus::Available);
         assert!(!inventory.logical_processors.is_empty());
-        assert!(inventory
-            .logical_processors
-            .iter()
-            .enumerate()
-            .all(|(index, processor)| {
-                u32::try_from(index).ok() == Some(processor.logical_processor_index)
-            }));
         assert!(
             inventory
                 .logical_processors
                 .iter()
-                .all(|processor| processor.core_index.is_none()
-                    && processor.numa_node.is_none()
-                    && processor.efficiency_class.is_none())
+                .enumerate()
+                .all(|(index, processor)| {
+                    u32::try_from(index).ok() == Some(processor.logical_processor_index)
+                })
         );
+        assert!(inventory.logical_processors.iter().all(
+            |processor| processor.core_index.is_none()
+                && processor.numa_node.is_none()
+                && processor.efficiency_class.is_none()
+        ));
         assert!(inventory.microcode_revision.is_none());
         assert!(inventory.observed_at_unix_ms.is_some());
         assert!(inventory.reason.is_some());

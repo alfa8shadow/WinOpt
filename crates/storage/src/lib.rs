@@ -1519,8 +1519,7 @@ mod tests {
     fn read_only_open_handles_legacy_schema_without_operation_history() {
         let database = TestDatabase::named("legacy-operation-history");
         {
-            let mut storage =
-                Storage::open(&database.0).expect("database should initialize");
+            let mut storage = Storage::open(&database.0).expect("database should initialize");
             storage
                 .create_intent(&intent("legacy-history"))
                 .expect("legacy transaction should persist");

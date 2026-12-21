@@ -695,10 +695,7 @@ fn capture_phase(
     Ok(results)
 }
 
-fn counterbalanced_orders(
-    repetitions: usize,
-    seed: u64,
-) -> Result<Vec<PairedCaptureOrder>> {
+fn counterbalanced_orders(repetitions: usize, seed: u64) -> Result<Vec<PairedCaptureOrder>> {
     if repetitions < 3 {
         bail!("at least three paired blocks are required");
     }
@@ -814,15 +811,15 @@ fn activate_and_settle_plan(
         if !current.eq_ignore_ascii_case(paired.original_guid)
             && !current.eq_ignore_ascii_case(paired.candidate_guid)
         {
-            bail!(
-                "active power plan changed independently to {current}; refusing to overwrite it"
-            );
+            bail!("active power plan changed independently to {current}; refusing to overwrite it");
         }
 
         set_active(expected_guid).context("failed to switch power plan between paired captures")?;
         let verified = current_active_plan()?;
         if !verified.eq_ignore_ascii_case(expected_guid) {
-            bail!("power plan switch was not verified; expected {expected_guid}, observed {verified}");
+            bail!(
+                "power plan switch was not verified; expected {expected_guid}, observed {verified}"
+            );
         }
         let status = if expected_guid.eq_ignore_ascii_case(paired.candidate_guid) {
             "paired_candidate_verified"
@@ -845,12 +842,16 @@ fn activate_and_settle_plan(
 
     let active = current_active_plan()?;
     if !active.eq_ignore_ascii_case(expected_guid) {
-        bail!("active power plan changed before paired capture; expected {expected_guid}, observed {active}");
+        bail!(
+            "active power plan changed before paired capture; expected {expected_guid}, observed {active}"
+        );
     }
     thread::sleep(paired.settle);
     let settled = current_active_plan()?;
     if !settled.eq_ignore_ascii_case(expected_guid) {
-        bail!("active power plan changed during the settle interval; refusing to capture under an unknown condition");
+        bail!(
+            "active power plan changed during the settle interval; refusing to capture under an unknown condition"
+        );
     }
     Ok(())
 }
@@ -897,7 +898,10 @@ fn capture_paired_sample(
         experiment.baseline_session_ids.push(session_id);
     }
     sessions.push(session);
-    experiment.state = format!("{}_{}_of_{}", sample.phase, sample.index, paired.repetitions);
+    experiment.state = format!(
+        "{}_{}_of_{}",
+        sample.phase, sample.index, paired.repetitions
+    );
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(experiment)?;
 

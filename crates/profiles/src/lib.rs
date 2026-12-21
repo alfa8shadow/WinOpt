@@ -1,9 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashSet,
-    fs,
-    path::Path,
-};
+use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessObservation {
@@ -84,7 +80,9 @@ pub fn load_profile(path: impl AsRef<Path>) -> Result<PerformanceProfile, Profil
 
 fn validate_profile(profile: &PerformanceProfile) -> Result<(), ProfileStoreError> {
     if profile.schema_version != PROFILE_SCHEMA_VERSION {
-        return Err(ProfileStoreError::UnsupportedVersion(profile.schema_version));
+        return Err(ProfileStoreError::UnsupportedVersion(
+            profile.schema_version,
+        ));
     }
     if profile.id.trim().is_empty()
         || profile.name.trim().is_empty()
@@ -118,12 +116,9 @@ fn is_valid_guid(value: &str) -> bool {
     let parts: Vec<_> = value.split('-').collect();
     let expected_lengths = [8, 4, 4, 4, 12];
     parts.len() == expected_lengths.len()
-        && parts
-            .iter()
-            .zip(expected_lengths)
-            .all(|(part, expected)| {
-                part.len() == expected && part.chars().all(|character| character.is_ascii_hexdigit())
-            })
+        && parts.iter().zip(expected_lengths).all(|(part, expected)| {
+            part.len() == expected && part.chars().all(|character| character.is_ascii_hexdigit())
+        })
 }
 
 pub fn built_in_profiles() -> Vec<PerformanceProfile> {
@@ -204,9 +199,10 @@ pub fn detect_performance_profiles(
             profiles
                 .iter()
                 .filter(move |profile| {
-                    profile.executable_paths.iter().any(|path| {
-                        path.eq_ignore_ascii_case(&process.executable_path)
-                    })
+                    profile
+                        .executable_paths
+                        .iter()
+                        .any(|path| path.eq_ignore_ascii_case(&process.executable_path))
                 })
                 .map(move |profile| DetectedProfile {
                     profile_id: profile.id.clone(),
@@ -222,10 +218,7 @@ mod tests {
     use super::*;
 
     fn temporary_profile_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "winopt-profile-{}-{name}.json",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("winopt-profile-{}-{name}.json", std::process::id()))
     }
 
     #[test]
@@ -238,8 +231,11 @@ mod tests {
             "power_plan_guid": "381b4222-f694-41f0-9685-ff5bb260df2e",
             "executable_paths": []
         });
-        fs::write(&path, serde_json::to_vec(&legacy).expect("legacy profile serializes"))
-            .expect("legacy profile writes");
+        fs::write(
+            &path,
+            serde_json::to_vec(&legacy).expect("legacy profile serializes"),
+        )
+        .expect("legacy profile writes");
 
         let loaded = load_profile(&path).expect("legacy profiles remain compatible");
         let _ = fs::remove_file(&path);
@@ -267,8 +263,11 @@ mod tests {
         let path = temporary_profile_path("future-version");
         let mut profile = built_in_profiles().remove(0);
         profile.schema_version = PROFILE_SCHEMA_VERSION + 1;
-        fs::write(&path, serde_json::to_vec(&profile).expect("future profile serializes"))
-            .expect("future profile writes");
+        fs::write(
+            &path,
+            serde_json::to_vec(&profile).expect("future profile serializes"),
+        )
+        .expect("future profile writes");
 
         assert!(matches!(
             load_profile(&path),

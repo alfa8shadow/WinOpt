@@ -69,9 +69,7 @@ impl TelemetrySampler {
         }
         let now = Instant::now();
         let disks = Disks::new_with_refreshed_list_specifics(
-            DiskRefreshKind::nothing()
-                .with_storage()
-                .with_io_usage(),
+            DiskRefreshKind::nothing().with_storage().with_io_usage(),
         )?;
         Ok(Self {
             system,
@@ -92,13 +90,10 @@ impl TelemetrySampler {
             .saturating_duration_since(self.last_disk_refresh)
             .as_secs_f64()
             .max(0.001);
-        let refresh_storage = now
-            .saturating_duration_since(self.last_storage_refresh)
+        let refresh_storage = now.saturating_duration_since(self.last_storage_refresh)
             >= DISK_STORAGE_REFRESH_INTERVAL;
         let disk_refresh = if refresh_storage {
-            DiskRefreshKind::nothing()
-                .with_storage()
-                .with_io_usage()
+            DiskRefreshKind::nothing().with_storage().with_io_usage()
         } else {
             DiskRefreshKind::nothing().with_io_usage()
         };

@@ -32,7 +32,8 @@ impl StartupStatus {
             Some(if russian {
                 "Имя WinOpt в автозапуске уже занято другой командой. Запись оставлена без изменений.".to_owned()
             } else {
-                "The WinOpt startup value is owned by a different command. It was left unchanged.".to_owned()
+                "The WinOpt startup value is owned by a different command. It was left unchanged."
+                    .to_owned()
             })
         } else {
             None
@@ -95,13 +96,17 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
     let root = RegKey::predef(HKEY_CURRENT_USER);
 
     if enabled {
-        let (run_key, _) = root
-            .create_subkey(RUN_KEY)
-            .map_err(|error| format!("could not open the Windows startup key for writing: {error}"))?;
+        let (run_key, _) = root.create_subkey(RUN_KEY).map_err(|error| {
+            format!("could not open the Windows startup key for writing: {error}")
+        })?;
         let existing = match run_key.get_value::<String, _>(RUN_VALUE) {
             Ok(value) => Some(value),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("could not inspect the existing WinOpt startup value: {error}")),
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect the existing WinOpt startup value: {error}"
+                ));
+            }
         };
 
         if existing
@@ -121,7 +126,9 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
             .get_value(RUN_VALUE)
             .map_err(|error| format!("could not verify the WinOpt startup value: {error}"))?;
         if !verified.eq_ignore_ascii_case(&expected_command) {
-            return Err("Windows startup registration did not match the requested command".to_owned());
+            return Err(
+                "Windows startup registration did not match the requested command".to_owned(),
+            );
         }
     } else {
         let run_key = match root.open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_WRITE) {
@@ -129,12 +136,20 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(StartupStatus::default());
             }
-            Err(error) => return Err(format!("could not open the Windows startup key for removal: {error}")),
+            Err(error) => {
+                return Err(format!(
+                    "could not open the Windows startup key for removal: {error}"
+                ));
+            }
         };
         let existing = match run_key.get_value::<String, _>(RUN_VALUE) {
             Ok(value) => Some(value),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(format!("could not inspect the WinOpt startup value: {error}")),
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect the WinOpt startup value: {error}"
+                ));
+            }
         };
 
         if let Some(value) = existing {
@@ -153,7 +168,9 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(format!("could not verify removal of the WinOpt startup value: {error}"));
+                    return Err(format!(
+                        "could not verify removal of the WinOpt startup value: {error}"
+                    ));
                 }
             }
         }
@@ -163,7 +180,8 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
 }
 
 fn current_executable() -> Result<PathBuf, String> {
-    std::env::current_exe().map_err(|error| format!("could not resolve the WinOpt executable path: {error}"))
+    std::env::current_exe()
+        .map_err(|error| format!("could not resolve the WinOpt executable path: {error}"))
 }
 
 fn startup_command(executable: &Path) -> String {
