@@ -63,19 +63,8 @@ impl TrayIntegration {
     pub fn poll_action(&self) -> Option<TrayAction> {
         let mut action = None;
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            match event {
-                TrayIconEvent::Click {
-                    id,
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    id,
-                    button: MouseButton::Left,
-                    ..
-                } if id == self.icon_id => action = Some(TrayAction::ShowWindow),
-                _ => {}
+            if is_open_click(&event, &self.icon_id) {
+                action = Some(TrayAction::ShowWindow);
             }
         }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -87,6 +76,22 @@ impl TrayIntegration {
         }
         action
     }
+}
+
+fn is_open_click(event: &TrayIconEvent, icon_id: &TrayIconId) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            id,
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } | TrayIconEvent::DoubleClick {
+            id,
+            button: MouseButton::Left,
+            ..
+        } if id == icon_id
+    )
 }
 
 fn create_icon() -> Result<Icon, String> {
@@ -175,6 +180,64 @@ fn set_pixel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_click_opens_the_window_only_for_this_tray_icon() {
+        let own_icon = TrayIconId::new("winopt-test");
+        let other_icon = TrayIconId::new("other-test");
+        let left_click = TrayIconEvent::Click {
+            id: own_icon.clone(),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        };
+        let right_click = TrayIconEvent::Click {
+            id: own_icon.clone(),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+        };
+        let other_click = TrayIconEvent::Click {
+            id: other_icon,
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        };
+
+        assert!(is_open_click(&left_click, &own_icon));
+        assert!(!is_open_click(&right_click, &own_icon));
+        assert!(!is_open_click(&other_click, &own_icon));
+    }
+
+    #[test]
+    fn mouse_down_does_not_open_the_window_twice() {
+        let own_icon = TrayIconId::new("winopt-test-down");
+        let mouse_down = TrayIconEvent::Click {
+            id: own_icon.clone(),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Down,
+        };
+
+        assert!(!is_open_click(&mouse_down, &own_icon));
+    }
+
+    #[test]
+    fn double_left_click_opens_the_window() {
+        let own_icon = TrayIconId::new("winopt-test-double");
+        let double_click = TrayIconEvent::DoubleClick {
+            id: own_icon.clone(),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+        };
+
+        assert!(is_open_click(&double_click, &own_icon));
+    }
 
     #[test]
     fn tray_icon_bitmap_has_valid_rgba_dimensions_and_visible_pixels() {
