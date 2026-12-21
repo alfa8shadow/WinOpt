@@ -3104,10 +3104,10 @@ dependencies = [
 name = "winopt-registry"
 version = "0.1.0"
 dependencies = [
- "base64",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "winreg",
 ]
 
 [[package]]
@@ -3162,6 +3162,16 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
