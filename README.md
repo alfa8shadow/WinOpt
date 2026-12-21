@@ -43,9 +43,10 @@ local unless the user exports or publishes them.
 ## Applications
 
 - `crates/gui`: native eframe/egui desktop app with Dashboard, Hardware, CPU,
-  GPU, Memory, Latency, Benchmark, Optimizer, Profiles, Settings, History, and
-  Restore Center sections; user-level Windows startup and a resident tray menu
-  are available on Windows builds.
+  GPU, Memory, Storage, Latency, Benchmark, Optimizer, Profiles, Settings,
+  History and Restore Center sections. Storage shows measured per-volume I/O
+  rates and capacity; user-level Windows startup and tray menu are available
+  on Windows builds.
 - `crates/diag-cli`: live diagnostics, approved power-plan apply/restore,
   PresentMon capture/summarization, profile commands, and transaction history.
 - `crates/telemetry`, `crates/gpu`, `crates/hardware`, `crates/osinfo`: live

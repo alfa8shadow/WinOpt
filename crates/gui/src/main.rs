@@ -65,6 +65,10 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+fn bytes_to_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
 struct TelemetryReading {
     sampled_at: SystemTime,
     elapsed_seconds: f64,
@@ -525,6 +529,70 @@ impl WinOptApp {
             self.memory_plot(ui);
         } else {
             ui.label("No valid memory sample is currently available.");
+        }
+    }
+
+    fn storage(&self, ui: &mut egui::Ui) {
+        self.heading(
+            ui,
+            self.localizer.text(TextKey::Storage),
+            self.localizer.text(TextKey::StorageDescription),
+        );
+        let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) else {
+            ui.label("No valid disk telemetry sample is currently available.");
+            return;
+        };
+        if sample.disks.is_empty() {
+            ui.label("No local disk volumes were reported by Windows.");
+            return;
+        }
+        for disk in &sample.disks {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(if disk.mount_point.is_empty() {
+                        &disk.name
+                    } else {
+                        &disk.mount_point
+                    });
+                    if !disk.name.is_empty() && disk.name != disk.mount_point {
+                        ui.label(&disk.name);
+                    }
+                    if !disk.file_system.is_empty() {
+                        ui.label(format!("({})", disk.file_system));
+                    }
+                });
+                let total = disk.total_bytes;
+                let available = disk.available_bytes.min(total);
+                let used = total.saturating_sub(available);
+                let used_percent = if total == 0 {
+                    0.0
+                } else {
+                    (used as f64 / total as f64).clamp(0.0, 1.0)
+                };
+                ui.add(
+                    egui::ProgressBar::new(used_percent as f32).text(format!(
+                        "{}: {:.1}% · {:.1} / {:.1} GiB",
+                        self.localizer.text(TextKey::DiskCapacity),
+                        used_percent * 100.0,
+                        bytes_to_gib(used),
+                        bytes_to_gib(total)
+                    )),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "{}: {:.2} MiB/s",
+                        self.localizer.text(TextKey::DiskReadRate),
+                        disk.read_bytes_per_second / (1024.0 * 1024.0)
+                    ));
+                    ui.separator();
+                    ui.label(format!(
+                        "{}: {:.2} MiB/s",
+                        self.localizer.text(TextKey::DiskWriteRate),
+                        disk.write_bytes_per_second / (1024.0 * 1024.0)
+                    ));
+                });
+                ui.label(format!("Available: {:.1} GiB", bytes_to_gib(available)));
+            });
         }
     }
 
@@ -2175,6 +2243,7 @@ impl eframe::App for WinOptApp {
                 Section::Cpu => self.cpu(ui),
                 Section::Gpu => self.gpu(ui),
                 Section::Memory => self.memory(ui),
+                Section::Storage => self.storage(ui),
                 Section::Latency => self.latency(ui),
                 Section::Benchmark => self.benchmark(ui),
                 Section::Optimizer => self.optimizer(ui),
@@ -2373,6 +2442,7 @@ enum Section {
     Cpu,
     Gpu,
     Memory,
+    Storage,
     Latency,
     Benchmark,
     Optimizer,
@@ -2383,12 +2453,13 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Dashboard,
         Self::Hardware,
         Self::Cpu,
         Self::Gpu,
         Self::Memory,
+        Self::Storage,
         Self::Latency,
         Self::Benchmark,
         Self::Optimizer,
@@ -2405,6 +2476,7 @@ impl Section {
             Self::Cpu => TextKey::Cpu,
             Self::Gpu => TextKey::Gpu,
             Self::Memory => TextKey::Memory,
+            Self::Storage => TextKey::Storage,
             Self::Latency => TextKey::Latency,
             Self::Benchmark => TextKey::Benchmark,
             Self::Optimizer => TextKey::Optimizer,
@@ -2422,7 +2494,7 @@ mod tests {
 
     #[test]
     fn navigation_contains_each_requested_section() {
-        assert_eq!(Section::ALL.len(), 12);
+        assert_eq!(Section::ALL.len(), 13);
         let localizer = Localizer::new();
         let labels: Vec<_> = Section::ALL
             .iter()

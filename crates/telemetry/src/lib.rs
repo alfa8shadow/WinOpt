@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{thread, time::Duration};
-use sysinfo::System;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+use sysinfo::{DiskRefreshKind, Disks, System};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CpuSample {
@@ -18,9 +21,21 @@ pub struct MemorySample {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskSample {
+    pub name: String,
+    pub mount_point: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub read_bytes_per_second: f64,
+    pub write_bytes_per_second: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub cpu: CpuSample,
     pub memory: MemorySample,
+    pub disks: Vec<DiskSample>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -35,8 +50,13 @@ pub enum TelemetryError {
 
 /// Holds the OS telemetry state between samples so CPU deltas are measured
 /// without rebuilding sysinfo state or sleeping on the caller's thread.
+const DISK_STORAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 pub struct TelemetrySampler {
     system: System,
+    disks: Disks,
+    last_disk_refresh: Instant,
+    last_storage_refresh: Instant,
 }
 
 impl TelemetrySampler {
@@ -47,14 +67,46 @@ impl TelemetrySampler {
         if system.cpus().is_empty() {
             return Err(TelemetryError::NoCpuData);
         }
-        Ok(Self { system })
+        let now = Instant::now();
+        let disks = Disks::new_with_refreshed_list_specifics(
+            DiskRefreshKind::nothing()
+                .with_storage()
+                .with_io_usage(),
+        )?;
+        Ok(Self {
+            system,
+            disks,
+            last_disk_refresh: now,
+            last_storage_refresh: now,
+        })
     }
 
     /// Refreshes the current CPU and memory counters. Call at a steady cadence
     /// (roughly once every 1-3 seconds) for meaningful CPU utilization deltas.
     pub fn sample(&mut self) -> Result<TelemetrySample, TelemetryError> {
+        let now = Instant::now();
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
+
+        let disk_elapsed_seconds = now
+            .saturating_duration_since(self.last_disk_refresh)
+            .as_secs_f64()
+            .max(0.001);
+        let refresh_storage = now
+            .saturating_duration_since(self.last_storage_refresh)
+            >= DISK_STORAGE_REFRESH_INTERVAL;
+        let disk_refresh = if refresh_storage {
+            DiskRefreshKind::nothing()
+                .with_storage()
+                .with_io_usage()
+        } else {
+            DiskRefreshKind::nothing().with_io_usage()
+        };
+        self.disks.refresh_specifics(true, disk_refresh);
+        self.last_disk_refresh = now;
+        if refresh_storage {
+            self.last_storage_refresh = now;
+        }
 
         let per_core_usage_percent: Vec<f32> =
             self.system.cpus().iter().map(|cpu| cpu.usage()).collect();
@@ -84,6 +136,26 @@ impl TelemetrySampler {
             (used_bytes as f64 / total_bytes as f64 * 100.0).clamp(0.0, 100.0) as f32
         };
 
+        let mut disks: Vec<DiskSample> = self
+            .disks
+            .iter()
+            .map(|disk| {
+                let usage = disk.usage();
+                let total_bytes = disk.total_space();
+                let available_bytes = disk.available_space().min(total_bytes);
+                DiskSample {
+                    name: disk.name().to_string_lossy().into_owned(),
+                    mount_point: disk.mount_point().display().to_string(),
+                    file_system: disk.file_system().to_string_lossy().into_owned(),
+                    total_bytes,
+                    available_bytes,
+                    read_bytes_per_second: usage.read_bytes as f64 / disk_elapsed_seconds,
+                    write_bytes_per_second: usage.written_bytes as f64 / disk_elapsed_seconds,
+                }
+            })
+            .collect();
+        disks.sort_by(|left, right| left.mount_point.cmp(&right.mount_point));
+
         Ok(TelemetrySample {
             cpu: CpuSample {
                 usage_percent: usage_percent.clamp(0.0, 100.0),
@@ -99,6 +171,7 @@ impl TelemetrySampler {
                 available_bytes: self.system.available_memory(),
                 usage_percent: usage_percent_memory,
             },
+            disks,
         })
     }
 }
@@ -129,6 +202,15 @@ mod tests {
                 available_bytes: 8_000,
                 usage_percent: 50.0,
             },
+            disks: vec![DiskSample {
+                name: "NVMe".to_owned(),
+                mount_point: "C:\\".to_owned(),
+                file_system: "NTFS".to_owned(),
+                total_bytes: 1_000_000,
+                available_bytes: 400_000,
+                read_bytes_per_second: 2_000_000.0,
+                write_bytes_per_second: 1_000_000.0,
+            }],
         };
 
         let json = serde_json::to_string(&sample).expect("sample should serialize");
@@ -164,6 +246,14 @@ mod tests {
         assert!(sample.memory.used_bytes <= sample.memory.total_bytes);
         assert!(sample.memory.available_bytes <= sample.memory.total_bytes);
         assert!((0.0..=100.0).contains(&sample.memory.usage_percent));
+        for disk in sample.disks {
+            assert!(disk.total_bytes >= disk.available_bytes);
+            assert!(disk.read_bytes_per_second.is_finite());
+            assert!(disk.write_bytes_per_second.is_finite());
+            assert!(disk.read_bytes_per_second >= 0.0);
+            assert!(disk.write_bytes_per_second >= 0.0);
+            assert!(!disk.mount_point.trim().is_empty());
+        }
     }
 
     #[test]
@@ -178,5 +268,9 @@ mod tests {
         assert!(sample.memory.total_bytes > 0);
         assert!(sample.memory.used_bytes <= sample.memory.total_bytes);
         assert!(sample.memory.available_bytes <= sample.memory.total_bytes);
+        for disk in sample.disks {
+            assert!(disk.read_bytes_per_second.is_finite());
+            assert!(disk.write_bytes_per_second.is_finite());
+        }
     }
 }

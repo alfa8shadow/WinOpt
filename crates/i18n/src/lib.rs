@@ -38,6 +38,7 @@ pub enum TextKey {
     Cpu,
     Gpu,
     Memory,
+    Storage,
     Latency,
     Benchmark,
     Optimizer,
@@ -57,6 +58,10 @@ pub enum TextKey {
     CpuDescription,
     GpuDescription,
     MemoryDescription,
+    StorageDescription,
+    DiskReadRate,
+    DiskWriteRate,
+    DiskCapacity,
     LatencyDescription,
     BenchmarkDescription,
     OptimizerDescription,
@@ -123,6 +128,7 @@ impl TextKey {
             Self::Cpu => "Процессор",
             Self::Gpu => "Видеокарта",
             Self::Memory => "Память",
+            Self::Storage => "Накопители",
             Self::Latency => "Задержки",
             Self::Benchmark => "Тест",
             Self::Optimizer => "Оптимизатор",
@@ -152,6 +158,12 @@ impl TextKey {
             Self::MemoryDescription => {
                 "Физическая память и доступный объём считываются из ОС. Неизмеренные показатели не используются."
             }
+            Self::StorageDescription => {
+                "Свободное место и интервальная скорость чтения/записи каждого тома. Скорости — реальные счётчики ОС."
+            }
+            Self::DiskReadRate => "Чтение",
+            Self::DiskWriteRate => "Запись",
+            Self::DiskCapacity => "Занято",
             Self::LatencyDescription => "Измерения задержки требуют отдельного источника данных.",
             Self::BenchmarkDescription => {
                 "Импортируйте реальный CSV/JSON PresentMon. WinOpt не создаёт синтетические результаты."
@@ -232,6 +244,7 @@ impl TextKey {
             Self::Cpu => "CPU",
             Self::Gpu => "GPU",
             Self::Memory => "Memory",
+            Self::Storage => "Storage",
             Self::Latency => "Latency",
             Self::Benchmark => "Benchmark",
             Self::Optimizer => "Optimizer",
@@ -261,6 +274,12 @@ impl TextKey {
             Self::MemoryDescription => {
                 "Physical memory and availability come from live OS telemetry. Unprobed values are omitted."
             }
+            Self::StorageDescription => {
+                "Free capacity and interval read/write rates for each volume. Rates are measured OS counters."
+            }
+            Self::DiskReadRate => "Read",
+            Self::DiskWriteRate => "Write",
+            Self::DiskCapacity => "Used",
             Self::LatencyDescription => {
                 "Latency measurements require a separate explicitly configured source."
             }
@@ -453,6 +472,7 @@ mod tests {
             TextKey::Cpu,
             TextKey::Gpu,
             TextKey::Memory,
+            TextKey::Storage,
             TextKey::Benchmark,
             TextKey::Optimizer,
             TextKey::Profiles,
