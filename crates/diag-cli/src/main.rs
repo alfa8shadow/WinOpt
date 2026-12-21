@@ -357,26 +357,52 @@ fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
 fn detect_ac_power_status() -> Option<bool> {
     #[cfg(windows)]
     {
+        // Read ACLineStatus from the Windows power-status API directly.
+        // BatteryStatus WMI can be stale or disagree across multiple batteries;
+        // an unknown OS value must never authorize an automatic power change.
         const SCRIPT: &str = r#"
-$batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
-if ($batteries.Count -eq 0) {
-    'AC'
-} elseif (@($batteries | Where-Object { [int]$_.BatteryStatus -eq 1 }).Count -gt 0) {
-    'BATTERY'
-} elseif (@($batteries | Where-Object { [int]$_.BatteryStatus -in @(2, 6, 7, 8, 9) }).Count -gt 0) {
-    'AC'
-} else {
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        $status = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()
-        switch ($status) {
-            'Online' { 'AC' }
-            'Offline' { 'BATTERY' }
-            default { 'UNKNOWN' }
-        }
-    } catch {
-        'UNKNOWN'
+$source = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class WinOptSystemPowerStatus
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_POWER_STATUS
+    {
+        public byte ACLineStatus;
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag;
+        public uint BatteryLifeTime;
+        public uint BatteryFullLifeTime;
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+    public static string Read()
+    {
+        if (!GetSystemPowerStatus(out SYSTEM_POWER_STATUS status))
+        {
+            return "UNKNOWN";
+        }
+
+        return status.ACLineStatus switch
+        {
+            1 => "AC",
+            0 => "BATTERY",
+            _ => "UNKNOWN"
+        };
+    }
+}
+'@
+
+try {
+    Add-Type -TypeDefinition $source -ErrorAction Stop
+    [WinOptSystemPowerStatus]::Read()
+} catch {
+    'UNKNOWN'
 }
 "#;
         let output = Command::new("powershell.exe")
@@ -1718,3 +1744,20 @@ mod automatic_tests {
         assert!(automatic_candidate_score(&report, "guid", "Candidate").is_none());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ac_power_parser_accepts_only_explicit_online_or_offline_values() {
+        assert_eq!(parse_ac_power_status("AC"), Some(true));
+        assert_eq!(parse_ac_power_status("Online"), Some(true));
+        assert_eq!(parse_ac_power_status("BATTERY"), Some(false));
+        assert_eq!(parse_ac_power_status("Offline"), Some(false));
+        assert_eq!(parse_ac_power_status("UNKNOWN"), None);
+        assert_eq!(parse_ac_power_status(""), None);
+        assert_eq!(parse_ac_power_status("AC maybe"), None);
+    }
+}
+
