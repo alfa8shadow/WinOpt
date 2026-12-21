@@ -33,8 +33,9 @@ rather than terminating the process. The Exit command fully quits WinOpt.
 The Settings page includes **Start WinOpt with Windows (hidden in the tray)**.
 When enabled, WinOpt writes only its own value under the current user's
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, using the
-current executable path and the `--background` argument. The setting is read
-back from that key on every launch, so it remains selected after a reboot.
+current executable path, the `--background` argument and a WinOpt-specific
+ownership marker. The setting is read back from that key on every launch, so
+it remains selected after a reboot.
 No administrator permission or Windows service is required. If the executable
 is moved, the GUI reports that the saved path is stale so the entry can be
 refreshed. If another command already owns the WinOpt value name, WinOpt
@@ -115,9 +116,11 @@ cargo run -p winopt-diag -- --automatic-run --enabled --approved `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
 ```
 
-Run elevated and on verified AC power. The sweep captures one baseline/A/A
-calibration, performs paired A/B captures for each selected power-plan
-candidate and restores the original scheme between tests. A winning scheme is
+Run elevated and on verified AC power. WinOpt reads AC-line status through
+the Windows `GetSystemPowerStatus` API; an unknown result stops the sweep.
+The sweep captures one baseline/A/A calibration, performs paired A/B captures
+for each selected power-plan candidate and restores the original scheme
+between tests. A winning scheme is
 applied only after every candidate has been measured, with a new reversible
 transaction. The final choice must pass the same confidence and smoothness
 criteria used by the individual experiment: average FPS and 1% lows must

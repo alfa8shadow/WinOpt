@@ -21,7 +21,8 @@
 - The CLI experiment now uses randomized, balanced A/B pairs with a configurable settle interval before each capture; candidate decisions are based on paired confidence intervals.
 - Added a persistent Windows startup toggle that registers only WinOpt under the current user Run key and launches with --background.
 - Added a system-tray icon with Open and Exit actions; closing the main window hides it in the tray, while tray Exit fully terminates the application.
-- Startup registration verifies the written command, protects conflicting Run values, and reports stale executable paths.
+- Startup registration verifies the written command, uses a WinOpt-specific ownership marker, protects conflicting Run values, and reports stale executable paths.
 - Added an approved automatic sweep of installed Windows power plans: verified AC power, common baseline/A/A, counterbalanced paired captures, restoration between candidates and guarded application of the measured winner.
 - Automatic power-plan selection stops on external state changes, unknown AC power, failed captures or unconfirmed rollback; it does not apply unmeasured registry, CPU, GPU, service or firmware changes.
 - A left click on the tray icon opens WinOpt; right click opens the bilingual Open/Exit menu. Tray click routing has unit coverage for left/right buttons and icon ownership.
+- Automatic power-plan selection reads Windows AC-line state through `GetSystemPowerStatus`; unknown or failed readings stop automatic changes.
