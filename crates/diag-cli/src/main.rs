@@ -1041,7 +1041,8 @@ fn usage() -> &'static str {
   winopt-diag --automatic-run --enabled --approved [--policy conservative|low-risk|balanced]
   winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
                                     --candidate-power-plan <GUID> [--timed <seconds>] [--repetitions <3..10>]
-                                    [--capture-dir <directory>] --approved [--database <file>]
+                                    [--settle-seconds <1..120>] [--capture-dir <directory>]
+                                    --approved [--database <file>]
   winopt-diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>
   winopt-diag --registry-set <hive> <key> <value> <dword|qword|sz|expand_sz|binary> <value>
                                       --approved --database <file>
