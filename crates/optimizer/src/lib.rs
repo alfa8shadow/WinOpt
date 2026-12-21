@@ -448,7 +448,7 @@ fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let middle = sorted.len() / 2;
-    if sorted.len() % 2 == 0 {
+    if sorted.len().is_multiple_of(2) {
         sorted[middle - 1] * 0.5 + sorted[middle] * 0.5
     } else {
         sorted[middle]
@@ -700,7 +700,7 @@ pub fn evaluate_statistical_experiment(
     resamples: usize,
     seed: u64,
 ) -> Result<StatisticalExperimentDecision, AnalysisError> {
-    if baseline.len() < 3 || aa.len() < 4 || aa.len() % 2 != 0 || changed.len() < 3 {
+    if baseline.len() < 3 || aa.len() < 4 || !aa.len().is_multiple_of(2) || changed.len() < 3 {
         return Err(AnalysisError::InsufficientBlocks);
     }
     if resamples < 1000 {
@@ -772,9 +772,13 @@ pub fn evaluate_statistical_experiment(
 
 fn paired_aa_noise(values: &[f64]) -> Result<f64, AnalysisError> {
     validate_values(values)?;
-    let deltas = values
-        .chunks_exact(2)
-        .map(|pair| percent_change(pair[0], pair[1]).map(f64::abs))
+    let (pairs, remainder) = values.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(AnalysisError::InsufficientBlocks);
+    }
+    let deltas = pairs
+        .iter()
+        .map(|[before, after]| percent_change(*before, *after).map(f64::abs))
         .collect::<Result<Vec<_>, _>>()?;
     if deltas.is_empty() {
         return Err(AnalysisError::InsufficientBlocks);
