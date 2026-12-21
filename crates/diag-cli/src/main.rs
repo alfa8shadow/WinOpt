@@ -333,7 +333,7 @@ fn process_list() -> Result<()> {
 fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
     let hardware = HardwareReport::detect();
     const GIB: u64 = 1024 * 1024 * 1024;
-    let memory_gib = (hardware.memory.total_bytes + GIB - 1) / GIB;
+    let memory_gib = hardware.memory.total_bytes.div_ceil(GIB);
     let ac_power = None;
     Ok(AdaptiveHardwareContext {
         cpu_vendor: hardware.cpu.vendor,
@@ -476,12 +476,14 @@ fn registry_set(args: &[String]) -> Result<()> {
         storage.require_rollback(&transaction_id, unix_ms()?)?;
         storage.record_setting_operation(
             &transaction_id,
-            &format!("registry:{hive}:{key}:{value_name}"),
-            &original_json,
-            &proposed_json,
-            None,
-            "apply_failed",
-            unix_ms()?,
+            winopt_storage::SettingOperationInput {
+                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
+                original_value: &original_json,
+                proposed_value: &proposed_json,
+                applied_value: None,
+                status: "apply_failed",
+                recorded_at_unix_ms: unix_ms()?,
+            },
         )?;
         storage.mark_failed(&transaction_id, unix_ms()?)?;
         bail!("registry apply failed: {error}");
@@ -497,12 +499,14 @@ fn registry_set(args: &[String]) -> Result<()> {
         storage.require_rollback(&transaction_id, unix_ms()?)?;
         storage.record_setting_operation(
             &transaction_id,
-            &format!("registry:{hive}:{key}:{value_name}"),
-            &original_json,
-            &proposed_json,
-            Some(&verified_json),
-            "verification_failed",
-            unix_ms()?,
+            winopt_storage::SettingOperationInput {
+                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
+                original_value: &original_json,
+                proposed_value: &proposed_json,
+                applied_value: Some(&verified_json),
+                status: "verification_failed",
+                recorded_at_unix_ms: unix_ms()?,
+            },
         )?;
         registry
             .restore(&original)
@@ -511,12 +515,14 @@ fn registry_set(args: &[String]) -> Result<()> {
         let restored_json = serde_json::to_value(&restored)?;
         storage.record_setting_operation(
             &transaction_id,
-            &format!("registry:{hive}:{key}:{value_name}"),
-            &original_json,
-            &proposed_json,
-            Some(&restored_json),
-            "restored_verified",
-            unix_ms()?,
+            winopt_storage::SettingOperationInput {
+                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
+                original_value: &original_json,
+                proposed_value: &proposed_json,
+                applied_value: Some(&restored_json),
+                status: "restored_verified",
+                recorded_at_unix_ms: unix_ms()?,
+            },
         )?;
         storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
         bail!("registry verification failed; exact original state was restored");
@@ -524,12 +530,14 @@ fn registry_set(args: &[String]) -> Result<()> {
 
     storage.record_setting_operation(
         &transaction_id,
-        &format!("registry:{hive}:{key}:{value_name}"),
-        &original_json,
-        &proposed_json,
-        Some(&verified_json),
-        "applied_verified",
-        unix_ms()?,
+        winopt_storage::SettingOperationInput {
+            setting_id: &format!("registry:{hive}:{key}:{value_name}"),
+            original_value: &original_json,
+            proposed_value: &proposed_json,
+            applied_value: Some(&verified_json),
+            status: "applied_verified",
+            recorded_at_unix_ms: unix_ms()?,
+        },
     )?;
     storage.mark_verified(&transaction_id, unix_ms()?)?;
     storage.commit(&transaction_id, unix_ms()?)?;
@@ -567,8 +575,9 @@ fn registry_restore(args: &[String]) -> Result<()> {
         .context("transaction does not contain a registry operation")?;
     let original: winopt_registry::RegistryState =
         serde_json::from_value(operation.original_value.clone())?;
+    let proposed: RegistryData = serde_json::from_value(operation.proposed_value.clone())?;
     WindowsRegistry
-        .restore(&original)
+        .restore_if_unchanged(&original, &proposed)
         .map_err(|error| anyhow::anyhow!("failed to restore registry value: {error}"))?;
     let restored = WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name)?;
     let exact = restored.existed == original.existed
@@ -583,12 +592,14 @@ fn registry_restore(args: &[String]) -> Result<()> {
     let restored_json = serde_json::to_value(&restored)?;
     storage.record_setting_operation(
         transaction_id,
-        &operation.setting_id,
-        &operation.original_value,
-        &operation.proposed_value,
-        Some(&restored_json),
-        "restored_verified",
-        now,
+        winopt_storage::SettingOperationInput {
+            setting_id: &operation.setting_id,
+            original_value: &operation.original_value,
+            proposed_value: &operation.proposed_value,
+            applied_value: Some(&restored_json),
+            status: "restored_verified",
+            recorded_at_unix_ms: now,
+        },
     )?;
     storage.require_rollback(transaction_id, now)?;
     storage.mark_rolled_back(transaction_id, unix_ms()?)?;
@@ -638,7 +649,7 @@ fn registry_kind(value: &RegistryData) -> Option<winopt_registry::RegistryKind> 
         RegistryData::ExpandString(_) => Some(RegistryKind::ExpandString),
         RegistryData::Binary(_) => Some(RegistryKind::Binary),
         RegistryData::MultiString(_) => Some(RegistryKind::MultiString),
-        RegistryData::Other { .. } => None,
+        RegistryData::Other { type_code, .. } => Some(RegistryKind::Other(*type_code)),
     }
 }
 
@@ -754,9 +765,18 @@ fn experiment_run(args: &[String]) -> Result<()> {
     )?;
 
     if let Err(error) = set_active(proposed) {
-        storage.require_rollback(&transaction_id, unix_ms()?)?;
-        storage.mark_failed(&transaction_id, unix_ms()?)?;
-        bail!("candidate apply failed: {error}");
+        return match rollback_power_plan(
+            &mut storage,
+            &transaction_id,
+            &original_json,
+            &proposed_json,
+        ) {
+            Ok(()) => Err(anyhow::Error::from(error)
+                .context("candidate apply failed; original plan was restored")),
+            Err(rollback_error) => Err(anyhow::anyhow!(
+                "candidate apply failed: {error}; power-plan rollback also failed: {rollback_error}"
+            )),
+        };
     }
     let verified = get_state()?.active_guid;
     if verified
@@ -764,29 +784,32 @@ fn experiment_run(args: &[String]) -> Result<()> {
         .map(|guid| guid.eq_ignore_ascii_case(proposed))
         != Some(true)
     {
-        let _ = set_active(&original);
-        storage.require_rollback(&transaction_id, unix_ms()?)?;
-        storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
-        bail!("candidate verification failed; original power plan restored");
+        rollback_power_plan(
+            &mut storage,
+            &transaction_id,
+            &original_json,
+            &proposed_json,
+        )?;
+        bail!("candidate verification failed; original power plan was restored");
     }
 
     let changed_result = capture(&changed_output);
     let changed = match changed_result {
         Ok(summary) => summary,
         Err(error) => {
-            let _ = set_active(&original);
-            storage.require_rollback(&transaction_id, unix_ms()?)?;
-            storage.record_setting_operation(
+            return match rollback_power_plan(
+                &mut storage,
                 &transaction_id,
-                "power.active_scheme",
                 &original_json,
                 &proposed_json,
-                Some(&serde_json::json!(original)),
-                "capture_failed_rolled_back",
-                unix_ms()?,
-            )?;
-            storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
-            return Err(error.context("changed capture failed; original power plan restored"));
+            ) {
+                Ok(()) => {
+                    Err(error.context("changed capture failed; original power plan was restored"))
+                }
+                Err(rollback_error) => Err(anyhow::anyhow!(
+                    "changed capture failed: {error}; power-plan rollback also failed: {rollback_error}"
+                )),
+            };
         }
     };
 
@@ -802,30 +825,24 @@ fn experiment_run(args: &[String]) -> Result<()> {
     if keep {
         storage.record_setting_operation(
             &transaction_id,
-            "power.active_scheme",
-            &original_json,
-            &proposed_json,
-            Some(&serde_json::json!(proposed)),
-            "applied_verified_benchmark_keep",
-            unix_ms()?,
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_json,
+                proposed_value: &proposed_json,
+                applied_value: Some(&serde_json::json!(proposed)),
+                status: "applied_verified_benchmark_keep",
+                recorded_at_unix_ms: unix_ms()?,
+            },
         )?;
         storage.mark_verified(&transaction_id, unix_ms()?)?;
         storage.commit(&transaction_id, unix_ms()?)?;
     } else {
-        set_active(&original).map_err(|error| {
-            anyhow::anyhow!("benchmark decision was rollback, but restoration failed: {error}")
-        })?;
-        storage.record_setting_operation(
+        rollback_power_plan(
+            &mut storage,
             &transaction_id,
-            "power.active_scheme",
             &original_json,
             &proposed_json,
-            Some(&serde_json::json!(original)),
-            "benchmark_regression_rollback",
-            unix_ms()?,
         )?;
-        storage.require_rollback(&transaction_id, unix_ms()?)?;
-        storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
     }
 
     println!(
@@ -915,30 +932,25 @@ fn power_set(args: &[String]) -> Result<()> {
                 .map(|guid| guid.eq_ignore_ascii_case(target))
                 != Some(true)
             {
-                storage.require_rollback(&transaction_id, unix_ms()?)?;
-                let applied_value = verified.as_ref().map(|guid| serde_json::json!(guid));
-                storage.record_setting_operation(
+                rollback_power_plan(
+                    &mut storage,
                     &transaction_id,
-                    "power.active_scheme",
                     &original_value,
                     &proposed_value,
-                    applied_value.as_ref(),
-                    "rollback_required",
-                    unix_ms()?,
                 )?;
-                let _ = set_active(&original);
-                storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
                 bail!("power plan verification failed; original plan was restored");
             }
             let applied_value = serde_json::json!(target);
             storage.record_setting_operation(
                 &transaction_id,
-                "power.active_scheme",
-                &original_value,
-                &proposed_value,
-                Some(&applied_value),
-                "applied_verified",
-                unix_ms()?,
+                winopt_storage::SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original_value,
+                    proposed_value: &proposed_value,
+                    applied_value: Some(&applied_value),
+                    status: "applied_verified",
+                    recorded_at_unix_ms: unix_ms()?,
+                },
             )?;
             storage.mark_verified(&transaction_id, unix_ms()?)?;
             storage.commit(&transaction_id, unix_ms()?)?;
@@ -959,12 +971,14 @@ fn power_set(args: &[String]) -> Result<()> {
             storage.require_rollback(&transaction_id, unix_ms()?)?;
             storage.record_setting_operation(
                 &transaction_id,
-                "power.active_scheme",
-                &original_value,
-                &proposed_value,
-                None,
-                "apply_failed",
-                unix_ms()?,
+                winopt_storage::SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original_value,
+                    proposed_value: &proposed_value,
+                    applied_value: None,
+                    status: "apply_failed",
+                    recorded_at_unix_ms: unix_ms()?,
+                },
             )?;
             let restore_result = set_active(&original);
             if restore_result.is_ok() {
@@ -1003,21 +1017,64 @@ fn power_restore(args: &[String]) -> Result<()> {
         .original_value
         .as_str()
         .context("stored power plan GUID is not a JSON string")?;
-    set_active(original)
-        .map_err(|error| anyhow::anyhow!("failed to restore power plan: {error}"))?;
+    let proposed = operation
+        .proposed_value
+        .as_str()
+        .context("stored proposed power plan GUID is not a JSON string")?;
+    let current = get_state()
+        .map_err(|error| anyhow::anyhow!("failed to inspect active power plan: {error}"))?
+        .active_guid
+        .context("powercfg did not report an active power plan")?;
+    if !current.eq_ignore_ascii_case(proposed) {
+        bail!("active power plan changed since this transaction; refusing to overwrite it");
+    }
+    let timestamp = unix_ms()?;
+    storage.require_rollback(transaction_id, timestamp)?;
     let original_value = serde_json::json!(original);
     let proposed_value = operation.proposed_value.clone();
+    if let Err(error) = set_active(original) {
+        let observed = get_state()
+            .ok()
+            .and_then(|state| state.active_guid)
+            .map(serde_json::Value::String);
+        let mut persistence_errors = Vec::new();
+        if let Err(record_error) = storage.record_setting_operation(
+            &record.intent.transaction_id,
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_value,
+                proposed_value: &proposed_value,
+                applied_value: observed.as_ref(),
+                status: "rollback_failed",
+                recorded_at_unix_ms: timestamp,
+            },
+        ) {
+            persistence_errors.push(format!("could not record rollback failure: {record_error}"));
+        }
+        if let Err(state_error) = storage.mark_failed(transaction_id, timestamp) {
+            persistence_errors.push(format!("could not mark transaction failed: {state_error}"));
+        }
+        bail!(
+            "failed to restore power plan: {error}{}",
+            if persistence_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; persistence errors: {}", persistence_errors.join("; "))
+            }
+        );
+    }
     storage.record_setting_operation(
         &record.intent.transaction_id,
-        "power.active_scheme",
-        &original_value,
-        &proposed_value,
-        Some(&original_value),
-        "restored_verified",
-        unix_ms()?,
+        winopt_storage::SettingOperationInput {
+            setting_id: "power.active_scheme",
+            original_value: &original_value,
+            proposed_value: &proposed_value,
+            applied_value: Some(&original_value),
+            status: "restored_verified",
+            recorded_at_unix_ms: timestamp,
+        },
     )?;
-    storage.require_rollback(transaction_id, unix_ms()?)?;
-    storage.mark_rolled_back(transaction_id, unix_ms()?)?;
+    storage.mark_rolled_back(transaction_id, timestamp)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1049,13 +1106,84 @@ fn option_value(args: &[String], name: &str) -> Option<PathBuf> {
     })
 }
 
+fn rollback_power_plan(
+    storage: &mut Storage,
+    transaction_id: &str,
+    original_value: &serde_json::Value,
+    proposed_value: &serde_json::Value,
+) -> Result<()> {
+    let mut persistence_errors = Vec::new();
+    let timestamp = unix_ms()?;
+    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
+        persistence_errors.push(format!("could not record rollback requirement: {error}"));
+    }
+
+    let original = original_value
+        .as_str()
+        .context("stored original power plan GUID is invalid")?;
+    let restore_result = set_active(original);
+    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
+    let observed = get_state()
+        .ok()
+        .and_then(|state| state.active_guid)
+        .map(serde_json::Value::String);
+    let status = if restore_error.is_some() {
+        "rollback_failed"
+    } else {
+        "rollback_applied"
+    };
+    if let Err(error) = storage.record_setting_operation(
+        transaction_id,
+        winopt_storage::SettingOperationInput {
+            setting_id: "power.active_scheme",
+            original_value,
+            proposed_value,
+            applied_value: observed.as_ref(),
+            status,
+            recorded_at_unix_ms: timestamp,
+        },
+    ) {
+        persistence_errors.push(format!("could not record rollback result: {error}"));
+    }
+
+    let state_result = if restore_error.is_some() {
+        storage.mark_failed(transaction_id, timestamp)
+    } else {
+        storage.mark_rolled_back(transaction_id, timestamp)
+    };
+    if let Err(error) = state_result {
+        persistence_errors.push(format!("could not record final transaction state: {error}"));
+    }
+
+    if let Some(error) = restore_error {
+        bail!(
+            "power-plan restoration failed: {error}{}",
+            if persistence_errors.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; transaction persistence errors: {}",
+                    persistence_errors.join("; ")
+                )
+            }
+        );
+    }
+    if !persistence_errors.is_empty() {
+        bail!(
+            "power plan was restored, but transaction persistence failed: {}",
+            persistence_errors.join("; ")
+        );
+    }
+    Ok(())
+}
+
 fn unix_ms() -> Result<u64> {
-    Ok(SystemTime::now()
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
         .as_millis()
         .try_into()
-        .context("Unix timestamp is out of range")?)
+        .context("Unix timestamp is out of range")
 }
 
 fn print_help() -> Result<()> {

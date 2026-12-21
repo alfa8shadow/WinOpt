@@ -87,6 +87,7 @@ struct WinOptApp {
     power_target_guid: String,
     power_approved: bool,
     power_transaction_id: Option<String>,
+    registry_transaction_id: Option<String>,
     registry_hive: String,
     registry_key: String,
     registry_value_name: String,
@@ -187,6 +188,7 @@ impl WinOptApp {
             power_target_guid: String::new(),
             power_approved: false,
             power_transaction_id: None,
+            registry_transaction_id: None,
             registry_hive: "HKCU".to_owned(),
             registry_key: String::new(),
             registry_value_name: String::new(),
@@ -836,14 +838,18 @@ impl WinOptApp {
         ui.label("One power-plan experiment uses baseline and changed captures. Full repeated capture orchestration remains an external CLI workflow.");
         if ui.button("Interrupt and restore").clicked() {
             self.experiment_interrupt_requested = true;
-            if let Some(original) = self.experiment_original_guid.clone() {
-                let _ = set_active(&original);
-            }
+            let restore_status = match self.experiment_original_guid.clone() {
+                Some(original) => match set_active(&original) {
+                    Ok(()) => format!("Original power plan {original} restored."),
+                    Err(error) => format!("Power-plan restore failed: {error}"),
+                },
+                None => {
+                    "No original power plan was recorded; restore was not attempted.".to_owned()
+                }
+            };
             self.experiment_running = false;
-            self.experiment_status_text = Some(
-                "Experiment interrupt requested; active configuration restore was attempted."
-                    .to_owned(),
-            );
+            self.experiment_status_text =
+                Some(format!("Experiment interrupt requested. {restore_status}"));
         }
         if let Some(status) = &self.experiment_status_text {
             ui.label(status);
@@ -916,15 +922,39 @@ impl WinOptApp {
             return;
         }
         if let Err(error) = set_active(&target) {
-            let _ = storage.require_rollback(&transaction_id, unix_ms().unwrap_or(now));
-            let _ = storage.mark_failed(&transaction_id, unix_ms().unwrap_or(now));
-            self.power_error = Some(format!("Power-plan apply failed: {error}"));
+            let rollback = rollback_power_plan_gui(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+                now,
+            );
+            self.power_error = Some(match rollback {
+                Ok(()) => format!("Power-plan apply failed: {error}; original plan restored."),
+                Err(rollback_error) => {
+                    format!("Power-plan apply failed: {error}; rollback failed: {rollback_error}")
+                }
+            });
             return;
         }
         let verified = match get_state() {
             Ok(state) => state.active_guid,
             Err(error) => {
-                self.power_error = Some(error.to_string());
+                let rollback = rollback_power_plan_gui(
+                    &mut storage,
+                    &transaction_id,
+                    &original_value,
+                    &proposed_value,
+                    now,
+                );
+                self.power_error = Some(match rollback {
+                    Ok(()) => format!(
+                        "Power-plan verification could not run: {error}; original plan restored."
+                    ),
+                    Err(rollback_error) => format!(
+                        "Power-plan verification could not run: {error}; rollback failed: {rollback_error}"
+                    ),
+                });
                 return;
             }
         };
@@ -933,29 +963,82 @@ impl WinOptApp {
             .map(|guid| guid.eq_ignore_ascii_case(&target))
             != Some(true)
         {
-            let _ = storage.require_rollback(&transaction_id, unix_ms().unwrap_or(now));
-            let _ = set_active(&original);
-            let _ = storage.mark_rolled_back(&transaction_id, unix_ms().unwrap_or(now));
-            self.power_error =
-                Some("Power-plan verification failed; original plan restored.".to_owned());
+            let rollback = rollback_power_plan_gui(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+                now,
+            );
+            self.power_error = Some(match rollback {
+                Ok(()) => "Power-plan verification failed; original plan restored.".to_owned(),
+                Err(error) => {
+                    format!("Power-plan verification failed; rollback also failed: {error}")
+                }
+            });
             return;
         }
         let applied_value = serde_json::json!(target);
         if let Err(error) = storage.record_setting_operation(
             &transaction_id,
-            "power.active_scheme",
-            &original_value,
-            &proposed_value,
-            Some(&applied_value),
-            "applied_verified",
-            unix_ms().unwrap_or(now),
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_value,
+                proposed_value: &proposed_value,
+                applied_value: Some(&applied_value),
+                status: "applied_verified",
+                recorded_at_unix_ms: unix_ms().unwrap_or(now),
+            },
         ) {
-            self.power_error = Some(error.to_string());
+            let rollback = rollback_power_plan_gui(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+                now,
+            );
+            self.power_error = Some(match rollback {
+                Ok(()) => format!(
+                    "Power-plan result could not be stored: {error}; original plan restored."
+                ),
+                Err(rollback_error) => format!(
+                    "Power-plan result could not be stored: {error}; rollback failed: {rollback_error}"
+                ),
+            });
             return;
         }
-        let _ = storage.mark_verified(&transaction_id, unix_ms().unwrap_or(now));
-        if let Err(error) = storage.commit(&transaction_id, unix_ms().unwrap_or(now)) {
-            self.power_error = Some(error.to_string());
+        if let Err(error) = storage.mark_verified(&transaction_id, now) {
+            let rollback = rollback_power_plan_gui(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+                now,
+            );
+            self.power_error = Some(match rollback {
+                Ok(()) => {
+                    format!("Could not verify transaction state: {error}; original plan restored.")
+                }
+                Err(rollback_error) => format!(
+                    "Could not verify transaction state: {error}; rollback failed: {rollback_error}"
+                ),
+            });
+            return;
+        }
+        if let Err(error) = storage.commit(&transaction_id, now) {
+            let rollback = rollback_power_plan_gui(
+                &mut storage,
+                &transaction_id,
+                &original_value,
+                &proposed_value,
+                now,
+            );
+            self.power_error = Some(match rollback {
+                Ok(()) => format!("Could not commit transaction: {error}; original plan restored."),
+                Err(rollback_error) => format!(
+                    "Could not commit transaction: {error}; rollback failed: {rollback_error}"
+                ),
+            });
             return;
         }
         self.power_transaction_id = Some(transaction_id);
@@ -1005,24 +1088,87 @@ impl WinOptApp {
             self.power_error = Some("Stored original GUID is invalid.".to_owned());
             return;
         };
-        if let Err(error) = set_active(original) {
-            self.power_error = Some(format!("Power-plan restore failed: {error}"));
+        let Some(proposed) = operation.proposed_value.as_str() else {
+            self.power_error = Some("Stored proposed GUID is invalid.".to_owned());
+            return;
+        };
+        let current = match get_state() {
+            Ok(state) => state.active_guid,
+            Err(error) => {
+                self.power_error = Some(format!("Could not inspect active power plan: {error}"));
+                return;
+            }
+        };
+        if current
+            .as_deref()
+            .map(|guid| guid.eq_ignore_ascii_case(proposed))
+            != Some(true)
+        {
+            self.power_error = Some(
+                "Active power plan changed since this transaction; restore was refused.".to_owned(),
+            );
             return;
         }
-        let now = unix_ms().unwrap_or(0);
+        let now = match unix_ms() {
+            Ok(now) => now,
+            Err(error) => {
+                self.power_error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = storage.require_rollback(&transaction_id, now) {
+            self.power_error = Some(format!("Could not record rollback intent: {error}"));
+            return;
+        }
         let original_value = serde_json::json!(original);
-        let _ = storage.record_setting_operation(
+        if let Err(error) = set_active(original) {
+            let observed = get_state()
+                .ok()
+                .and_then(|state| state.active_guid)
+                .map(serde_json::Value::String);
+            let record_result = storage.record_setting_operation(
+                &transaction_id,
+                winopt_storage::SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original_value,
+                    proposed_value: &operation.proposed_value,
+                    applied_value: observed.as_ref(),
+                    status: "rollback_failed",
+                    recorded_at_unix_ms: now,
+                },
+            );
+            let state_result = storage.mark_failed(&transaction_id, now);
+            self.power_error = Some(format!(
+                "Power-plan restore failed: {error}; transaction record: {}; final state: {}",
+                record_result
+                    .err()
+                    .map_or_else(|| "saved".to_owned(), |error| error.to_string()),
+                state_result
+                    .err()
+                    .map_or_else(|| "saved".to_owned(), |error| error.to_string())
+            ));
+            return;
+        }
+        if let Err(error) = storage.record_setting_operation(
             &transaction_id,
-            "power.active_scheme",
-            &original_value,
-            &operation.proposed_value,
-            Some(&original_value),
-            "restored_verified",
-            now,
-        );
-        let _ = storage.require_rollback(&transaction_id, now);
+            winopt_storage::SettingOperationInput {
+                setting_id: "power.active_scheme",
+                original_value: &original_value,
+                proposed_value: &operation.proposed_value,
+                applied_value: Some(&original_value),
+                status: "restored_verified",
+                recorded_at_unix_ms: now,
+            },
+        ) {
+            self.power_error = Some(format!(
+                "Power plan was restored, but the outcome could not be recorded: {error}"
+            ));
+            return;
+        }
         if let Err(error) = storage.mark_rolled_back(&transaction_id, now) {
-            self.power_error = Some(error.to_string());
+            self.power_error = Some(format!(
+                "Power plan was restored, but transaction state could not be updated: {error}"
+            ));
             return;
         }
         self.power_status = get_state().ok();
@@ -1138,9 +1284,9 @@ impl WinOptApp {
     }
 
     fn rollback_registry_from_gui(&mut self) {
-        let Some(transaction_id) = self.power_transaction_id.clone() else {
+        let Some(transaction_id) = self.registry_transaction_id.clone() else {
             self.registry_status_text =
-                Some("No transaction ID is available for rollback.".to_owned());
+                Some("No Registry transaction ID is available for rollback.".to_owned());
             return;
         };
         let mut storage = match Storage::open(&self.registry_database) {
@@ -1181,18 +1327,112 @@ impl WinOptApp {
                 return;
             }
         };
-        match WindowsRegistry.restore(&original) {
-            Ok(()) => {
-                let now = unix_ms().unwrap_or(0);
-                let _ = storage.require_rollback(&transaction_id, now);
-                let _ = storage.mark_rolled_back(&transaction_id, unix_ms().unwrap_or(now));
+        let proposed: RegistryData = match serde_json::from_value(operation.proposed_value.clone())
+        {
+            Ok(value) => value,
+            Err(error) => {
                 self.registry_status_text =
-                    Some("Registry original state restored and transaction recorded.".to_owned());
+                    Some(format!("Proposed Registry value is invalid: {error}"));
+                return;
+            }
+        };
+        let now = match unix_ms() {
+            Ok(now) => now,
+            Err(error) => {
+                self.registry_status_text = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = storage.require_rollback(&transaction_id, now) {
+            self.registry_status_text = Some(format!("Could not record rollback intent: {error}"));
+            return;
+        }
+        match WindowsRegistry.restore_if_unchanged(&original, &proposed) {
+            Ok(()) => {
+                let restored = match WindowsRegistry.inspect(
+                    &original.hive,
+                    &original.key,
+                    &original.value_name,
+                ) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.registry_status_text = Some(format!(
+                            "Registry restore command succeeded, but verification failed: {error}"
+                        ));
+                        return;
+                    }
+                };
+                let exact = restored.existed == original.existed
+                    && restored.kind == original.kind
+                    && restored.value == original.value;
+                if !exact {
+                    let state_error = storage.mark_failed(&transaction_id, now).err();
+                    self.registry_status_text = Some(format!(
+                        "Registry restore did not match the original snapshot; transaction marked failed{}",
+                        state_error.map_or_else(String::new, |error| format!(": {error}"))
+                    ));
+                    return;
+                }
+                let restored_value = match serde_json::to_value(&restored) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.registry_status_text = Some(format!(
+                            "Registry value was restored, but verification could not be recorded: {error}"
+                        ));
+                        return;
+                    }
+                };
+                if let Err(error) = storage.record_setting_operation(
+                    &transaction_id,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &operation.setting_id,
+                        original_value: &operation.original_value,
+                        proposed_value: &operation.proposed_value,
+                        applied_value: Some(&restored_value),
+                        status: "restored_verified",
+                        recorded_at_unix_ms: now,
+                    },
+                ) {
+                    self.registry_status_text = Some(format!(
+                        "Registry value was restored, but outcome could not be recorded: {error}"
+                    ));
+                    return;
+                }
+                if let Err(error) = storage.mark_rolled_back(&transaction_id, now) {
+                    self.registry_status_text = Some(format!(
+                        "Registry value was restored, but transaction state could not be updated: {error}"
+                    ));
+                    return;
+                }
+                self.registry_status_text =
+                    Some("Registry original state restored and verified.".to_owned());
             }
             Err(error) => {
-                let now = unix_ms().unwrap_or(0);
-                let _ = storage.mark_failed(&transaction_id, now);
-                self.registry_status_text = Some(format!("Registry rollback failed: {error}"));
+                let observed = WindowsRegistry
+                    .inspect(&original.hive, &original.key, &original.value_name)
+                    .ok()
+                    .and_then(|state| serde_json::to_value(state).ok());
+                let record_result = storage.record_setting_operation(
+                    &transaction_id,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &operation.setting_id,
+                        original_value: &operation.original_value,
+                        proposed_value: &operation.proposed_value,
+                        applied_value: observed.as_ref(),
+                        status: "rollback_failed",
+                        recorded_at_unix_ms: now,
+                    },
+                );
+                let state_result = storage.mark_failed(&transaction_id, now);
+                self.registry_status_text = Some(format!(
+                    "Registry rollback failed: {error}; operation record: {}; transaction state: {}",
+                    record_result
+                        .err()
+                        .map_or_else(|| "saved".to_owned(), |error| error.to_string()),
+                    state_result
+                        .err()
+                        .map_or_else(|| "saved".to_owned(), |error| error.to_string())
+                ));
             }
         }
     }
@@ -1312,55 +1552,132 @@ impl WinOptApp {
             &original.value_name,
             &proposed,
         ) {
-            let _ = storage.require_rollback(&transaction_id, unix_ms().unwrap_or(now));
-            let _ = storage.mark_failed(&transaction_id, unix_ms().unwrap_or(now));
-            self.registry_status_text = Some(format!("Registry apply failed: {error}"));
+            let rollback_state = storage.require_rollback(&transaction_id, now);
+            let failure_state = storage.mark_failed(&transaction_id, now);
+            self.registry_status_text = Some(format!(
+                "Registry apply failed: {error}; rollback state: {}; failure state: {}",
+                rollback_state
+                    .err()
+                    .map_or_else(|| "recorded".to_owned(), |error| error.to_string()),
+                failure_state
+                    .err()
+                    .map_or_else(|| "recorded".to_owned(), |error| error.to_string())
+            ));
             return;
         }
         match WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name) {
-            Ok(verified) => {
-                let exact = verified.existed && verified.value.as_ref() == Some(&proposed);
-                if exact {
-                    let verified_json =
-                        serde_json::to_value(&verified).unwrap_or(serde_json::Value::Null);
-                    let _ = storage.record_setting_operation(
-                        &transaction_id,
-                        &setting_id,
-                        &original_json,
-                        &proposed_json,
-                        Some(&verified_json),
-                        "applied_verified",
-                        unix_ms().unwrap_or(now),
-                    );
-                    let _ = storage.mark_verified(&transaction_id, unix_ms().unwrap_or(now));
-                    let _ = storage.commit(&transaction_id, unix_ms().unwrap_or(now));
-                    self.power_transaction_id = Some(transaction_id);
-                    self.registry_status_text =
-                        Some("Registry value applied and verified.".to_owned());
-                } else {
-                    let _ = storage.require_rollback(&transaction_id, unix_ms().unwrap_or(now));
-                    match WindowsRegistry.restore(&original) {
-                        Ok(()) => {
-                            let _ =
-                                storage.mark_rolled_back(&transaction_id, unix_ms().unwrap_or(now));
-                            self.registry_status_text = Some(
-                                "Verification failed; original Registry state restored.".to_owned(),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = storage.mark_failed(&transaction_id, unix_ms().unwrap_or(now));
-                            self.registry_status_text =
-                                Some(format!("Verification and rollback failed: {error}"));
-                        }
+            Ok(verified) if registry_matches_value(&verified, &proposed) => {
+                let verified_json = match serde_json::to_value(&verified) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let rollback = rollback_registry_gui(
+                            &mut storage,
+                            &transaction_id,
+                            &original,
+                            &proposed,
+                            (&original_json, &proposed_json),
+                            &setting_id,
+                            now,
+                        );
+                        self.registry_status_text = Some(format!(
+                            "Registry changed but verification serialization failed: {error}; rollback: {}",
+                            rollback.err().unwrap_or_else(|| "restored".to_owned())
+                        ));
+                        return;
                     }
+                };
+                if let Err(error) = storage.record_setting_operation(
+                    &transaction_id,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: &setting_id,
+                        original_value: &original_json,
+                        proposed_value: &proposed_json,
+                        applied_value: Some(&verified_json),
+                        status: "applied_verified",
+                        recorded_at_unix_ms: now,
+                    },
+                ) {
+                    let rollback = rollback_registry_gui(
+                        &mut storage,
+                        &transaction_id,
+                        &original,
+                        &proposed,
+                        (&original_json, &proposed_json),
+                        &setting_id,
+                        now,
+                    );
+                    self.registry_status_text = Some(format!(
+                        "Registry changed but outcome could not be stored: {error}; rollback: {}",
+                        rollback.err().unwrap_or_else(|| "restored".to_owned())
+                    ));
+                    return;
                 }
+                if let Err(error) = storage.mark_verified(&transaction_id, now) {
+                    let rollback = rollback_registry_gui(
+                        &mut storage,
+                        &transaction_id,
+                        &original,
+                        &proposed,
+                        (&original_json, &proposed_json),
+                        &setting_id,
+                        now,
+                    );
+                    self.registry_status_text = Some(format!(
+                        "Could not verify Registry transaction: {error}; rollback: {}",
+                        rollback.err().unwrap_or_else(|| "restored".to_owned())
+                    ));
+                    return;
+                }
+                if let Err(error) = storage.commit(&transaction_id, now) {
+                    let rollback = rollback_registry_gui(
+                        &mut storage,
+                        &transaction_id,
+                        &original,
+                        &proposed,
+                        (&original_json, &proposed_json),
+                        &setting_id,
+                        now,
+                    );
+                    self.registry_status_text = Some(format!(
+                        "Could not commit Registry transaction: {error}; rollback: {}",
+                        rollback.err().unwrap_or_else(|| "restored".to_owned())
+                    ));
+                    return;
+                }
+                self.registry_transaction_id = Some(transaction_id);
+                self.registry_status_text = Some("Registry value applied and verified.".to_owned());
+            }
+            Ok(_) => {
+                let rollback = rollback_registry_gui(
+                    &mut storage,
+                    &transaction_id,
+                    &original,
+                    &proposed,
+                    (&original_json, &proposed_json),
+                    &setting_id,
+                    now,
+                );
+                self.registry_status_text = Some(match rollback {
+                    Ok(()) => "Registry verification failed; original value restored.".to_owned(),
+                    Err(error) => format!("Registry verification failed; rollback failed: {error}"),
+                });
             }
             Err(error) => {
-                let _ = storage.require_rollback(&transaction_id, unix_ms().unwrap_or(now));
-                let _ = WindowsRegistry.restore(&original);
-                let _ = storage.mark_rolled_back(&transaction_id, unix_ms().unwrap_or(now));
-                self.registry_status_text =
-                    Some(format!("Verification failed: {error}; rollback attempted."));
+                let rollback = rollback_registry_gui(
+                    &mut storage,
+                    &transaction_id,
+                    &original,
+                    &proposed,
+                    (&original_json, &proposed_json),
+                    &setting_id,
+                    now,
+                );
+                self.registry_status_text = Some(match rollback {
+                    Ok(()) => format!("Registry verification failed: {error}; original restored."),
+                    Err(rollback_error) => format!(
+                        "Registry verification failed: {error}; rollback failed: {rollback_error}"
+                    ),
+                });
             }
         }
     }
@@ -1680,6 +1997,174 @@ impl eframe::App for WinOptApp {
                 Section::RestoreCenter => self.restore_center(ui),
             });
         });
+    }
+}
+
+fn rollback_power_plan_gui(
+    storage: &mut Storage,
+    transaction_id: &str,
+    original_value: &serde_json::Value,
+    proposed_value: &serde_json::Value,
+    timestamp: u64,
+) -> Result<(), String> {
+    let mut persistence_errors = Vec::new();
+    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
+        persistence_errors.push(format!("rollback intent: {error}"));
+    }
+    let original = original_value
+        .as_str()
+        .ok_or_else(|| "stored original power plan GUID is invalid".to_owned())?;
+    let restore_result = set_active(original);
+    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
+    let observed = get_state()
+        .ok()
+        .and_then(|state| state.active_guid)
+        .map(serde_json::Value::String);
+    let status = if restore_error.is_some() {
+        "rollback_failed"
+    } else {
+        "rollback_applied"
+    };
+    if let Err(error) = storage.record_setting_operation(
+        transaction_id,
+        winopt_storage::SettingOperationInput {
+            setting_id: "power.active_scheme",
+            original_value,
+            proposed_value,
+            applied_value: observed.as_ref(),
+            status,
+            recorded_at_unix_ms: timestamp,
+        },
+    ) {
+        persistence_errors.push(format!("rollback result: {error}"));
+    }
+    let state_result = if restore_error.is_some() {
+        storage.mark_failed(transaction_id, timestamp)
+    } else {
+        storage.mark_rolled_back(transaction_id, timestamp)
+    };
+    if let Err(error) = state_result {
+        persistence_errors.push(format!("final transaction state: {error}"));
+    }
+    if let Some(error) = restore_error {
+        return Err(format!(
+            "system restore failed: {error}{}",
+            if persistence_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; database errors: {}", persistence_errors.join("; "))
+            }
+        ));
+    }
+    if persistence_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "system restore succeeded but transaction could not be fully recorded: {}",
+            persistence_errors.join("; ")
+        ))
+    }
+}
+
+fn registry_state_matches(
+    left: &winopt_registry::RegistryState,
+    right: &winopt_registry::RegistryState,
+) -> bool {
+    left.hive.eq_ignore_ascii_case(&right.hive)
+        && left.key.eq_ignore_ascii_case(&right.key)
+        && left.value_name.eq_ignore_ascii_case(&right.value_name)
+        && left.existed == right.existed
+        && left.kind == right.kind
+        && left.value == right.value
+}
+
+fn registry_matches_value(state: &winopt_registry::RegistryState, value: &RegistryData) -> bool {
+    state.existed && state.kind == registry_kind(value) && state.value.as_ref() == Some(value)
+}
+
+fn rollback_registry_gui(
+    storage: &mut Storage,
+    transaction_id: &str,
+    original: &winopt_registry::RegistryState,
+    proposed: &RegistryData,
+    (original_value, proposed_value): (&serde_json::Value, &serde_json::Value),
+    setting_id: &str,
+    timestamp: u64,
+) -> Result<(), String> {
+    let mut persistence_errors = Vec::new();
+    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
+        persistence_errors.push(format!("rollback intent: {error}"));
+    }
+    let current = WindowsRegistry
+        .inspect(&original.hive, &original.key, &original.value_name)
+        .map_err(|error| format!("could not inspect before rollback: {error}"));
+    let restore_result = match &current {
+        Ok(current) if registry_state_matches(current, original) => Ok(()),
+        Ok(current) if registry_matches_value(current, proposed) => WindowsRegistry
+            .restore_if_unchanged(original, proposed)
+            .map_err(|error| error.to_string()),
+        Ok(_) => Err("current registry value conflicts with both snapshot and proposal".to_owned()),
+        Err(error) => Err(error.clone()),
+    };
+    let observed = WindowsRegistry
+        .inspect(&original.hive, &original.key, &original.value_name)
+        .map_err(|error| error.to_string());
+    let restored = restore_result.is_ok()
+        && observed
+            .as_ref()
+            .is_ok_and(|observed| registry_state_matches(observed, original));
+    if let Err(error) = &restore_result {
+        persistence_errors.push(format!("registry restore: {error}"));
+    }
+    if !restored && restore_result.is_ok() {
+        persistence_errors.push("restored registry value did not match its snapshot".to_owned());
+    }
+    let observed_json = observed
+        .as_ref()
+        .ok()
+        .and_then(|state| serde_json::to_value(state).ok());
+    if let Err(error) = storage.record_setting_operation(
+        transaction_id,
+        winopt_storage::SettingOperationInput {
+            setting_id,
+            original_value,
+            proposed_value,
+            applied_value: observed_json.as_ref(),
+            status: if restored {
+                "restored_verified"
+            } else {
+                "rollback_failed"
+            },
+            recorded_at_unix_ms: timestamp,
+        },
+    ) {
+        persistence_errors.push(format!("rollback outcome: {error}"));
+    }
+    let state_result = if restored {
+        storage.mark_rolled_back(transaction_id, timestamp)
+    } else {
+        storage.mark_failed(transaction_id, timestamp)
+    };
+    if let Err(error) = state_result {
+        persistence_errors.push(format!("final transaction state: {error}"));
+    }
+    if restored && persistence_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(persistence_errors.join("; "))
+    }
+}
+
+fn registry_kind(value: &RegistryData) -> Option<winopt_registry::RegistryKind> {
+    use winopt_registry::RegistryKind;
+    match value {
+        RegistryData::U32(_) => Some(RegistryKind::DWord),
+        RegistryData::U64(_) => Some(RegistryKind::QWord),
+        RegistryData::String(_) => Some(RegistryKind::String),
+        RegistryData::ExpandString(_) => Some(RegistryKind::ExpandString),
+        RegistryData::Binary(_) => Some(RegistryKind::Binary),
+        RegistryData::MultiString(_) => Some(RegistryKind::MultiString),
+        RegistryData::Other { type_code, .. } => Some(RegistryKind::Other(*type_code)),
     }
 }
 
