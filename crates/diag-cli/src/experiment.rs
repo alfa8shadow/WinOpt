@@ -51,6 +51,12 @@ struct PairedSampleContext<'a> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
+    let report = run_report(args)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+pub fn run_report(args: &[String]) -> Result<Value> {
     require_approval(args)?;
     let presentmon = required_path(args, "--presentmon")?;
     if !presentmon.is_file() {
@@ -632,8 +638,7 @@ pub fn run(args: &[String]) -> Result<()> {
         rollback,
         final_state,
     )?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    Ok(report)
 }
 
 fn capture_phase(
