@@ -19,6 +19,8 @@
 - Public documentation and Windows CI.
 - The optimizer supports paired-block bootstrap analysis with counterbalanced capture-order validation and separate confidence intervals for 1% low FPS, p95/p99 frame times and frame-time variance.
 - The CLI experiment now uses randomized, balanced A/B pairs with a configurable settle interval before each capture; candidate decisions are based on paired confidence intervals.
+- Removed the GUI direct power-plan interrupt path that bypassed transaction rollback; GUI restoration now uses the persisted, guarded transaction workflow only.
+- Use PowerShell 5.1-compatible AC-line detection through GetSystemPowerStatus for notebook-safe automatic power-plan selection.
 - Added a persistent Windows startup toggle that registers only WinOpt under the current user Run key and launches with --background.
 - Added a system-tray icon with Open and Exit actions; closing the main window hides it in the tray, while tray Exit fully terminates the application.
 - Startup registration verifies the written command, uses a WinOpt-specific ownership marker, protects conflicting Run values, and reports stale executable paths.

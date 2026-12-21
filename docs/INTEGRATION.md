@@ -24,8 +24,10 @@ The GUI can launch a PresentMon capture, inspect registry values, apply an
 explicitly approved power plan, and restore recorded power/registry operations
 through transaction safeguards. The Restore Center itself opens an existing
 database read-only and only lists pending transactions; it does not perform
-restores from that inspection view. The Optimizer page is not yet a complete
-automatic Windows-tuning engine.
+restores from that inspection view. The Optimizer page performs read-only
+candidate assessment and explicit reversible power-plan operations. Repeated
+paired experiments and the bounded automatic power-plan sweep are currently
+available through the diagnostic CLI, not as background GUI automation.
 
 On Windows, the GUI creates a system-tray icon. A left click opens the main
 window; a right click opens the bilingual **Открыть WinOpt / Open WinOpt** and

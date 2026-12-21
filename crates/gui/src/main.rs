@@ -124,10 +124,6 @@ struct WinOptApp {
     registry_status_text: Option<String>,
     profile_path: String,
     profile_status_text: Option<String>,
-    experiment_running: bool,
-    experiment_interrupt_requested: bool,
-    experiment_status_text: Option<String>,
-    experiment_original_guid: Option<String>,
     automatic_enabled: bool,
     automatic_policy: AutomaticSafetyPolicy,
     automatic_status_text: Option<String>,
@@ -270,10 +266,6 @@ impl WinOptApp {
             registry_status_text: None,
             profile_path: String::new(),
             profile_status_text: None,
-            experiment_running: false,
-            experiment_interrupt_requested: false,
-            experiment_status_text: None,
-            experiment_original_guid: None,
             automatic_enabled: false,
             automatic_policy: AutomaticSafetyPolicy::Conservative,
             automatic_status_text: None,
@@ -933,10 +925,13 @@ impl WinOptApp {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
         ui.separator();
-        ui.heading("Experiment");
+        ui.heading("Automatic candidate assessment (read-only)");
+        ui.label(
+            "This GUI section evaluates candidate eligibility only. It never applies a system change.",
+        );
         ui.checkbox(
             &mut self.automatic_enabled,
-            "Enable automatic optimization mode",
+            "Enable read-only automatic candidate assessment",
         );
         ui.horizontal(|ui| {
             ui.label("Safety:");
@@ -956,7 +951,7 @@ impl WinOptApp {
                 "Balanced",
             );
         });
-        if ui.button("Assess automatic optimization").clicked() {
+        if ui.button("Assess candidates (no system changes)").clicked() {
             let context = AdaptiveHardwareContext {
                 cpu_vendor: self.hardware.cpu.vendor.clone(),
                 logical_processors: self.hardware.cpu.logical_processors,
@@ -981,7 +976,7 @@ impl WinOptApp {
                 &[],
             );
             self.automatic_status_text = Some(format!(
-                "{} Eligible: {}; excluded: {}.",
+                "{} Eligible: {}; excluded: {}. This action is read-only. For a measured automatic power-plan sweep, use winopt-diag --automatic-run with explicit approval and a measured workload.",
                 assessment.message,
                 assessment.eligible_candidate_ids.join(", "),
                 assessment.excluded_candidate_ids.join(", ")
@@ -990,25 +985,9 @@ impl WinOptApp {
         if let Some(status) = &self.automatic_status_text {
             ui.label(status);
         }
-        ui.label("One power-plan experiment uses baseline and changed captures. Full repeated capture orchestration remains an external CLI workflow.");
-        if ui.button("Interrupt and restore").clicked() {
-            self.experiment_interrupt_requested = true;
-            let restore_status = match self.experiment_original_guid.clone() {
-                Some(original) => match set_active(&original) {
-                    Ok(()) => format!("Original power plan {original} restored."),
-                    Err(error) => format!("Power-plan restore failed: {error}"),
-                },
-                None => {
-                    "No original power plan was recorded; restore was not attempted.".to_owned()
-                }
-            };
-            self.experiment_running = false;
-            self.experiment_status_text =
-                Some(format!("Experiment interrupt requested. {restore_status}"));
-        }
-        if let Some(status) = &self.experiment_status_text {
-            ui.label(status);
-        }
+        ui.label(
+            "Measured paired experiments and automatic power-plan selection run through the diagnostic CLI. GUI restore actions above always use the saved transaction and verify the current plan before rollback.",
+        );
     }
 
     fn apply_power_plan_from_gui(&mut self) {
@@ -1035,7 +1014,6 @@ impl WinOptApp {
             self.power_error = Some("No active power plan was reported.".to_owned());
             return;
         };
-        self.experiment_original_guid = Some(original.clone());
         if original.eq_ignore_ascii_case(&target) {
             self.power_error = Some("Target plan is already active.".to_owned());
             return;
@@ -1198,7 +1176,6 @@ impl WinOptApp {
         }
         self.power_transaction_id = Some(transaction_id);
         self.power_status = get_state().ok();
-        self.experiment_running = true;
     }
 
     fn restore_power_plan_from_gui(&mut self) {

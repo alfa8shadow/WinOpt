@@ -388,12 +388,15 @@ public static class WinOptSystemPowerStatus
             return "UNKNOWN";
         }
 
-        return status.ACLineStatus switch
+        if (status.ACLineStatus == 1)
         {
-            1 => "AC",
-            0 => "BATTERY",
-            _ => "UNKNOWN"
-        };
+            return "AC";
+        }
+        if (status.ACLineStatus == 0)
+        {
+            return "BATTERY";
+        }
+        return "UNKNOWN";
     }
 }
 '@

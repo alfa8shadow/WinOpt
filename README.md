@@ -108,6 +108,9 @@ measurement input requirements, and verified dependency versions.
   installed Windows power plans only. It runs baseline/A/A plus paired A/B
   captures, restores the original plan between candidates and applies only a
   measured winner that passes the FPS, 1% low and frame-pacing guardrails.
+- The GUI Optimizer page currently performs read-only candidate assessment
+  and explicit reversible power-plan operations; the measured automatic sweep
+  is run through the diagnostic CLI rather than background GUI automation.
 
 - Native GUI and CLI are compiled and launchable.
 - One reversible Windows power-plan operation has been applied and rolled back
