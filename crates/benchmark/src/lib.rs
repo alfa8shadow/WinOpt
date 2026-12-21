@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn parses_optional_gpu_and_cpu_timing_from_presentmon_csv() {
-        let data = "TimeInSeconds,MsBetweenPresents,MsInPresentAPI,MsInGPU,MsUntilRenderComplete,MsUntilDisplayed\\n1.0,16.0,0.4,8.5,9.0,12.0\\n1.016,17.0,0.5,9.5,,13.0\\n";
+        let data = "TimeInSeconds,MsBetweenPresents,MsInPresentAPI,MsInGPU,MsUntilRenderComplete,MsUntilDisplayed\n1.0,16.0,0.4,8.5,9.0,12.0\n1.016,17.0,0.5,9.5,,13.0\n";
         let frames = parse_presentmon_metrics_csv(Cursor::new(data))
             .expect("optional timing columns should parse");
         assert_eq!(frames.len(), 2);
@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn rejects_negative_optional_presentmon_timings() {
-        let data = "TimeInSeconds,MsBetweenPresents,MsInGPU\\n1.0,16.0,-0.5\\n";
+        let data = "TimeInSeconds,MsBetweenPresents,MsInGPU\n1.0,16.0,-0.5\n";
         assert!(matches!(
             parse_presentmon_metrics_csv(Cursor::new(data)),
             Err(BenchmarkError::InvalidOptionalMetric("MsInGPU"))
