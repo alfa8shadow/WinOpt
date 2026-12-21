@@ -953,7 +953,7 @@ mod tests {
             frametime_variance_ms2: 1.0,
         };
         let baseline = [sample(100.0),sample(100.0),sample(100.0)];
-        let aa = [sample(100.0),sample(0.0),sample(100.0),sample(100.0)];
+        let aa = [sample(100.0),sample(f64::NAN),sample(100.0),sample(100.0)];
         let changed = [sample(101.0),sample(101.0),sample(101.0)];
         assert_eq!(
             evaluate_statistical_experiment(&baseline,&aa,&changed,1000,7),
