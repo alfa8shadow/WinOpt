@@ -23,8 +23,8 @@ impl ServiceRequest {
         if self.request_id == 0 {
             return Err(ProtocolError::InvalidRequestId);
         }
-        match self.command {
-            ServiceCommand::ObserveProcess { process_id } if process_id == 0 => {
+        match &self.command {
+            ServiceCommand::ObserveProcess { process_id } if *process_id == 0 => {
                 Err(ProtocolError::InvalidProcessId)
             }
             _ => Ok(()),
