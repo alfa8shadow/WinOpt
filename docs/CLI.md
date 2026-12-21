@@ -29,6 +29,14 @@ separately with `--profile-apply <file> --approved --database <file>`;
 currently only profiles with a validated power-plan GUID have an implemented
 reversible operation.
 
+## Memory inventory
+
+The `--json` diagnostics include physical total/available RAM. On Windows,
+WinOpt also asks the read-only `GetPerformanceInfo` API for commit charge,
+commit limit and system page size. If that API is unavailable, those fields
+remain `null`; swap size is not substituted for commit data. The memory
+provider never changes pagefile or compression settings.
+
 ## CPU inventory
 
 The `--json` diagnostics include a read-only CPU inventory snapshot. The

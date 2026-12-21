@@ -4,6 +4,7 @@
 
 - Persistent low-overhead CPU and memory telemetry with per-logical-processor utilization.
 - Added a read-only sysinfo CPU inventory provider for the CLI, including logical-processor frequency while leaving unavailable core/NUMA/hybrid/microcode details unknown.
+- Added read-only physical-memory and Windows commit-charge inventory; unsupported counters stay unknown and are never inferred from swap size.
 - Raised the declared Rust MSRV to 1.95 to match sysinfo 0.40.5's crate metadata.
 - GUI telemetry runs on a cancellable worker thread and reuses system counters instead of rebuilding sampler state each cycle.
 - Updated SQLite and JSON dependencies to patched releases; removed the GUI Tokio runtime dependency.

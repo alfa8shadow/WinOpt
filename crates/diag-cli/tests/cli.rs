@@ -51,6 +51,8 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
     assert_eq!(report["windows_settings_modified"], false);
     assert!(report["telemetry"]["cpu"]["usage_percent"].is_number());
     assert!(report["hardware"]["cpu"]["logical_processors"].is_number());
+    assert!(report["cpu_inventory"]["logical_processors"].is_array());
+    assert!(report["memory_inventory"]["physical_total_bytes"].is_number());
     assert!(report["gpu"].is_object());
 
     let benchmark = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))

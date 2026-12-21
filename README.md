@@ -100,7 +100,8 @@ measurement input requirements, and verified dependency versions.
 - Running process detection, optimization candidates and process-based
   PresentMon CLI capture are implemented.
 - Read-only `--json` diagnostics include CPU model/vendor and per-logical-
-  processor frequency where exposed by the OS provider.
+  processor frequency where exposed by the OS provider, plus physical RAM and
+  Windows commit charge/limit where the OS API exposes them.
 - Versioned profiles can be matched against the exact full paths of running
   executables with the read-only `--profile-detect <dir>` command; applying
   a profile remains a separate approved operation.

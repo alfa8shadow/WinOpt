@@ -17,7 +17,10 @@ sampling interval; capacity information is refreshed less often to avoid
 unnecessary storage queries. CLI JSON diagnostics also include a CPU inventory
 snapshot with each logical processor's reported frequency; physical-core
 mapping, NUMA placement, hybrid efficiency class and microcode stay explicitly
-unknown until a platform-specific provider exists. Samples are collected on a two-second cadence
+unknown until a platform-specific provider exists. The CLI memory inventory
+reports physical RAM and, when available, Windows commit charge/limit through
+GetPerformanceInfo; unavailable fields remain unknown rather than being
+estimated from pagefile size. Samples are collected on a two-second cadence
 without rebuilding sampler state or blocking the UI thread. Missed intervals are skipped rather than
 queued as catch-up work. The GPU page lists all adapters reported by Windows,
 including hybrid integrated/discrete configurations. NVML enriches matching
