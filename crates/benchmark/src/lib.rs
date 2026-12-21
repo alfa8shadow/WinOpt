@@ -216,15 +216,26 @@ impl FpsRecord {
                 .min(frame_times.len() - 1);
             frame_times[rank]
         };
-        let low_fps = |percentile: f64| 1000.0 / percentile_frame_time(percentile);
+        // A low-percentile FPS metric is the mean FPS of the slowest frames,
+        // not the reciprocal of a single percentile frame-time sample.
+        let low_fps = |fraction: f64| {
+            let tail_count = ((frame_times.len() as f64 * fraction).ceil() as usize)
+                .max(1)
+                .min(frame_times.len());
+            frame_times[frame_times.len() - tail_count..]
+                .iter()
+                .map(|frame_time| 1000.0 / frame_time)
+                .sum::<f64>()
+                / tail_count as f64
+        };
 
         Ok(Self {
             frame_count: frames.len(),
             elapsed_seconds: elapsed_ms / 1000.0,
             average_fps: frames.len() as f64 / (elapsed_ms / 1000.0),
             median_fps: 1000.0 / median_frame_time,
-            one_percent_low_fps: low_fps(0.99),
-            point_one_percent_low_fps: low_fps(0.999),
+            one_percent_low_fps: low_fps(0.01),
+            point_one_percent_low_fps: low_fps(0.001),
             p95_frametime_ms: percentile_frame_time(0.95),
             p99_frametime_ms: percentile_frame_time(0.99),
             frametime_variance_ms2: variance_ms2,
@@ -616,6 +627,34 @@ mod tests {
         assert_eq!(fps.frame_count, 2);
         assert!((fps.average_fps - (2000.0 / 30.0)).abs() < f64::EPSILON);
         assert_eq!(fps.one_percent_low_fps, 50.0);
+    }
+
+    #[test]
+    fn low_percentile_fps_averages_the_slowest_frame_tail() {
+        let mut frames = Vec::with_capacity(1_000);
+        for index in 0..990 {
+            frames.push(FrameRecord {
+                timestamp_seconds: index as f64 / 100.0,
+                frame_time_ms: 10.0,
+                dropped: false,
+            });
+        }
+        for index in 0..10 {
+            frames.push(FrameRecord {
+                timestamp_seconds: (990 + index) as f64 / 100.0,
+                frame_time_ms: 11.0 + index as f64,
+                dropped: false,
+            });
+        }
+
+        let fps = FpsRecord::from_frames(&frames).expect("measurements should summarize");
+        let expected_one_percent = (11..=20)
+            .map(|frame_time| 1000.0 / frame_time as f64)
+            .sum::<f64>()
+            / 10.0;
+        assert!((fps.one_percent_low_fps - expected_one_percent).abs() < 1e-10);
+        assert_eq!(fps.point_one_percent_low_fps, 50.0);
+        assert!(fps.one_percent_low_fps < 100.0);
     }
 
     #[test]
