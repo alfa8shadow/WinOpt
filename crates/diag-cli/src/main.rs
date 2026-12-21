@@ -1346,33 +1346,47 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
                 bail!("power plan verification failed; original plan was restored");
             }
             let applied_value = serde_json::json!(target);
-            storage.record_setting_operation(
-                &transaction_id,
-                winopt_storage::SettingOperationInput {
-                    setting_id: "power.active_scheme",
-                    original_value: &original_value,
-                    proposed_value: &proposed_value,
-                    applied_value: Some(&applied_value),
-                    status: "applied_verified",
-                    recorded_at_unix_ms: unix_ms()?,
-                },
-            )?;
+            let persistence_result = (|| -> Result<()> {
+                storage.record_setting_operation(
+                    &transaction_id,
+                    winopt_storage::SettingOperationInput {
+                        setting_id: "power.active_scheme",
+                        original_value: &original_value,
+                        proposed_value: &proposed_value,
+                        applied_value: Some(&applied_value),
+                        status: "applied_verified",
+                        recorded_at_unix_ms: unix_ms()?,
+                    },
+                )?;
 
-            let immediately_before_commit = current_active_plan()?;
-            if !immediately_before_commit.eq_ignore_ascii_case(target) {
-                rollback_power_plan(
+                let immediately_before_commit = current_active_plan()?;
+                if !immediately_before_commit.eq_ignore_ascii_case(target) {
+                    bail!(
+                        "active power plan changed before commit to {}; the concurrent change was not overwritten",
+                        immediately_before_commit
+                    );
+                }
+                storage.mark_verified(&transaction_id, unix_ms()?)?;
+                storage.commit(&transaction_id, unix_ms()?)?;
+                Ok(())
+            })();
+
+            if let Err(error) = persistence_result {
+                let rollback = rollback_power_plan(
                     &mut storage,
                     &transaction_id,
                     &original_value,
                     &proposed_value,
-                )?;
-                bail!(
-                    "active power plan changed before commit to {}; the concurrent change was not overwritten",
-                    immediately_before_commit
                 );
+                return match rollback {
+                    Ok(()) => Err(error).context(
+                        "power plan was applied but its verified commit could not be persisted; original state was restored",
+                    ),
+                    Err(rollback_error) => Err(anyhow::anyhow!(
+                        "power-plan commit failed: {error}; guarded rollback also failed: {rollback_error}"
+                    )),
+                };
             }
-            storage.mark_verified(&transaction_id, unix_ms()?)?;
-            storage.commit(&transaction_id, unix_ms()?)?;
             Ok(serde_json::json!({
                 "changed": true,
                 "transaction_id": transaction_id,
@@ -1495,14 +1509,18 @@ fn rollback_power_plan(
         .as_str()
         .context("stored proposed power plan GUID is invalid")?;
     let timestamp = unix_ms()?;
-    storage.require_rollback(transaction_id, timestamp)?;
+    let mut persistence_errors = Vec::new();
+    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
+        persistence_errors.push(format!("could not persist rollback requirement: {error}"));
+    }
 
     // Never overwrite a plan selected independently during an experiment.
-    let before_restore = current_active_plan()?;
+    let before_restore = current_active_plan()
+        .context("could not inspect active power plan before rollback")?;
     if !before_restore.eq_ignore_ascii_case(original)
         && !before_restore.eq_ignore_ascii_case(proposed)
     {
-        storage.record_setting_operation(
+        if let Err(error) = storage.record_setting_operation(
             transaction_id,
             winopt_storage::SettingOperationInput {
                 setting_id: "power.active_scheme",
@@ -1512,22 +1530,32 @@ fn rollback_power_plan(
                 status: "restore_conflict",
                 recorded_at_unix_ms: timestamp,
             },
-        )?;
-        storage.mark_failed(transaction_id, timestamp)?;
+        ) {
+            persistence_errors.push(format!("could not record restore conflict: {error}"));
+        }
+        if let Err(error) = storage.mark_failed(transaction_id, timestamp) {
+            persistence_errors.push(format!("could not mark the transaction failed: {error}"));
+        }
         bail!(
-            "active power plan changed independently to {}; refusing to overwrite it during rollback",
-            before_restore
+            "active power plan changed independently to {}; refusing to overwrite it during rollback{}",
+            before_restore,
+            if persistence_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; persistence errors: {}", persistence_errors.join("; "))
+            }
         );
     }
 
     let mut command_error = None;
     if before_restore.eq_ignore_ascii_case(proposed) {
         // Minimize the race window between checking the active scheme and writing.
-        let immediately_before_restore = current_active_plan()?;
+        let immediately_before_restore = current_active_plan()
+            .context("could not re-check active power plan immediately before rollback")?;
         if !immediately_before_restore.eq_ignore_ascii_case(original)
             && !immediately_before_restore.eq_ignore_ascii_case(proposed)
         {
-            storage.record_setting_operation(
+            if let Err(error) = storage.record_setting_operation(
                 transaction_id,
                 winopt_storage::SettingOperationInput {
                     setting_id: "power.active_scheme",
@@ -1537,11 +1565,20 @@ fn rollback_power_plan(
                     status: "restore_conflict",
                     recorded_at_unix_ms: timestamp,
                 },
-            )?;
-            storage.mark_failed(transaction_id, timestamp)?;
+            ) {
+                persistence_errors.push(format!("could not record late restore conflict: {error}"));
+            }
+            if let Err(error) = storage.mark_failed(transaction_id, timestamp) {
+                persistence_errors.push(format!("could not mark the transaction failed: {error}"));
+            }
             bail!(
-                "active power plan changed independently to {} immediately before rollback; refusing to overwrite it",
-                immediately_before_restore
+                "active power plan changed independently to {} immediately before rollback; refusing to overwrite it{}",
+                immediately_before_restore,
+                if persistence_errors.is_empty() {
+                    String::new()
+                } else {
+                    format!("; persistence errors: {}", persistence_errors.join("; "))
+                }
             );
         }
         if immediately_before_restore.eq_ignore_ascii_case(proposed) {
@@ -1559,7 +1596,7 @@ fn rollback_power_plan(
         "rollback_failed"
     };
     let applied_value = observed.clone().map(serde_json::Value::String);
-    storage.record_setting_operation(
+    if let Err(error) = storage.record_setting_operation(
         transaction_id,
         winopt_storage::SettingOperationInput {
             setting_id: "power.active_scheme",
@@ -1569,21 +1606,47 @@ fn rollback_power_plan(
             status,
             recorded_at_unix_ms: unix_ms()?,
         },
-    )?;
+    ) {
+        persistence_errors.push(format!("could not record rollback result: {error}"));
+    }
 
-    if restored {
-        storage.mark_rolled_back(transaction_id, unix_ms()?)?;
-        Ok(())
+    let state_result = if restored {
+        storage.mark_rolled_back(transaction_id, unix_ms()?)
     } else {
-        storage.mark_failed(transaction_id, unix_ms()?)?;
+        storage.mark_failed(transaction_id, unix_ms()?)
+    };
+    if let Err(error) = state_result {
+        persistence_errors.push(format!("could not persist final rollback state: {error}"));
+    }
+
+    if !restored {
         bail!(
-            "power-plan restoration failed{}; observed active plan {:?}",
+            "power-plan restoration failed{}; observed active plan {:?}{}",
             command_error
                 .map(|error| format!(": {error}"))
                 .unwrap_or_default(),
-            observed
-        )
+            observed,
+            if persistence_errors.is_empty() {
+                String::new()
+            } else {
+                format!("; persistence errors: {}", persistence_errors.join("; "))
+            }
+        );
     }
+    if !persistence_errors.is_empty() {
+        bail!(
+            "original power plan was restored and verified, but transaction history could not be fully persisted: {}",
+            persistence_errors.join("; ")
+        );
+    }
+    Ok(())
+}
+
+fn current_active_plan() -> Result<String> {
+    get_state()
+        .map_err(|error| anyhow::anyhow!("failed to inspect active Windows power plan: {error}"))?
+        .active_guid
+        .context("powercfg did not report an active power plan")
 }
 
 fn unix_ms() -> Result<u64> {
