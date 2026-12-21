@@ -1205,7 +1205,7 @@ fn profile_detect(args: &[String]) -> Result<()> {
         match load_profile(&path) {
             Ok(profile) => loaded_profiles.push(profile),
             Err(error) => rejected_profiles.push(serde_json::json!({
-                "path": path,
+                "path": path.display().to_string(),
                 "error": error.to_string(),
             })),
         }
@@ -1232,7 +1232,7 @@ fn profile_detect(args: &[String]) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({
             "read_only": true,
             "settings_modified": false,
-            "profile_directory": directory,
+            "profile_directory": directory.display().to_string(),
             "loaded_profile_count": loaded_profiles.len(),
             "rejected_profiles": rejected_profiles,
             "detected": detected,
