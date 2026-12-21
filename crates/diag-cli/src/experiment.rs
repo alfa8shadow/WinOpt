@@ -211,6 +211,27 @@ pub fn run(args: &[String]) -> Result<()> {
         unix_ms()?,
     )?;
 
+    if let Err(error) = record_power_operation(
+        &mut storage,
+        &transaction_id,
+        &original_guid,
+        &candidate_guid,
+        None,
+        "planned",
+        unix_ms()?,
+    ) {
+        let _ = storage.mark_failed(&transaction_id, unix_ms().unwrap_or(created_at));
+        mark_experiment_failed(
+            &mut storage,
+            &mut experiment,
+            "transaction_plan_persistence_failed",
+            &error.to_string(),
+        );
+        return Err(error).context(
+            "could not persist the original and proposed power plan before applying the candidate",
+        );
+    }
+
     experiment.state = "candidate_applying".to_owned();
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(&experiment)?;
