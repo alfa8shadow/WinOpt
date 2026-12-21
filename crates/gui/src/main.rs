@@ -24,8 +24,8 @@ use winopt_benchmark::{
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
 use winopt_hardware::HardwareReport;
-use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_i18n::{Language, Localizer, TextKey};
+use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
 use winopt_osinfo::OsReport;
 use winopt_power::{PowerPlanState, get_state, set_active};
