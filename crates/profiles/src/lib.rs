@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::Path,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessObservation {
@@ -32,8 +36,16 @@ pub enum ProfileKind {
     Custom,
 }
 
+pub const PROFILE_SCHEMA_VERSION: u32 = 1;
+
+fn default_profile_schema_version() -> u32 {
+    PROFILE_SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerformanceProfile {
+    #[serde(default = "default_profile_schema_version")]
+    pub schema_version: u32,
     pub id: String,
     pub name: String,
     pub kind: ProfileKind,
@@ -49,15 +61,15 @@ pub enum ProfileStoreError {
     Json(#[from] serde_json::Error),
     #[error("profile data is invalid")]
     Invalid,
+    #[error("profile schema version {0} is not supported (expected {PROFILE_SCHEMA_VERSION})")]
+    UnsupportedVersion(u32),
 }
 
 pub fn save_profile(
     path: impl AsRef<Path>,
     profile: &PerformanceProfile,
 ) -> Result<(), ProfileStoreError> {
-    if profile.id.trim().is_empty() || profile.name.trim().is_empty() {
-        return Err(ProfileStoreError::Invalid);
-    }
+    validate_profile(profile)?;
     let json = serde_json::to_vec_pretty(profile)?;
     fs::write(path, json)?;
     Ok(())
@@ -66,15 +78,58 @@ pub fn save_profile(
 pub fn load_profile(path: impl AsRef<Path>) -> Result<PerformanceProfile, ProfileStoreError> {
     let json = fs::read(path)?;
     let profile: PerformanceProfile = serde_json::from_slice(&json)?;
-    if profile.id.trim().is_empty() || profile.name.trim().is_empty() {
+    validate_profile(&profile)?;
+    Ok(profile)
+}
+
+fn validate_profile(profile: &PerformanceProfile) -> Result<(), ProfileStoreError> {
+    if profile.schema_version != PROFILE_SCHEMA_VERSION {
+        return Err(ProfileStoreError::UnsupportedVersion(profile.schema_version));
+    }
+    if profile.id.trim().is_empty()
+        || profile.name.trim().is_empty()
+        || profile.id.chars().any(char::is_control)
+        || profile.name.chars().any(char::is_control)
+    {
         return Err(ProfileStoreError::Invalid);
     }
-    Ok(profile)
+    if profile
+        .power_plan_guid
+        .as_deref()
+        .is_some_and(|guid| !is_valid_guid(guid))
+    {
+        return Err(ProfileStoreError::Invalid);
+    }
+
+    let mut executable_paths = HashSet::with_capacity(profile.executable_paths.len());
+    for path in &profile.executable_paths {
+        let trimmed = path.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_control)
+            || !executable_paths.insert(trimmed.to_ascii_lowercase())
+        {
+            return Err(ProfileStoreError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_guid(value: &str) -> bool {
+    let parts: Vec<_> = value.split('-').collect();
+    let expected_lengths = [8, 4, 4, 4, 12];
+    parts.len() == expected_lengths.len()
+        && parts
+            .iter()
+            .zip(expected_lengths)
+            .all(|(part, expected)| {
+                part.len() == expected && part.chars().all(|character| character.is_ascii_hexdigit())
+            })
 }
 
 pub fn built_in_profiles() -> Vec<PerformanceProfile> {
     vec![
         PerformanceProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
             id: "maximum-performance".to_owned(),
             name: "Maximum Performance".to_owned(),
             kind: ProfileKind::MaximumPerformance,
@@ -82,6 +137,7 @@ pub fn built_in_profiles() -> Vec<PerformanceProfile> {
             executable_paths: Vec::new(),
         },
         PerformanceProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
             id: "balanced-gaming".to_owned(),
             name: "Balanced Gaming".to_owned(),
             kind: ProfileKind::BalancedGaming,
@@ -89,6 +145,7 @@ pub fn built_in_profiles() -> Vec<PerformanceProfile> {
             executable_paths: Vec::new(),
         },
         PerformanceProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
             id: "low-latency".to_owned(),
             name: "Low Latency".to_owned(),
             kind: ProfileKind::LowLatency,
@@ -96,6 +153,7 @@ pub fn built_in_profiles() -> Vec<PerformanceProfile> {
             executable_paths: Vec::new(),
         },
         PerformanceProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
             id: "quiet".to_owned(),
             name: "Quiet / Reduced Background Activity".to_owned(),
             kind: ProfileKind::Quiet,
@@ -117,7 +175,9 @@ pub fn detect_profiles(
             profiles
                 .iter()
                 .filter(move |profile| {
-                    !profile.executable_path.is_empty()
+                    !profile.id.trim().is_empty()
+                        && !profile.executable_path.trim().is_empty()
+                        && !process.executable_path.trim().is_empty()
                         && profile
                             .executable_path
                             .eq_ignore_ascii_case(&process.executable_path)
@@ -134,6 +194,83 @@ pub fn detect_profiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporary_profile_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "winopt-profile-{}-{name}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn legacy_profile_without_schema_version_loads_as_version_one() {
+        let path = temporary_profile_path("legacy");
+        let legacy = serde_json::json!({
+            "id": "legacy-balanced",
+            "name": "Legacy Balanced",
+            "kind": "BalancedGaming",
+            "power_plan_guid": "381b4222-f694-41f0-9685-ff5bb260df2e",
+            "executable_paths": []
+        });
+        fs::write(&path, serde_json::to_vec(&legacy).expect("legacy profile serializes"))
+            .expect("legacy profile writes");
+
+        let loaded = load_profile(&path).expect("legacy profiles remain compatible");
+        let _ = fs::remove_file(&path);
+        assert_eq!(loaded.schema_version, PROFILE_SCHEMA_VERSION);
+        assert_eq!(loaded.id, "legacy-balanced");
+    }
+
+    #[test]
+    fn profile_save_and_load_preserve_the_schema_version() {
+        let path = temporary_profile_path("round-trip");
+        let profile = built_in_profiles()
+            .into_iter()
+            .find(|profile| profile.id == "balanced-gaming")
+            .expect("balanced built-in profile exists");
+        save_profile(&path, &profile).expect("valid profile saves");
+        let loaded = load_profile(&path).expect("saved profile loads");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded, profile);
+        assert_eq!(loaded.schema_version, PROFILE_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn unsupported_schema_versions_are_rejected() {
+        let path = temporary_profile_path("future-version");
+        let mut profile = built_in_profiles().remove(0);
+        profile.schema_version = PROFILE_SCHEMA_VERSION + 1;
+        fs::write(&path, serde_json::to_vec(&profile).expect("future profile serializes"))
+            .expect("future profile writes");
+
+        assert!(matches!(
+            load_profile(&path),
+            Err(ProfileStoreError::UnsupportedVersion(version))
+                if version == PROFILE_SCHEMA_VERSION + 1
+        ));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn malformed_power_guids_and_duplicate_executable_paths_are_rejected() {
+        let mut profile = built_in_profiles().remove(0);
+        profile.power_plan_guid = Some("not-a-guid".to_owned());
+        assert!(matches!(
+            validate_profile(&profile),
+            Err(ProfileStoreError::Invalid)
+        ));
+
+        profile.power_plan_guid = None;
+        profile.executable_paths = vec![
+            r"C:\Games\Example\game.exe".to_owned(),
+            r"c:\games\example\GAME.exe".to_owned(),
+        ];
+        assert!(matches!(
+            validate_profile(&profile),
+            Err(ProfileStoreError::Invalid)
+        ));
+    }
 
     #[test]
     fn built_in_profiles_are_hardware_guided_not_hardcoded_as_applied() {
