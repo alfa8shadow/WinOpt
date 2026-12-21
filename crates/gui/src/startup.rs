@@ -20,9 +20,9 @@ impl StartupStatus {
     pub fn warning(&self, russian: bool) -> Option<String> {
         if self.stale_entry {
             Some(if russian {
-                "Старая запись автозапуска указывает на другой путь. Переключите настройку, чтобы обновить путь.".to_owned()
+                "Запись автозапуска указывает на старый путь. Выключите автозапуск и включите его снова, чтобы обновить путь.".to_owned()
             } else {
-                "The saved startup entry points to an old executable path. Toggle the setting to update it.".to_owned()
+                "The saved startup entry points to an old executable path. Turn startup off, then on again to update it.".to_owned()
             })
         } else if self.conflicting_entry {
             Some(if russian {
@@ -67,8 +67,9 @@ pub fn status() -> Result<StartupStatus, String> {
         })
     } else if command_belongs_to_executable(&stored_command, executable_name) {
         Ok(StartupStatus {
+            enabled: true,
             stale_entry: true,
-            ..StartupStatus::default()
+            conflicting_entry: false,
         })
     } else {
         Ok(StartupStatus {
@@ -142,8 +143,14 @@ pub fn set_enabled(enabled: bool) -> Result<StartupStatus, String> {
             run_key
                 .delete_value(RUN_VALUE)
                 .map_err(|error| format!("could not disable WinOpt startup: {error}"))?;
-            if run_key.get_value::<String, _>(RUN_VALUE).is_ok() {
-                return Err("the WinOpt startup value still exists after removal".to_owned());
+            match run_key.get_value::<String, _>(RUN_VALUE) {
+                Ok(_) => {
+                    return Err("the WinOpt startup value still exists after removal".to_owned());
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("could not verify removal of the WinOpt startup value: {error}"));
+                }
             }
         }
     }
