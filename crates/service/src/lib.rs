@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod protocol;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationMode {
     #[default]
