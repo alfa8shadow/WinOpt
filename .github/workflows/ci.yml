@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: write
+
 on:
   push:
   pull_request:
@@ -25,3 +28,15 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: cargo audit
       - run: cargo fmt --all -- --check
+      - name: Persist resolved Cargo.lock on codex development branches
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/')
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if (-not (git status --porcelain -- Cargo.lock)) {
+            exit 0
+          }
+          git add Cargo.lock
+          git commit -m "Update Cargo.lock from Windows CI"
+          git push origin "HEAD:$env:GITHUB_REF_NAME"
