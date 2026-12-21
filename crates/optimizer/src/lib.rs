@@ -651,6 +651,19 @@ pub struct RepetitionResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairedCaptureOrder {
+    OriginalThenCandidate,
+    CandidateThenOriginal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PairedRepetitionResult {
+    pub original: RepetitionResult,
+    pub candidate: RepetitionResult,
+    pub capture_order: PairedCaptureOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExperimentDecision {
     Keep,
     Rollback,
@@ -775,6 +788,241 @@ pub fn evaluate_statistical_experiment(
         aa_noise_p99_frametime_percent: aa_noise_p99,
         sample_count_baseline: baseline.len(),
         sample_count_changed: changed.len(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairedStatisticalExperimentDecision {
+    pub decision: ExperimentDecision,
+    pub average_fps_delta: BootstrapEstimate,
+    pub low_fps_delta: BootstrapEstimate,
+    pub p95_frametime_delta: BootstrapEstimate,
+    pub p99_frametime_delta: BootstrapEstimate,
+    pub frametime_variance_delta: BootstrapEstimate,
+    pub aa_noise_average_fps_percent: f64,
+    pub aa_noise_low_fps_percent: f64,
+    pub aa_noise_p95_frametime_percent: f64,
+    pub aa_noise_p99_frametime_percent: f64,
+    pub aa_noise_frametime_variance_percent: f64,
+    pub sample_count_baseline: usize,
+    pub paired_blocks: usize,
+}
+
+const MAX_ACCEPTABLE_AA_P95_NOISE_PERCENT: f64 = 3.0;
+const MAX_ACCEPTABLE_AA_VARIANCE_NOISE_PERCENT: f64 = 10.0;
+
+pub fn evaluate_paired_statistical_experiment(
+    baseline: &[RepetitionResult],
+    aa: &[RepetitionResult],
+    pairs: &[PairedRepetitionResult],
+    resamples: usize,
+    seed: u64,
+) -> Result<PairedStatisticalExperimentDecision, AnalysisError> {
+    if baseline.len() < 3
+        || aa.len() < 4
+        || !aa.len().is_multiple_of(2)
+        || pairs.len() < 3
+    {
+        return Err(AnalysisError::InsufficientBlocks);
+    }
+    if resamples < 1000 {
+        return Err(AnalysisError::NoBootstrapResamples);
+    }
+
+    for sample in baseline.iter().chain(aa.iter()) {
+        validate_repetition(sample)?;
+    }
+    for pair in pairs {
+        validate_repetition(&pair.original)?;
+        validate_repetition(&pair.candidate)?;
+    }
+
+    let original_first = pairs
+        .iter()
+        .filter(|pair| pair.capture_order == PairedCaptureOrder::OriginalThenCandidate)
+        .count();
+    let candidate_first = pairs.len() - original_first;
+    if original_first == 0
+        || candidate_first == 0
+        || original_first.abs_diff(candidate_first) > 1
+    {
+        return Err(AnalysisError::InvalidComparison);
+    }
+
+    let aa_average: Vec<_> = aa.iter().map(|sample| sample.average_fps).collect();
+    let aa_low: Vec<_> = aa
+        .iter()
+        .map(|sample| sample.one_percent_low_fps)
+        .collect();
+    let aa_p95: Vec<_> = aa.iter().map(|sample| sample.p95_frametime_ms).collect();
+    let aa_p99: Vec<_> = aa.iter().map(|sample| sample.p99_frametime_ms).collect();
+    let aa_variance: Vec<_> = aa
+        .iter()
+        .map(|sample| sample.frametime_variance_ms2)
+        .collect();
+
+    let aa_noise_average = paired_aa_noise(&aa_average)?;
+    let aa_noise_low = paired_aa_noise(&aa_low)?;
+    let aa_noise_p95 = paired_aa_noise(&aa_p95)?;
+    let aa_noise_p99 = paired_aa_noise(&aa_p99)?;
+    let aa_noise_variance = paired_aa_noise_nonnegative(&aa_variance)?;
+
+    let deltas = pairs.iter().map(|pair| {
+        Ok([
+            percent_change(pair.original.average_fps, pair.candidate.average_fps)?,
+            percent_change(
+                pair.original.one_percent_low_fps,
+                pair.candidate.one_percent_low_fps,
+            )?,
+            percent_change(
+                pair.original.p95_frametime_ms,
+                pair.candidate.p95_frametime_ms,
+            )?,
+            percent_change(
+                pair.original.p99_frametime_ms,
+                pair.candidate.p99_frametime_ms,
+            )?,
+            nonnegative_percent_change(
+                pair.original.frametime_variance_ms2,
+                pair.candidate.frametime_variance_ms2,
+            )?,
+        ])
+    }).collect::<Result<Vec<_>, AnalysisError>>()?;
+
+    let metric_deltas = |index: usize| deltas.iter().map(|block| block[index]).collect::<Vec<_>>();
+    let average_ci = bootstrap_paired_median(&metric_deltas(0), resamples, seed)?;
+    let low_ci = bootstrap_paired_median(&metric_deltas(1), resamples, seed.wrapping_add(1))?;
+    let p95_ci = bootstrap_paired_median(&metric_deltas(2), resamples, seed.wrapping_add(2))?;
+    let p99_ci = bootstrap_paired_median(&metric_deltas(3), resamples, seed.wrapping_add(3))?;
+    let variance_ci = bootstrap_paired_median(&metric_deltas(4), resamples, seed.wrapping_add(4))?;
+
+    let aa_noise_is_acceptable = aa_noise_average <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
+        && aa_noise_low <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
+        && aa_noise_p95 <= MAX_ACCEPTABLE_AA_P95_NOISE_PERCENT
+        && aa_noise_p99 <= MAX_ACCEPTABLE_AA_P99_NOISE_PERCENT
+        && aa_noise_variance <= MAX_ACCEPTABLE_AA_VARIANCE_NOISE_PERCENT;
+
+    // Positive FPS deltas are improvements. Positive frame-time and variance
+    // deltas are regressions, so they are hard constraints on keeping a change.
+    let stable = aa_noise_is_acceptable
+        && average_ci.lower_95 > 1.0 + aa_noise_average
+        && low_ci.lower_95 > 0.5 + aa_noise_low
+        && p95_ci.upper_95 <= 2.0 + aa_noise_p95
+        && p99_ci.upper_95 <= 2.0 + aa_noise_p99
+        && variance_ci.upper_95 <= 5.0 + aa_noise_variance;
+    let harmful = average_ci.upper_95 < -2.0
+        || low_ci.upper_95 < -2.0
+        || p95_ci.lower_95 > 5.0
+        || p99_ci.lower_95 > 5.0
+        || variance_ci.lower_95 > 10.0;
+
+    let decision = if stable {
+        ExperimentDecision::Keep
+    } else if harmful {
+        ExperimentDecision::Rollback
+    } else {
+        ExperimentDecision::Inconclusive
+    };
+
+    Ok(PairedStatisticalExperimentDecision {
+        decision,
+        average_fps_delta: average_ci,
+        low_fps_delta: low_ci,
+        p95_frametime_delta: p95_ci,
+        p99_frametime_delta: p99_ci,
+        frametime_variance_delta: variance_ci,
+        aa_noise_average_fps_percent: aa_noise_average,
+        aa_noise_low_fps_percent: aa_noise_low,
+        aa_noise_p95_frametime_percent: aa_noise_p95,
+        aa_noise_p99_frametime_percent: aa_noise_p99,
+        aa_noise_frametime_variance_percent: aa_noise_variance,
+        sample_count_baseline: baseline.len(),
+        paired_blocks: pairs.len(),
+    })
+}
+
+fn validate_repetition(sample: &RepetitionResult) -> Result<(), AnalysisError> {
+    let values = [
+        sample.average_fps,
+        sample.one_percent_low_fps,
+        sample.point_one_percent_low_fps,
+        sample.p95_frametime_ms,
+        sample.p99_frametime_ms,
+        sample.frametime_variance_ms2,
+    ];
+    validate_values(&values)?;
+    if sample.average_fps <= 0.0
+        || sample.one_percent_low_fps <= 0.0
+        || sample.point_one_percent_low_fps <= 0.0
+        || sample.p95_frametime_ms <= 0.0
+        || sample.p99_frametime_ms <= 0.0
+        || sample.frametime_variance_ms2 < 0.0
+    {
+        return Err(AnalysisError::InvalidMeasurement);
+    }
+    Ok(())
+}
+
+fn nonnegative_percent_change(before: f64, after: f64) -> Result<f64, AnalysisError> {
+    if before < 0.0 || after < 0.0 || !before.is_finite() || !after.is_finite() {
+        return Err(AnalysisError::InvalidMeasurement);
+    }
+    if before == 0.0 {
+        return if after == 0.0 {
+            Ok(0.0)
+        } else {
+            Err(AnalysisError::InvalidMeasurement)
+        };
+    }
+    percent_change(before, after)
+}
+
+fn paired_aa_noise_nonnegative(values: &[f64]) -> Result<f64, AnalysisError> {
+    validate_values(values)?;
+    let (pairs, remainder) = values.as_chunks::<2>();
+    if !remainder.is_empty() || pairs.is_empty() {
+        return Err(AnalysisError::InsufficientBlocks);
+    }
+    let deltas = pairs
+        .iter()
+        .map(|[before, after]| nonnegative_percent_change(*before, *after).map(f64::abs))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(median(&deltas))
+}
+
+fn bootstrap_paired_median(
+    deltas: &[f64],
+    resamples: usize,
+    seed: u64,
+) -> Result<BootstrapEstimate, AnalysisError> {
+    if deltas.is_empty() || resamples < 1000 {
+        return Err(AnalysisError::InsufficientBlocks);
+    }
+    validate_values(deltas)?;
+    let mut state = if seed == 0 { 0x9e3779b97f4a7c15 } else { seed };
+    let mut estimates = Vec::with_capacity(resamples);
+    for _ in 0..resamples {
+        let sample: Vec<_> = (0..deltas.len())
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                deltas[(state as usize) % deltas.len()]
+            })
+            .collect();
+        estimates.push(median(&sample));
+    }
+    estimates.sort_by(f64::total_cmp);
+    let percentile = |p: f64| {
+        let index = ((estimates.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(estimates.len() - 1);
+        estimates[index]
+    };
+    Ok(BootstrapEstimate {
+        median: median(deltas),
+        lower_95: percentile(0.025),
+        upper_95: percentile(0.975),
     })
 }
 
@@ -958,6 +1206,100 @@ mod tests {
             .iter()
             .all(|candidate| candidate.id != "adaptive-power-plan-ac")
         );
+    }
+
+    fn paired_samples() -> (
+        Vec<RepetitionResult>,
+        Vec<RepetitionResult>,
+        Vec<PairedRepetitionResult>,
+    ) {
+        let sample = |average_fps, low_fps, p95, p99, variance| RepetitionResult {
+            average_fps,
+            one_percent_low_fps: low_fps,
+            point_one_percent_low_fps: low_fps * 0.85,
+            p95_frametime_ms: p95,
+            p99_frametime_ms: p99,
+            frametime_variance_ms2: variance,
+        };
+        let baseline = vec![
+            sample(100.0, 70.0, 16.0, 20.0, 1.0),
+            sample(100.0, 70.0, 16.0, 20.0, 1.0),
+            sample(100.0, 70.0, 16.0, 20.0, 1.0),
+        ];
+        let aa = vec![
+            sample(100.0, 70.0, 16.0, 20.0, 1.0),
+            sample(100.1, 70.1, 16.01, 20.01, 1.01),
+            sample(100.0, 70.0, 16.0, 20.0, 1.0),
+            sample(99.9, 69.9, 15.99, 19.99, 0.99),
+        ];
+        let candidate = sample(105.0, 71.4, 16.0, 20.0, 1.0);
+        let pairs = vec![
+            PairedRepetitionResult {
+                original: baseline[0],
+                candidate,
+                capture_order: PairedCaptureOrder::OriginalThenCandidate,
+            },
+            PairedRepetitionResult {
+                original: baseline[1],
+                candidate,
+                capture_order: PairedCaptureOrder::CandidateThenOriginal,
+            },
+            PairedRepetitionResult {
+                original: baseline[2],
+                candidate,
+                capture_order: PairedCaptureOrder::OriginalThenCandidate,
+            },
+        ];
+        (baseline, aa, pairs)
+    }
+
+    #[test]
+    fn paired_bootstrap_keeps_smoothness_metrics_as_hard_constraints() {
+        let (baseline, aa, pairs) = paired_samples();
+        let result = evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 2000, 7)
+            .expect("balanced, valid A/B blocks should be evaluated");
+
+        assert_eq!(result.decision, ExperimentDecision::Keep);
+        assert!(result.average_fps_delta.lower_95 > 1.0);
+        assert!(result.low_fps_delta.lower_95 > 0.5);
+        assert!(result.p95_frametime_delta.upper_95 <= 2.0);
+        assert!(result.p99_frametime_delta.upper_95 <= 2.0);
+        assert!(result.frametime_variance_delta.upper_95 <= 5.0);
+    }
+
+    #[test]
+    fn paired_bootstrap_rejects_a_large_p99_regression_even_with_more_average_fps() {
+        let (baseline, aa, mut pairs) = paired_samples();
+        for pair in &mut pairs {
+            pair.candidate.average_fps = 112.0;
+            pair.candidate.p99_frametime_ms = 22.0;
+        }
+        let result = evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 2000, 11)
+            .expect("valid paired data should be evaluated");
+
+        assert_eq!(result.decision, ExperimentDecision::Rollback);
+        assert!(result.p99_frametime_delta.lower_95 > 5.0);
+    }
+
+    #[test]
+    fn paired_bootstrap_refuses_unbalanced_capture_order() {
+        let (baseline, aa, mut pairs) = paired_samples();
+        pairs[1].capture_order = PairedCaptureOrder::OriginalThenCandidate;
+        assert_eq!(
+            evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 2000, 19),
+            Err(AnalysisError::InvalidComparison)
+        );
+    }
+
+    #[test]
+    fn paired_bootstrap_refuses_excessive_aa_noise() {
+        let (baseline, mut aa, pairs) = paired_samples();
+        aa[1].p99_frametime_ms = 23.0;
+        let result = evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 2000, 23)
+            .expect("finite calibration values should still produce an inconclusive decision");
+
+        assert_eq!(result.decision, ExperimentDecision::Inconclusive);
+        assert!(result.aa_noise_p99_frametime_percent > MAX_ACCEPTABLE_AA_P99_NOISE_PERCENT);
     }
 
     #[test]

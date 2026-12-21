@@ -17,3 +17,4 @@
 - Repeated baseline/A/A/candidate PresentMon workflow with per-session SQLite persistence and guarded rollback.
 - Native GUI and diagnostic CLI.
 - Public documentation and Windows CI.
+- The optimizer supports paired-block bootstrap analysis with counterbalanced capture-order validation and separate confidence intervals for 1% low FPS, p95/p99 frame times and frame-time variance.
