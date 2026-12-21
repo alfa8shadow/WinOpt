@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all -- --check
       - run: cargo check --workspace
       - name: Upload resolved Cargo.lock
         if: always()
@@ -27,7 +28,6 @@ jobs:
       - run: cargo build --workspace --release
       - run: cargo install cargo-audit --locked
       - run: cargo audit
-      - run: cargo fmt --all -- --check
       - name: Persist resolved Cargo.lock on codex development branches
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/')
         shell: pwsh
