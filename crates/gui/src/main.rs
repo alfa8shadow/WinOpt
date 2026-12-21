@@ -2477,7 +2477,7 @@ mod tests {
             .iter()
             .map(|section| localizer.text(section.text_key()))
             .collect();
-        assert_eq!(labels.len(), 12);
+        assert_eq!(labels.len(), 13);
         assert!(labels.iter().all(|label| !label.is_empty()));
     }
 }
