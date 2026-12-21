@@ -29,6 +29,14 @@ separately with `--profile-apply <file> --approved --database <file>`;
 currently only profiles with a validated power-plan GUID have an implemented
 reversible operation.
 
+## CPU inventory
+
+The `--json` diagnostics include a read-only CPU inventory snapshot. The
+portable sysinfo provider reports the model, vendor, logical-processor indices
+and per-logical-processor frequency when available. It intentionally leaves
+physical-core mapping, NUMA placement, hybrid efficiency class and microcode
+unknown; do not infer P-core/E-core placement from the processor list.
+
 ## Automatic power-plan sweep
 
 Run from an elevated PowerShell session while connected to AC power. The

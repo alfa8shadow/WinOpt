@@ -7,6 +7,7 @@ use std::{env, path::PathBuf};
 use std::process::Command;
 use sysinfo::{ProcessesToUpdate, System};
 use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat, parse_presentmon_file};
+use winopt_cpu::{CpuProbe, SysinfoCpuProbe};
 use winopt_gpu::probe as probe_gpu;
 use winopt_hardware::HardwareReport;
 use winopt_knowledge::built_in_knowledge;
@@ -58,10 +59,18 @@ fn main() -> Result<()> {
 }
 
 fn diagnostics_report() -> Result<()> {
+    let cpu_inventory = match SysinfoCpuProbe.snapshot() {
+        Ok(inventory) => serde_json::to_value(inventory)?,
+        Err(error) => serde_json::json!({
+            "status": "Unavailable",
+            "reason": error.to_string(),
+        }),
+    };
     let report = serde_json::json!({
         "read_only": true,
         "windows_settings_modified": false,
         "hardware": HardwareReport::detect(),
+        "cpu_inventory": cpu_inventory,
         "os": OsReport::detect(),
         "telemetry": sample().context("failed to sample live CPU and memory telemetry")?,
         "gpu": probe_gpu(),

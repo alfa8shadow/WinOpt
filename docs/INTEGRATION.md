@@ -8,13 +8,16 @@ Build and launch the native eframe/egui application:
 cargo run -p winopt-gui
 ```
 
-The GUI provides Dashboard, Hardware, CPU, GPU, Memory, Latency, Benchmark,
+The GUI provides Dashboard, Hardware, CPU, GPU, Memory, Storage, Latency, Benchmark,
 Optimizer, Profiles, Settings, History and Restore Center sections. CPU and
 memory readings use a persistent `sysinfo` sampler on a dedicated worker
 thread, with per-logical-processor utilization, used/available memory, and
 per-volume read/write throughput. Disk I/O rates use OS counters over the
 sampling interval; capacity information is refreshed less often to avoid
-unnecessary storage queries. Samples are collected on a two-second cadence
+unnecessary storage queries. CLI JSON diagnostics also include a CPU inventory
+snapshot with each logical processor's reported frequency; physical-core
+mapping, NUMA placement, hybrid efficiency class and microcode stay explicitly
+unknown until a platform-specific provider exists. Samples are collected on a two-second cadence
 without rebuilding sampler state or blocking the UI thread. Missed intervals are skipped rather than
 queued as catch-up work. NVIDIA metrics are shown only when the optional NVML
 probe supplies them; unsupported metrics remain unavailable rather than being
@@ -156,7 +159,7 @@ individually measured operations.
 
 ## Dependencies and release build
 
-The workspace requires Rust 1.89 or newer. The GUI uses the eframe/egui 0.31
+The workspace requires Rust 1.95 or newer. The GUI uses the eframe/egui 0.31
 series, `tray-icon 0.24.1` for the Windows tray icon and `winreg 0.56.0` for
 the current-user startup entry. The GUI no longer starts a Tokio runtime for
 telemetry; a dedicated worker thread samples the persistent system telemetry

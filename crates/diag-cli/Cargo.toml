@@ -7,6 +7,7 @@ edition = "2024"
 anyhow.workspace = true
 serde_json.workspace = true
 winopt-hardware = { path = "../hardware" }
+winopt-cpu = { path = "../cpu" }
 winopt-osinfo = { path = "../osinfo" }
 winopt-telemetry = { path = "../telemetry" }
 winopt-gpu = { path = "../gpu" }
