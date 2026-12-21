@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Live hardware, CPU, memory, OS and optional NVIDIA telemetry.
+- Persistent low-overhead CPU and memory telemetry with per-logical-processor utilization.
+- GUI telemetry runs on a cancellable worker thread and reuses system counters instead of rebuilding sampler state each cycle.
+- Updated SQLite and JSON dependencies to patched releases; removed the GUI Tokio runtime dependency.
 - PresentMon CSV/JSON parsing and external capture launcher.
 - SQLite benchmark and experiment persistence.
 - Power-plan discovery, application, verification and rollback.

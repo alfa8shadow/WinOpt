@@ -3,11 +3,15 @@ use egui_plot::{Line, Plot};
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{ProcessesToUpdate, System};
-use tokio::runtime::Runtime;
 use tracing::{error, info};
 use winopt_benchmark::{
     FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
@@ -24,7 +28,7 @@ use winopt_recovery::{RecoveryReport, detect_pending};
 use winopt_registry::{RegistryData, WindowsRegistry};
 use winopt_rollback::{SettingSnapshot, TransactionIntent};
 use winopt_storage::Storage;
-use winopt_telemetry::{TelemetrySample, sample};
+use winopt_telemetry::{TelemetrySample, TelemetrySampler};
 
 const HISTORY_LIMIT: usize = 60;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -59,7 +63,8 @@ struct ProcessRow {
 }
 
 struct WinOptApp {
-    _runtime: Runtime,
+    telemetry_thread: Option<JoinHandle<()>>,
+    telemetry_shutdown: Arc<AtomicBool>,
     receiver: Receiver<TelemetryReading>,
     localizer: Localizer,
     readings: VecDeque<TelemetryReading>,
@@ -109,56 +114,61 @@ struct WinOptApp {
 
 impl WinOptApp {
     fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_time()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                error!(%error, "failed to initialize live telemetry runtime");
-                return Err(Box::new(error));
-            }
-        };
         let (sender, receiver) = mpsc::channel();
-        let started_at = Instant::now();
-        runtime.spawn(async move {
-            let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
-            loop {
-                interval.tick().await;
-                let sampled = tokio::task::spawn_blocking(move || {
-                    let telemetry = sample().map_err(|error| error.to_string());
-                    let gpu = probe_gpu();
-                    TelemetryReading {
-                        sampled_at: SystemTime::now(),
-                        elapsed_seconds: started_at.elapsed().as_secs_f64(),
-                        telemetry,
-                        gpu,
-                    }
-                })
-                .await;
-                let reading = match sampled {
-                    Ok(reading) => reading,
+        let telemetry_shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&telemetry_shutdown);
+        let telemetry_thread = thread::Builder::new()
+            .name("winopt-telemetry".to_owned())
+            .spawn(move || {
+                let mut sampler = match TelemetrySampler::new() {
+                    Ok(sampler) => sampler,
                     Err(error) => {
-                        error!(%error, "live telemetry sampling task failed");
-                        TelemetryReading {
+                        let _ = sender.send(TelemetryReading {
                             sampled_at: SystemTime::now(),
-                            elapsed_seconds: started_at.elapsed().as_secs_f64(),
+                            elapsed_seconds: 0.0,
                             telemetry: Err(error.to_string()),
                             gpu: GpuProbeResult::Unavailable {
-                                reason: "GPU probe was not completed".to_owned(),
+                                reason: "CPU and memory telemetry could not be initialized".to_owned(),
                             },
-                        }
+                        });
+                        return;
                     }
                 };
-                if sender.send(reading).is_err() {
-                    break;
+                let started_at = Instant::now();
+                let mut next_sample = Instant::now() + SAMPLE_INTERVAL;
+                loop {
+                    // Respect the cadence even if park_timeout wakes spuriously.
+                    loop {
+                        if worker_shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let now = Instant::now();
+                        if now >= next_sample {
+                            break;
+                        }
+                        thread::park_timeout(next_sample.saturating_duration_since(now));
+                    }
+                    let reading = TelemetryReading {
+                        sampled_at: SystemTime::now(),
+                        elapsed_seconds: started_at.elapsed().as_secs_f64(),
+                        telemetry: sampler.sample().map_err(|error| error.to_string()),
+                        gpu: probe_gpu(),
+                    };
+                    if sender.send(reading).is_err() {
+                        break;
+                    }
+                    next_sample += SAMPLE_INTERVAL;
+                    let now = Instant::now();
+                    if next_sample <= now {
+                        // Skip missed samples instead of issuing a burst that could disturb gameplay.
+                        next_sample = now + SAMPLE_INTERVAL;
+                    }
                 }
-            }
-        });
+            })?;
 
         Ok(Self {
-            _runtime: runtime,
+            telemetry_thread: Some(telemetry_thread),
+            telemetry_shutdown,
             receiver,
             localizer: Localizer::new(),
             readings: VecDeque::with_capacity(HISTORY_LIMIT),
@@ -251,14 +261,16 @@ impl WinOptApp {
             columns[1].group(|ui| {
                 ui.strong(self.localizer.text(TextKey::Memory));
                 if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!(
-                        "{} MiB",
-                        sample.memory.available_bytes / (1024 * 1024)
+                    ui.heading(format!("{:.1}% used", sample.memory.usage_percent));
+                    ui.label(format!(
+                        "Used: {} / {} MiB",
+                        sample.memory.used_bytes / (1024 * 1024),
+                        sample.memory.total_bytes / (1024 * 1024)
                     ));
                     ui.label(format!(
                         "{}: {} MiB",
                         self.localizer.text(TextKey::MemoryAvailable),
-                        sample.memory.total_bytes / (1024 * 1024)
+                        sample.memory.available_bytes / (1024 * 1024)
                     ));
                 } else {
                     ui.label(self.localizer.text(TextKey::Unknown));
@@ -354,6 +366,15 @@ impl WinOptApp {
                 "Logical processors: {}",
                 sample.cpu.logical_processors
             ));
+            ui.add_space(6.0);
+            ui.label("Per-logical-processor utilization");
+            ui.columns(4, |columns| {
+                for (index, usage) in sample.cpu.per_core_usage_percent.iter().enumerate() {
+                    columns[index % 4].add(egui::ProgressBar::new(
+                        (*usage / 100.0).clamp(0.0, 1.0),
+                    ).text(format!("CPU {index:02}: {usage:.1}%")));
+                }
+            });
             self.cpu_plot(ui);
         } else {
             ui.label("No valid CPU sample is currently available.");
@@ -420,19 +441,19 @@ impl WinOptApp {
             self.localizer.text(TextKey::MemoryDescription),
         );
         if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-            let used = sample
-                .memory
-                .total_bytes
-                .saturating_sub(sample.memory.available_bytes);
             ui.label(format!(
                 "Installed: {} MiB",
                 sample.memory.total_bytes / (1024 * 1024)
             ));
             ui.label(format!(
+                "In use: {} MiB ({:.1}%)",
+                sample.memory.used_bytes / (1024 * 1024),
+                sample.memory.usage_percent
+            ));
+            ui.label(format!(
                 "Available: {} MiB",
                 sample.memory.available_bytes / (1024 * 1024)
             ));
-            ui.label(format!("In use (derived): {} MiB", used / (1024 * 1024)));
             self.memory_plot(ui);
         } else {
             ui.label("No valid memory sample is currently available.");
@@ -1924,6 +1945,16 @@ impl WinOptApp {
                         self.localizer.text(TextKey::MemoryInUse)
                     )))
                 });
+        }
+    }
+}
+
+impl Drop for WinOptApp {
+    fn drop(&mut self) {
+        self.telemetry_shutdown.store(true, Ordering::Release);
+        if let Some(worker) = self.telemetry_thread.take() {
+            worker.thread().unpark();
+            // Dropping the handle detaches the worker; the shutdown flag makes it exit promptly.
         }
     }
 }
