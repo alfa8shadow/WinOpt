@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{ProcessesToUpdate, System};
-use tracing::{error, info};
+use tracing::info;
 use winopt_benchmark::{
     FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
     parse_presentmon_file,
@@ -627,15 +627,14 @@ impl WinOptApp {
         if let Some(status) = &self.capture_status {
             ui.label(status);
         }
-        if self.capture_running {
-            if let Some(capture) = &mut self.active_capture {
-                if !capture.is_running() {
-                    self.capture_running = false;
-                    self.capture_status = Some(
-                        "Capture process completed; validate and import the output CSV.".to_owned(),
-                    );
-                }
-            }
+        if self.capture_running
+            && let Some(capture) = &mut self.active_capture
+            && !capture.is_running()
+        {
+            self.capture_running = false;
+            self.capture_status = Some(
+                "Capture process completed; validate and import the output CSV.".to_owned(),
+            );
         }
         ui.horizontal(|ui| {
             ui.label("PresentMon file:");

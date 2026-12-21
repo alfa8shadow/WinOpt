@@ -655,10 +655,10 @@ mod tests {
             fn drop(&mut self) {
                 let result =
                     RegKey::predef(winreg::enums::HKEY_CURRENT_USER).delete_subkey_all(&self.path);
-                if let Err(error) = result {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        eprintln!("failed to remove temporary test key {}: {error}", self.path);
-                    }
+                if let Err(error) = result
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("failed to remove temporary test key {}: {error}", self.path);
                 }
             }
         }
