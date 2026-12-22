@@ -260,6 +260,72 @@ pub struct PresentMonFrameMetrics {
     pub until_displayed_ms: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuBottleneck {
+    /// GPU execution time is close to or above the observed frame interval.
+    LikelyGpuBound,
+    /// GPU execution time is materially below the frame interval.
+    LikelyCpuOrSubmissionBound,
+    /// The measurements do not support a confident classification.
+    MixedOrUnclear,
+    /// Too few usable GPU timing samples were available.
+    InsufficientData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GpuBottleneckAssessment {
+    pub classification: GpuBottleneck,
+    pub usable_samples: usize,
+    pub median_gpu_to_frame_ratio: Option<f64>,
+}
+
+/// Classify a capture conservatively using paired per-frame GPU and frame time.
+/// This is diagnostic evidence, not proof: overlap, queueing and PresentMon
+/// provider differences can make CPU/GPU bottlenecks coexist.
+pub fn assess_gpu_bottleneck(frames: &[PresentMonFrameMetrics]) -> GpuBottleneckAssessment {
+    const MIN_SAMPLES: usize = 120;
+    const GPU_BOUND_RATIO: f64 = 0.90;
+    const CPU_OR_SUBMISSION_RATIO: f64 = 0.70;
+
+    let mut ratios: Vec<f64> = frames
+        .iter()
+        .filter_map(|sample| {
+            let gpu = sample.gpu_time_ms?;
+            let frame = sample.frame.frame_time_ms;
+            (gpu.is_finite() && gpu >= 0.0 && frame.is_finite() && frame > 0.0)
+                .then_some(gpu / frame)
+        })
+        .filter(|ratio| ratio.is_finite())
+        .collect();
+    if ratios.len() < MIN_SAMPLES {
+        return GpuBottleneckAssessment {
+            classification: GpuBottleneck::InsufficientData,
+            usable_samples: ratios.len(),
+            median_gpu_to_frame_ratio: None,
+        };
+    }
+
+    ratios.sort_by(f64::total_cmp);
+    let middle = ratios.len() / 2;
+    let median_ratio = if ratios.len().is_multiple_of(2) {
+        ratios[middle - 1] * 0.5 + ratios[middle] * 0.5
+    } else {
+        ratios[middle]
+    };
+    let classification = if median_ratio >= GPU_BOUND_RATIO {
+        GpuBottleneck::LikelyGpuBound
+    } else if median_ratio <= CPU_OR_SUBMISSION_RATIO {
+        GpuBottleneck::LikelyCpuOrSubmissionBound
+    } else {
+        GpuBottleneck::MixedOrUnclear
+    };
+    GpuBottleneckAssessment {
+        classification,
+        usable_samples: ratios.len(),
+        median_gpu_to_frame_ratio: Some(median_ratio),
+    }
+}
+
 impl PresentMonFrameMetrics {
     fn validate(&self) -> Result<(), BenchmarkError> {
         self.frame.validate()?;
@@ -290,7 +356,11 @@ pub fn parse_presentmon_metrics_csv(
     .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
     let frame_time_index = find_header(
         &headers,
-        &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
+        &[
+            "MsBetweenPresents",
+            "frame_time_ms",
+            "MsBetweenDisplayChange",
+        ],
     )
     .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
     let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
@@ -401,15 +471,16 @@ pub fn parse_presentmon_metrics_json(
                         "TimeInSeconds",
                     )?)?,
                     frame_time_ms: parse_number_value(required(
-                        &["MsBetweenPresents", "frame_time_ms", "MsBetweenDisplayChange"],
+                        &[
+                            "MsBetweenPresents",
+                            "frame_time_ms",
+                            "MsBetweenDisplayChange",
+                        ],
                         "MsBetweenPresents",
                     )?)?,
                     dropped,
                 },
-                present_api_ms: optional(
-                    &["MsInPresentAPI", "present_api_ms"],
-                    "MsInPresentAPI",
-                )?,
+                present_api_ms: optional(&["MsInPresentAPI", "present_api_ms"], "MsInPresentAPI")?,
                 gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms"], "MsInGPU")?,
                 until_render_complete_ms: optional(
                     &["MsUntilRenderComplete", "until_render_complete_ms"],
@@ -612,6 +683,54 @@ pub enum BenchmarkError {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn gpu_bottleneck_assessment_requires_sufficient_paired_samples() {
+        let samples = vec![PresentMonFrameMetrics {
+            frame: FrameRecord {
+                timestamp_seconds: 1.0,
+                frame_time_ms: 10.0,
+                dropped: false,
+            },
+            present_api_ms: Some(0.1),
+            gpu_time_ms: Some(9.5),
+            until_render_complete_ms: None,
+            until_displayed_ms: None,
+        }];
+        let assessment = assess_gpu_bottleneck(&samples);
+        assert_eq!(assessment.classification, GpuBottleneck::InsufficientData);
+        assert_eq!(assessment.usable_samples, 1);
+        assert_eq!(assessment.median_gpu_to_frame_ratio, None);
+    }
+
+    #[test]
+    fn gpu_bottleneck_assessment_distinguishes_gpu_and_submission_pressure() {
+        let make_samples = |gpu_time_ms| {
+            (0..120)
+                .map(|index| PresentMonFrameMetrics {
+                    frame: FrameRecord {
+                        timestamp_seconds: index as f64 / 100.0,
+                        frame_time_ms: 10.0,
+                        dropped: false,
+                    },
+                    present_api_ms: None,
+                    gpu_time_ms: Some(gpu_time_ms),
+                    until_render_complete_ms: None,
+                    until_displayed_ms: None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let gpu_bound = assess_gpu_bottleneck(&make_samples(9.5));
+        assert_eq!(gpu_bound.classification, GpuBottleneck::LikelyGpuBound);
+        assert_eq!(gpu_bound.median_gpu_to_frame_ratio, Some(0.95));
+
+        let submission_bound = assess_gpu_bottleneck(&make_samples(5.0));
+        assert_eq!(
+            submission_bound.classification,
+            GpuBottleneck::LikelyCpuOrSubmissionBound
+        );
+    }
 
     #[test]
     fn elevation_diagnostic_never_suggests_silent_elevation() {
