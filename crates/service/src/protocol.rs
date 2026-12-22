@@ -52,11 +52,23 @@ pub struct ServiceResponse {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ServiceResult {
     Ok,
-    Status { state: String },
-    Capabilities { names: Vec<String> },
-    Processes { process_ids: Vec<u32> },
-    ProcessObserved { process_id: u32, running: bool },
-    Error { code: ServiceErrorCode, message: String },
+    Status {
+        state: String,
+    },
+    Capabilities {
+        names: Vec<String>,
+    },
+    Processes {
+        process_ids: Vec<u32>,
+    },
+    ProcessObserved {
+        process_id: u32,
+        running: bool,
+    },
+    Error {
+        code: ServiceErrorCode,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,9 +105,11 @@ mod tests {
     #[test]
     fn accepts_supported_observation_requests() {
         assert!(request(ServiceCommand::GetStatus).validate().is_ok());
-        assert!(request(ServiceCommand::ObserveProcess { process_id: 42 })
-            .validate()
-            .is_ok());
+        assert!(
+            request(ServiceCommand::ObserveProcess { process_id: 42 })
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -124,8 +138,7 @@ mod tests {
     fn request_round_trips_through_json() {
         let original = request(ServiceCommand::ObserveProcess { process_id: 42 });
         let encoded = serde_json::to_string(&original).expect("request serializes");
-        let decoded: ServiceRequest =
-            serde_json::from_str(&encoded).expect("request deserializes");
+        let decoded: ServiceRequest = serde_json::from_str(&encoded).expect("request deserializes");
         assert_eq!(decoded, original);
         assert!(decoded.validate().is_ok());
     }
