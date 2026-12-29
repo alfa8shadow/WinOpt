@@ -1,3 +1,4 @@
+use super::target::GameProcess;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -26,8 +27,7 @@ const POWER_SETTING_ID: &str = "power.active_scheme";
 struct CaptureContext<'a> {
     presentmon: &'a Path,
     capture_dir: &'a Path,
-    process_name: Option<&'a str>,
-    process_id: Option<u32>,
+    target: &'a GameProcess,
     capture_seconds: u32,
     require_ac: bool,
 }
@@ -49,12 +49,12 @@ struct PairedSampleContext<'a> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let report = run_report(args)?;
+    let report = run_report(args, &mut None)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
-pub fn run_report(args: &[String]) -> Result<Value> {
+pub fn run_report(args: &[String], pinned: &mut Option<GameProcess>) -> Result<Value> {
     require_approval(args)?;
     let budget = if args.iter().any(|a| a == "--max-fps-loss") {
         option(args, "--max-fps-loss")
@@ -173,6 +173,14 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         bail!("candidate power plan is already active; no experiment was started");
     }
 
+    let target = match pinned {
+        Some(target) => {
+            target.verify()?;
+            target
+        }
+        None => pinned.insert(GameProcess::resolve(process_name.as_deref(), process_id)?),
+    };
+    let process_id = Some(target.pid);
     fs::create_dir_all(&capture_dir)
         .with_context(|| format!("failed to create {}", capture_dir.display()))?;
 
@@ -222,8 +230,7 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         require_ac: args.iter().any(|s| s == "--require-ac"),
         presentmon: &presentmon,
         capture_dir: &capture_dir,
-        process_name: process_name.as_deref(),
-        process_id,
+        target,
         capture_seconds,
     };
     let baseline = capture_phase(
@@ -307,11 +314,12 @@ pub fn run_report(args: &[String]) -> Result<Value> {
     storage.update_experiment(&experiment)?;
 
     if super::cancelled()
+        || target.verify().is_err()
         || !current_active_plan()?.eq_ignore_ascii_case(&original_guid)
         || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
     {
         storage.cancel_before_write(&transaction_id, unix_ms()?)?;
-        bail!("power source or plan changed during preparation");
+        bail!("cancelled or process, power source or plan changed during preparation");
     }
     if let Err(error) = set_active(&candidate_guid) {
         let rollback = rollback_power_plan(
@@ -492,6 +500,7 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         }
     };
     if super::cancelled()
+        || target.verify().is_err()
         || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
     {
         analysis.decision = ExperimentDecision::Inconclusive;
@@ -753,6 +762,7 @@ fn capture_paired_phase(
             }
         };
 
+        capture.target.verify()?;
         activate_and_settle_plan(storage, experiment, paired, first_guid)?;
         let first = capture_paired_sample(
             storage,
@@ -772,6 +782,7 @@ fn capture_paired_phase(
             },
         )?;
 
+        capture.target.verify()?;
         activate_and_settle_plan(storage, experiment, paired, second_guid)?;
         let second = capture_paired_sample(
             storage,
@@ -950,12 +961,8 @@ fn capture_sample(
     }
     let start = unix_ms()?;
     let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
-    if let Some(name) = context.process_name {
-        arguments.extend(["--process_name".to_owned(), name.to_owned()]);
-    }
-    if let Some(pid) = context.process_id {
-        arguments.extend(["--process_id".to_owned(), pid.to_string()]);
-    }
+    context.target.verify()?;
+    arguments.extend(["--process_id".to_owned(), context.target.pid.to_string()]);
     arguments.extend([
         "--timed".to_owned(),
         context.capture_seconds.to_string(),
@@ -976,7 +983,8 @@ fn capture_sample(
     if context.require_ac && super::detect_ac_power_status() != Some(true) {
         bail!("AC power unavailable after capture");
     }
-    let metrics = parse_trial(fs::File::open(&output)?, context.process_id)
+    context.target.verify()?;
+    let metrics = parse_trial(fs::File::open(&output)?, Some(context.target.pid))
         .context("failed to parse measured PresentMon CSV")?;
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
     if frames.len() < 1000
@@ -1022,12 +1030,9 @@ fn capture_sample(
     };
     let session = BenchmarkSession {
         session_id: format!("{experiment_id}-{phase}-{index:02}"),
-        game_name: context
-            .process_name
-            .map(str::to_owned)
-            .or_else(|| context.process_id.map(|pid| format!("PID {pid}"))),
+        game_name: Some(context.target.name.clone()),
         executable_path: None,
-        process_id: context.process_id,
+        process_id: Some(context.target.pid),
         capture_path: output.display().to_string(),
         captured_at_unix_ms: end,
         duration_seconds: Some(summary.elapsed_seconds),

@@ -1,5 +1,6 @@
 mod experiment;
 mod game;
+mod target;
 
 use anyhow::{Context, Result, bail};
 
@@ -793,6 +794,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let mut results = Vec::with_capacity(selected_candidates.len());
     let mut scores = Vec::new();
 
+    let mut pinned = None;
     for candidate in &selected_candidates {
         if cancelled() {
             bail!("selection cancelled");
@@ -837,7 +839,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             }
         }
 
-        match experiment::run_report(&experiment_args) {
+        match experiment::run_report(&experiment_args, &mut pinned) {
             Ok(report) => {
                 let decision = report
                     .get("decision")
@@ -993,6 +995,10 @@ fn automatic_run(args: &[String]) -> Result<()> {
         if cancelled() {
             bail!("selection cancelled before final apply");
         }
+        pinned
+            .as_ref()
+            .context("no verified game process")?
+            .verify()?;
         Some(power_set_report(&apply_args)?)
     } else {
         None
