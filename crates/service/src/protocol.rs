@@ -168,13 +168,18 @@ mod tests {
         let mut response = ServiceResponse {
             protocol_version: PROTOCOL_VERSION,
             request_id: request.request_id,
-            result: ServiceResult::Status { state: "ready".into() },
+            result: ServiceResult::Status {
+                state: "ready".into(),
+            },
         };
         assert_eq!(response.validate_for(&request), Ok(()));
         response.request_id += 1;
         assert_eq!(
             response.validate_for(&request),
-            Err(ProtocolError::MismatchedRequestId { expected: 7, actual: 8 })
+            Err(ProtocolError::MismatchedRequestId {
+                expected: 7,
+                actual: 8
+            })
         );
         response.request_id = request.request_id;
         response.protocol_version += 1;
@@ -192,9 +197,14 @@ mod tests {
             request_id: request.request_id,
             result: ServiceResult::Ok,
         };
-        assert_eq!(response.validate_for(&request), Err(ProtocolError::InvalidProcessId));
+        assert_eq!(
+            response.validate_for(&request),
+            Err(ProtocolError::InvalidProcessId)
+        );
         request.request_id = 0;
-        assert_eq!(response.validate_for(&request), Err(ProtocolError::InvalidRequestId));
+        assert_eq!(
+            response.validate_for(&request),
+            Err(ProtocolError::InvalidRequestId)
+        );
     }
-
 }

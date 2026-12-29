@@ -165,5 +165,4 @@ mod tests {
         );
         assert_eq!(transition.state, TransitionState::Applied);
     }
-
 }
