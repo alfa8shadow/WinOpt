@@ -96,18 +96,19 @@ fn guarded_registry(
     Ok(serde_json::to_value(observed)?)
 }
 
-/// The caller must own the writer lock and have created a fresh intent.
+/// The caller must own the writer lock and provide a fresh transaction identifier.
 pub fn apply_registry(
     db: &mut Storage,
-    id: &str,
+    intent: &winopt_rollback::TransactionIntent,
     old: &RegistryState,
     proposed: &RegistryData,
-    now: u64,
 ) -> Result<RegistryState, RestoreError> {
+    let id = intent.transaction_id.as_str();
+    let now = intent.created_at_unix_ms;
     let key = old.setting_id();
     let before = serde_json::to_value(old)?;
     let after = serde_json::to_value(proposed)?;
-    db.prepare_change(id, &key, &before, &after, now)?;
+    db.create_change(intent, &key, &before, &after)?;
     let read = || WindowsRegistry.inspect(&old.hive, &old.key, &old.value_name);
     match read() {
         Ok(current) if current.same_setting_and_value(old) => {}

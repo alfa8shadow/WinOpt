@@ -222,8 +222,17 @@ impl Storage {
     }
 
     pub fn create_intent(&mut self, intent: &TransactionIntent) -> Result<(), StorageError> {
-        validate_intent(intent)?;
         let transaction = self.connection.transaction()?;
+        Self::insert_intent(&transaction, intent)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn insert_intent(
+        transaction: &Transaction<'_>,
+        intent: &TransactionIntent,
+    ) -> Result<(), StorageError> {
+        validate_intent(intent)?;
         let intent_json = serde_json::to_string(intent)?;
         transaction.execute(
             "INSERT INTO transactions (transaction_id, intent_json, state, updated_at_unix_ms)
@@ -236,13 +245,12 @@ impl Storage {
             ],
         )?;
         record_state(
-            &transaction,
+            transaction,
             &intent.transaction_id,
             None,
             TransactionState::Intent,
             intent.created_at_unix_ms,
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -256,8 +264,44 @@ impl Storage {
         now: u64,
     ) -> Result<(), StorageError> {
         let tx = self.connection.transaction()?;
-        Self::record_snapshots_in(
+        Self::prepare_in(&tx, id, key, before, after, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Publish the complete recovery record in a single commit before any OS write.
+    /// A failed snapshot or history insert must not leave an empty pending intent.
+    pub fn create_change(
+        &mut self,
+        intent: &TransactionIntent,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        let tx = self.connection.transaction()?;
+        Self::insert_intent(&tx, intent)?;
+        Self::prepare_in(
             &tx,
+            &intent.transaction_id,
+            key,
+            before,
+            after,
+            intent.created_at_unix_ms,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn prepare_in(
+        tx: &Transaction<'_>,
+        id: &str,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        Self::record_snapshots_in(
+            tx,
             id,
             &[SettingSnapshot {
                 setting_id: key.into(),
@@ -266,7 +310,7 @@ impl Storage {
             now,
         )?;
         Self::record_setting_operation_in(
-            &tx,
+            tx,
             id,
             SettingOperationInput {
                 setting_id: key,
@@ -277,7 +321,6 @@ impl Storage {
                 recorded_at_unix_ms: now,
             },
         )?;
-        tx.commit()?;
         Ok(())
     }
     pub fn record_snapshots(
@@ -1480,6 +1523,35 @@ mod tests {
             description: "Read-only transaction lifecycle test".to_owned(),
             created_at_unix_ms: 100,
         }
+    }
+
+    #[test]
+    fn new_change_survives_as_a_complete_plan_or_not_at_all() {
+        let mut db = store();
+        let change = intent("new-plan");
+        let old = serde_json::json!(33);
+        let new = serde_json::json!(15);
+        for table in [
+            "state_history",
+            "snapshots",
+            "setting_operations",
+            "setting_operation_history",
+        ] {
+            db.connection.execute_batch(&format!("CREATE TEMP TRIGGER fail_plan BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected plan failure'); END;")).unwrap();
+            assert!(db.create_change(&change, "test", &old, &new).is_err());
+            assert!(db.get_transaction("new-plan").unwrap().is_none());
+            assert!(db.pending_transactions().unwrap().is_empty());
+            db.connection
+                .execute_batch("DROP TRIGGER fail_plan")
+                .unwrap();
+        }
+        db.create_change(&change, "test", &old, &new).unwrap();
+        let record = db.get_transaction("new-plan").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Snapshotted);
+        assert_eq!(record.snapshots[0].original_value, old);
+        assert_eq!(record.operations[0].proposed_value, new);
+        assert!(db.create_change(&change, "test", &new, &old).is_err());
+        assert_eq!(db.get_transaction("new-plan").unwrap().unwrap(), record);
     }
 
     #[test]

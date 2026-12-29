@@ -1789,22 +1789,18 @@ impl WinOptApp {
                 return;
             }
         };
-        if let Err(error) = storage.create_intent(&TransactionIntent {
+        let intent = TransactionIntent {
             transaction_id: transaction_id.clone(),
             description: format!("Set active power plan to {target}; original was {original}"),
             created_at_unix_ms: now,
-        }) {
-            self.power_error = Some(error.to_string());
-            return;
-        }
+        };
         let original_value = serde_json::json!(original);
         let proposed_value = serde_json::json!(target);
-        if let Err(error) = storage.prepare_change(
-            &transaction_id,
+        if let Err(error) = storage.create_change(
+            &intent,
             "power.active_scheme",
             &original_value,
             &proposed_value,
-            now,
         ) {
             self.power_error = Some(error.to_string());
             return;
@@ -2072,25 +2068,21 @@ impl WinOptApp {
                 return;
             }
         };
-        if let Err(error) = storage.create_intent(&TransactionIntent {
+        let intent = TransactionIntent {
             transaction_id: transaction_id.clone(),
             description: format!(
                 "Registry {}\\{}\\{}",
                 original.hive, original.key, original.value_name
             ),
             created_at_unix_ms: now,
-        }) {
-            self.registry_status_text = Some(format!("Transaction intent failed: {error}"));
-            return;
-        }
+        };
         let ru = self.localizer.language() == Language::Russian;
         self.registry_status_text = Some(
             match winopt_recovery::restore::apply_registry(
                 &mut storage,
-                &transaction_id,
+                &intent,
                 &original,
                 &proposed,
-                now,
             ) {
                 Ok(_) => {
                     self.registry_transaction_id = Some(transaction_id);

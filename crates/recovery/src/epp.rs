@@ -79,15 +79,19 @@ impl Trial<'_> {
         if !allowed() || provider.read()? != self.original {
             return Err(RestoreError::Conflict);
         }
-        db.create_intent(&winopt_rollback::TransactionIntent {
-            transaction_id: id.into(),
-            created_at_unix_ms: self.started_ms,
-            description: format!(
-                "Temporary Balanced AC processor EPP {} to {}",
-                self.original, self.proposed
-            ),
-        })?;
-        db.prepare_change(id, KEY, &old, &new, self.started_ms)?;
+        db.create_change(
+            &winopt_rollback::TransactionIntent {
+                transaction_id: id.into(),
+                created_at_unix_ms: self.started_ms,
+                description: format!(
+                    "Temporary Balanced AC processor EPP {} to {}",
+                    self.original, self.proposed
+                ),
+            },
+            KEY,
+            &old,
+            &new,
+        )?;
         let check = provider.read();
         if !matches!(check,Ok(n) if n==self.original) || !allowed() {
             db.cancel_before_write(id, now())?;
@@ -176,6 +180,77 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn history_failures_after_write_do_not_skip_or_repeat_compensation() {
+        // Force timestamp conversion to fail at each persistence boundary in turn.
+        for fail_at in 1..=4 {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut fake = Fake {
+                value: 33,
+                writes: vec![],
+                fail_first: false,
+            };
+            let t = Trial {
+                id: "trial",
+                original: 33,
+                proposed: 10,
+                started_ms: 1,
+            };
+            let clock = std::cell::Cell::new(0);
+            let result = t.execute(
+                &mut db,
+                &mut fake,
+                || true,
+                || assert!(fail_at > 2),
+                || {
+                    clock.set(clock.get() + 1);
+                    if clock.get() == fail_at { u64::MAX } else { 2 }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(fake.writes, [10, 33]);
+            let record = db.get_transaction("trial").unwrap().unwrap();
+            assert_eq!(record.snapshots[0].original_value, json!(33));
+            if fail_at <= 2 {
+                assert_eq!(record.state, TransactionState::RolledBack);
+            } else {
+                assert_eq!(db.pending_transactions().unwrap(), [record]);
+            }
+        }
+    }
+
+    #[test]
+    fn lost_approval_after_preparation_cancels_without_a_write() {
+        let mut db = Storage::open_in_memory().unwrap();
+        let mut fake = Fake {
+            value: 33,
+            writes: vec![],
+            fail_first: false,
+        };
+        let t = Trial {
+            id: "trial",
+            original: 33,
+            proposed: 10,
+            started_ms: 1,
+        };
+        let allowed = std::cell::Cell::new(true);
+        assert!(
+            t.execute(
+                &mut db,
+                &mut fake,
+                || allowed.replace(false),
+                || panic!("trial must not start"),
+                || 2
+            )
+            .is_err()
+        );
+        assert!(fake.writes.is_empty());
+        assert_eq!(
+            db.get_transaction("trial").unwrap().unwrap().state,
+            TransactionState::Cancelled
+        );
+    }
+
     #[test]
     fn rejects_invalid_data_and_preserves_a_third_value() {
         let mut fake = Fake {

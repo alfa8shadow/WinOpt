@@ -1168,21 +1168,16 @@ fn registry_set(args: &[String]) -> Result<()> {
     let transaction_id = format!("registry-{now}");
     let mut storage = Storage::open(&database)
         .with_context(|| format!("failed to open transaction database {}", database.display()))?;
-    storage.create_intent(&TransactionIntent {
+    let intent = TransactionIntent {
         transaction_id: transaction_id.clone(),
         description: format!(
             "Set {}\\{}\\{} from {:?} to {:?}",
             hive, key, value_name, original.value, proposed
         ),
         created_at_unix_ms: now,
-    })?;
-    let verified = winopt_recovery::restore::apply_registry(
-        &mut storage,
-        &transaction_id,
-        &original,
-        &proposed,
-        now,
-    )?;
+    };
+    let verified =
+        winopt_recovery::restore::apply_registry(&mut storage, &intent, &original, &proposed)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1403,19 +1398,18 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     let transaction_id = format!("power-{now}");
     let mut storage = Storage::open(&database)
         .with_context(|| format!("failed to open transaction database {}", database.display()))?;
-    storage.create_intent(&TransactionIntent {
+    let intent = TransactionIntent {
         transaction_id: transaction_id.clone(),
         description: format!("Set active power plan to {target}; original was {original}"),
         created_at_unix_ms: now,
-    })?;
+    };
     let original_value = serde_json::json!(original);
     let proposed_value = serde_json::json!(target);
-    storage.prepare_change(
-        &transaction_id,
+    storage.create_change(
+        &intent,
         "power.active_scheme",
         &original_value,
         &proposed_value,
-        now,
     )?;
 
     // Re-check immediately before the OS write, after the transaction snapshot.

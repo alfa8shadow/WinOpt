@@ -294,22 +294,19 @@ pub(super) fn run_report(
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(&experiment)?;
 
-    storage.create_intent(&TransactionIntent {
-        transaction_id: transaction_id.clone(),
-        description: format!(
-            "Measured power-plan experiment: {} ({}) -> {} ({})",
-            original_name, original_guid, candidate_name, candidate_guid
-        ),
-        created_at_unix_ms: unix_ms()?,
-    })?;
-    if let Err(error) = storage.prepare_change(
-        &transaction_id,
+    if let Err(error) = storage.create_change(
+        &TransactionIntent {
+            transaction_id: transaction_id.clone(),
+            description: format!(
+                "Measured power-plan experiment: {} ({}) -> {} ({})",
+                original_name, original_guid, candidate_name, candidate_guid
+            ),
+            created_at_unix_ms: unix_ms()?,
+        },
         POWER_SETTING_ID,
         &json!(original_guid),
         &json!(candidate_guid),
-        unix_ms()?,
     ) {
-        let _ = storage.cancel_before_write(&transaction_id, unix_ms().unwrap_or(created_at));
         mark_experiment_failed(
             &mut storage,
             &mut experiment,
