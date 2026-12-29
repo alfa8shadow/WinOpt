@@ -61,6 +61,27 @@ pub enum ProfileStoreError {
     UnsupportedVersion(u32),
 }
 
+/// Desktop exports must never replace a profile or another existing file.
+pub fn create_profile(
+    path: impl AsRef<Path>,
+    profile: &PerformanceProfile,
+) -> Result<(), ProfileStoreError> {
+    use std::io::Write;
+    let path = path.as_ref();
+    validate_profile(profile)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err(ProfileStoreError::Invalid);
+    }
+    let bytes = serde_json::to_vec_pretty(profile)?;
+    let mut file = fs::File::create_new(path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 pub fn save_profile(
     path: impl AsRef<Path>,
     profile: &PerformanceProfile,
@@ -219,6 +240,17 @@ mod tests {
 
     fn temporary_profile_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("winopt-profile-{}-{name}.json", std::process::id()))
+    }
+
+    #[test]
+    fn desktop_export_only_creates_new_json_files() {
+        let path = temporary_profile_path("create-only");
+        let profiles = built_in_profiles();
+        assert!(create_profile(path.with_extension("exe"), &profiles[0]).is_err());
+        create_profile(&path, &profiles[0]).unwrap();
+        assert!(create_profile(&path, &profiles[1]).is_err());
+        assert_eq!(load_profile(&path).unwrap(), profiles[0]);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

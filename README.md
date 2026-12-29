@@ -111,6 +111,10 @@ measurement input requirements, and verified dependency versions.
   processor frequency where exposed by the OS provider, plus physical RAM and
   Windows commit charge/limit where the OS API exposes them, and read-only
   per-interface network throughput counters.
+- Create an application profile in Profiles using a selected process or
+  an absolute executable path and an installed power plan. Desktop exports
+  only create new JSON files. Manual application is system-wide and checks
+  the reviewed contents again. See [game sessions](docs/GAME_SESSION.ru.md).
 - Versioned profiles can be matched against the exact full paths of running
   executables with the read-only `--profile-detect <dir>` command; applying
   a profile remains a separate approved operation.

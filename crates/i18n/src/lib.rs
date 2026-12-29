@@ -171,7 +171,9 @@ impl TextKey {
             Self::OptimizerDescription => {
                 "Кандидаты применяются только после явного подтверждения и резервирования исходного состояния."
             }
-            Self::ProfilesDescription => "Профили содержат явные поддерживаемые операции.",
+            Self::ProfilesDescription => {
+                "Сохраните схему питания для игры или программы. Создание профиля не меняет настройки Windows."
+            }
             Self::SettingsDescription => "Язык, режим безопасности и системные параметры WinOpt.",
             Self::HistoryDescription => {
                 "Измерения и операции только из этой сессии или сохранённой базы."
@@ -289,7 +291,9 @@ impl TextKey {
             Self::OptimizerDescription => {
                 "Candidates are applied only after explicit approval and original-state backup."
             }
-            Self::ProfilesDescription => "Profiles contain explicit supported operations.",
+            Self::ProfilesDescription => {
+                "Save a power plan for a game or application. Creating a profile leaves Windows settings unchanged."
+            }
             Self::SettingsDescription => "WinOpt language, safety and application settings.",
             Self::HistoryDescription => {
                 "Measurements and operations from this session or a saved database."

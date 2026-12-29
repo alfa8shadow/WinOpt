@@ -1,5 +1,6 @@
 mod comparison;
 mod preferences;
+mod profiles;
 #[cfg(windows)]
 mod startup;
 mod sweep;
@@ -33,7 +34,6 @@ use winopt_network::{NetworkObservation, NetworkSampler};
 use winopt_optimizer::{AdaptiveHardwareContext, AutomaticSafetyPolicy, assess_automatic};
 use winopt_osinfo::OsReport;
 use winopt_power::{PowerPlanState, get_state, set_active};
-use winopt_profiles::{built_in_profiles, load_profile, save_profile};
 use winopt_recovery::{RecoveryReport, detect_pending};
 use winopt_registry::{RegistryData, WindowsRegistry};
 use winopt_rollback::TransactionIntent;
@@ -394,8 +394,7 @@ struct WinOptApp {
     registry_database: String,
     registry_approved: bool,
     registry_status_text: Option<String>,
-    profile_path: String,
-    profile_status_text: Option<String>,
+    profile_editor: profiles::Editor,
     automatic_enabled: bool,
     automatic_policy: AutomaticSafetyPolicy,
     automatic_status_text: Option<String>,
@@ -598,8 +597,7 @@ impl WinOptApp {
             registry_database: String::new(),
             registry_approved: false,
             registry_status_text: None,
-            profile_path: String::new(),
-            profile_status_text: None,
+            profile_editor: profiles::Editor::default(),
             automatic_enabled: false,
             automatic_policy: AutomaticSafetyPolicy::Conservative,
             automatic_status_text: None,
@@ -2021,129 +2019,6 @@ impl WinOptApp {
         self.power_approved = false;
         self.power_error = restore_record(&database, &transaction_id, true).err();
         self.power_status = get_state().ok();
-    }
-
-    fn profiles(&mut self, ui: &mut egui::Ui) {
-        let russian_ui = self.localizer.language() == Language::Russian;
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Profiles),
-            self.localizer.text(TextKey::ProfilesDescription),
-        );
-        for profile in built_in_profiles() {
-            ui.label(format!(
-                "{} — {}",
-                profile.name,
-                profile
-                    .power_plan_guid
-                    .as_deref()
-                    .unwrap_or("No implemented operation")
-            ));
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Профиль JSON", "Profile JSON:"));
-            if ui.text_edit_singleline(&mut self.profile_path).changed() {
-                self.profile_approved = false;
-            }
-        });
-        if ui
-            .button(self.tr("Посмотреть профиль", "Import profile"))
-            .clicked()
-        {
-            match load_profile(&self.profile_path) {
-                Ok(profile) => {
-                    self.profile_status_text = Some(format!(
-                        "Imported {} ({}).",
-                        profile.name,
-                        profile
-                            .power_plan_guid
-                            .as_deref()
-                            .unwrap_or("no implemented operation")
-                    ));
-                }
-                Err(error) => self.profile_status_text = Some(format!("Import failed: {error}")),
-            }
-        }
-        if ui
-            .button(self.tr(
-                "Экспортировать игровой баланс",
-                "Export Balanced Gaming profile",
-            ))
-            .clicked()
-        {
-            let profile = built_in_profiles()
-                .into_iter()
-                .find(|profile| profile.id == "balanced-gaming");
-            match profile {
-                Some(profile) => match save_profile(&self.profile_path, &profile) {
-                    Ok(()) => {
-                        self.profile_status_text =
-                            Some(format!("Exported profile to {}.", self.profile_path));
-                    }
-                    Err(error) => {
-                        self.profile_status_text = Some(format!("Export failed: {error}"));
-                    }
-                },
-                None => {
-                    self.profile_status_text = Some("Balanced profile unavailable.".to_owned());
-                }
-            }
-        }
-        ui.checkbox(
-            &mut self.profile_approved,
-            if russian_ui {
-                "Разрешаю применить профиль"
-            } else {
-                "I approve profile application"
-            },
-        );
-        ui.horizontal(|ui| {
-            ui.label(self.tr("База для восстановления", "Profile transaction database:"));
-            if ui
-                .text_edit_singleline(&mut self.power_database_path)
-                .changed()
-            {
-                self.profile_approved = false;
-                self.power_approved = false;
-            }
-        });
-        if ui
-            .button(self.tr("Применить профиль", "Apply imported profile"))
-            .clicked()
-        {
-            if !std::mem::take(&mut self.profile_approved) {
-                self.profile_status_text =
-                    Some("Explicit profile approval is required.".to_owned());
-            } else {
-                match load_profile(&self.profile_path) {
-                    Ok(profile) => match profile.power_plan_guid {
-                        Some(guid) => {
-                            self.power_target_guid = guid;
-                            self.power_approved = true;
-                            self.apply_power_plan_from_gui();
-                            self.profile_status_text =
-                                Some(self.power_error.clone().unwrap_or_else(|| {
-                                    self.tr("Схема проверена.", "Power plan verified.")
-                                        .to_owned()
-                                }));
-                        }
-                        None => {
-                            self.profile_status_text = Some(format!(
-                                "Profile '{}' has no implemented reversible operation.",
-                                profile.name
-                            ));
-                        }
-                    },
-                    Err(error) => {
-                        self.profile_status_text = Some(format!("Profile apply failed: {error}"));
-                    }
-                }
-            }
-        }
-        if let Some(status) = &self.profile_status_text {
-            ui.label(status);
-        }
     }
 
     fn inspect_registry_from_gui(&mut self) {
