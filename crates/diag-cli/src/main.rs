@@ -1,5 +1,6 @@
 mod experiment;
 mod game;
+mod priority;
 mod quick;
 mod target;
 
@@ -40,7 +41,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
         args.first().map(String::as_str),
-        Some("--automatic-run" | "--experiment-run" | "--quick-check")
+        Some("--automatic-run" | "--experiment-run" | "--quick-check" | "--background-trial")
     ) {
         ctrlc::set_handler(cancel)?;
         if args.iter().any(|a| a == "--cancel-on-eof") {
@@ -57,6 +58,7 @@ fn main() -> Result<()> {
             Some(
                 "--automatic-run"
                     | "--experiment-run"
+                    | "--background-trial"
                     | "--power-set"
                     | "--power-restore"
                     | "--registry-set"
@@ -71,6 +73,7 @@ fn main() -> Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
+        Some("--background-trial") => priority::run(&args[1..]),
         Some("--quick-check") => quick::run(&args[1..]),
         Some("--benchmark") => benchmark_report(&args[1..]),
         Some("--compare-workload") => {
@@ -1584,6 +1587,8 @@ fn usage() -> &'static str {
   winopt-diag --counters             Windows DPC, paging, disk queues and per-process GPU memory
   winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
   winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
+  winopt-diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--approved]
+                                    Preview or temporarily lower a supported background job to BelowNormal
   winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
   winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)
   winopt-diag --profile-apply <file> --approved --database <file>

@@ -6,7 +6,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 pub struct GameProcess {
     pub pid: u32,
     pub name: String,
-    started: u64,
+    pub(super) started: u64,
 }
 
 impl GameProcess {
