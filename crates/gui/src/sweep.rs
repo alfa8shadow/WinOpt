@@ -1,4 +1,5 @@
 use super::*;
+mod background;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
 pub(super) struct Sweep {
@@ -6,6 +7,7 @@ pub(super) struct Sweep {
     pipe: Option<ChildStdin>,
     approved: bool,
     quick: bool,
+    background: background::Picker,
     report: Option<serde_json::Value>,
     budget: u8,
     candidates: u8,
@@ -18,6 +20,7 @@ impl Default for Sweep {
             pipe: None,
             approved: false,
             quick: false,
+            background: Default::default(),
             report: None,
             budget: 1,
             candidates: 1,
@@ -38,12 +41,20 @@ impl WinOptApp {
         {
             return;
         }
-        self.sweep.pipe.take();
+        let cancelled = self.sweep.pipe.take().is_none();
         let Some(worker) = self.sweep.worker.take() else {
             return;
         };
         let ru = self.localizer.language() == Language::Russian;
-        self.sweep.status = match worker.join() {
+        let result = worker.join();
+        if self.sweep.background.running() {
+            self.sweep.status =
+                self.sweep
+                    .background
+                    .finish(result.ok().and_then(Result::ok), cancelled, ru);
+            return;
+        }
+        self.sweep.status = match result {
             Ok(Ok(out)) if out.status.success() => {
                 match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     Ok(r) if r["status"] == "quick_check" => {
@@ -89,19 +100,13 @@ impl WinOptApp {
         };
     }
     fn launch_sweep(&mut self, pid: u32, quick: bool) -> std::io::Result<()> {
-        let exe = std::env::current_exe()?.with_file_name("winopt-diag.exe");
+        let mut cmd = runner()?;
         let db = Path::new(self.power_database_path.trim());
         let captures = if quick {
             std::path::PathBuf::from("winopt-captures")
         } else {
             db.with_extension("captures")
         };
-        let mut cmd = Command::new(exe);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
         if quick {
             cmd.arg("--quick-check");
         } else {
@@ -114,23 +119,17 @@ impl WinOptApp {
                 .arg(self.sweep.candidates.to_string())
                 .args(["--repetitions", "3"]);
         }
-        let mut child = cmd
-            .args(["--cancel-on-eof", "--presentmon"])
+        cmd.arg("--presentmon")
             .arg(self.presentmon_executable.trim())
             .arg("--capture-dir")
             .arg(captures)
             .arg("--process-id")
             .arg(pid.to_string())
-            .args(["--timed", "30"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .args(["--timed", "30"]);
+        self.sweep.start(cmd)?;
         self.sweep.quick = quick;
+        self.sweep.reset_background();
         self.sweep.report = None;
-        self.sweep.pipe = child.stdin.take();
-        self.sweep.worker = Some(thread::spawn(move || child.wait_with_output()));
-        self.sweep.status.clear();
         Ok(())
     }
     pub(super) fn sweep_controls(&mut self, ui: &mut egui::Ui) {
@@ -141,7 +140,13 @@ impl WinOptApp {
             "Game diagnostics and power"
         });
         if self.busy() {
-            if self.sweep.quick {
+            if self.sweep.background.running() {
+                ui.label(
+                    self.sweep
+                        .background
+                        .progress(ru, self.sweep.pipe.is_none()),
+                );
+            } else if self.sweep.quick {
                 ui.label(if ru {
                     "Идёт запись игры и нагрузки, 30 секунд."
                 } else {
@@ -183,6 +188,16 @@ impl WinOptApp {
         }
         if let Some(p) = process {
             ui.strong(format!("{} · PID {}", p.name, p.pid));
+            self.sweep.background_controls(
+                ui,
+                ru,
+                &p,
+                &self.benchmark_processes,
+                self.capture_running,
+            );
+            if self.busy() {
+                return;
+            }
             ui.label("PresentMon");
             ui.text_edit_singleline(&mut self.presentmon_executable);
             let can_record =
@@ -386,4 +401,29 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
             }
         }
     });
+}
+
+fn runner() -> std::io::Result<Command> {
+    let exe = std::env::current_exe()?.with_file_name("winopt-diag.exe");
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    Ok(cmd)
+}
+impl Sweep {
+    fn start(&mut self, mut cmd: Command) -> std::io::Result<()> {
+        let mut child = cmd
+            .arg("--cancel-on-eof")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        self.pipe = child.stdin.take();
+        self.worker = Some(thread::spawn(move || child.wait_with_output()));
+        self.status.clear();
+        Ok(())
+    }
 }

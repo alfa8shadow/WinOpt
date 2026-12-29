@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-const SUPPORTED: &[&str] = &["7z.exe", "7za.exe", "handbrakecli.exe", "ffmpeg.exe"];
+use winopt_optimizer::{BACKGROUND_JOBS, supports_background_trial};
 const SCRIPT: &str = include_str!("priority.ps1");
 
 struct Trial {
@@ -16,6 +16,7 @@ struct Trial {
     name: String,
     seconds: u32,
     approved: bool,
+    expected: Option<(u64, u64)>,
 }
 impl Trial {
     fn parse(args: &[String]) -> Result<Self> {
@@ -33,15 +34,26 @@ impl Trial {
         {
             bail!("select two distinct application PIDs");
         }
-        if !SUPPORTED.contains(&name.as_str()) {
-            bail!("supported background jobs: {}", SUPPORTED.join(", "));
+        if !supports_background_trial(&name) {
+            bail!("supported background jobs: {}", BACKGROUND_JOBS.join(", "));
         }
         let mut seconds = None;
         let mut approved = false;
+        let mut cancel_on_eof = false;
+        let mut expected = None;
         let mut it = flags.iter();
         while let Some(flag) = it.next() {
             match flag.as_str() {
                 "--approved" if !approved => approved = true,
+                "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
+                "--expect-starts" if expected.is_none() => {
+                    let a = it.next().context("missing game start")?.parse::<u64>()?;
+                    let b = it.next().context("missing job start")?.parse::<u64>()?;
+                    if a == 0 || b == 0 {
+                        bail!("unknown process start");
+                    }
+                    expected = Some((a, b));
+                }
                 "--seconds" if seconds.is_none() => {
                     seconds = Some(it.next().context("missing duration")?.parse::<u32>()?)
                 }
@@ -58,6 +70,7 @@ impl Trial {
             name,
             seconds,
             approved,
+            expected,
         })
     }
 }
@@ -85,6 +98,12 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let game = GameProcess::resolve(None, Some(trial.game))?;
     let job = GameProcess::resolve(Some(&trial.name), Some(trial.job))?;
+    if trial
+        .expected
+        .is_some_and(|starts| starts != (game.started, job.started))
+    {
+        bail!("process changed since selection; refresh the process list");
+    }
     let mut command = worker()?;
     // Never interpolate user input into the script. Closing stdin signals
     // cancellation, including if this process exits unexpectedly.
@@ -141,7 +160,15 @@ mod tests {
                 .unwrap()
                 .approved
         );
+        assert_eq!(
+            parse("101 102 7z.exe --cancel-on-eof --expect-starts 5 6")
+                .unwrap()
+                .expected,
+            Some((5, 6))
+        );
         for invalid in [
+            "101 102 7z.exe --expect-starts 5 0",
+            "101 102 7z.exe --expect-starts 5",
             "101 101 ffmpeg.exe",
             "101 4 7z.exe",
             "101 102 explorer.exe",

@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 use winopt_benchmark::{BlockComparison, ComparisonDesign, Condition};
 
+/// These jobs can tolerate lower CPU scheduling priority when not time-critical.
+pub const BACKGROUND_JOBS: &[&str] = &["7z.exe", "7za.exe", "handbrakecli.exe", "ffmpeg.exe"];
+pub fn supports_background_trial(name: &str) -> bool {
+    BACKGROUND_JOBS
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bottleneck {
     Cpu,

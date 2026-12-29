@@ -121,7 +121,8 @@ measurement input requirements, and verified dependency versions.
   Candidate power plans are explicit.
 - `--background-trial <game-pid> <background-pid> <background.exe>` previews a
   temporary CPU priority change for one explicitly selected encoding or archive
-  job. Only `--approved` enables the change. See [limits and recovery](docs/LATENCY.ru.md#приоритет-фоновой-задачи).
+  job. The GUI offers the same trial under Optimizer after a read-only
+  preview. The CLI requires `--approved` for changes. See [limits and recovery](docs/LATENCY.ru.md#приоритет-фоновой-задачи).
 - `--quick-check --presentmon <exe> --process-id <pid>` records one 30-second
   diagnostic capture with approximate per-second CPU and memory context for
   long frames. No power plan changes. The GUI offers this separately from

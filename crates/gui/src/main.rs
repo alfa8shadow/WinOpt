@@ -83,6 +83,7 @@ struct TelemetryReading {
 #[derive(Clone)]
 struct ProcessRow {
     pid: u32,
+    started: u64,
     name: String,
     executable: String,
 }
@@ -1130,6 +1131,7 @@ impl WinOptApp {
             .values()
             .filter_map(|process| {
                 process.exe().map(|path| ProcessRow {
+                    started: process.start_time(),
                     pid: process.pid().as_u32(),
                     name: process.name().to_string_lossy().into_owned(),
                     executable: path.display().to_string(),
@@ -1142,6 +1144,7 @@ impl WinOptApp {
                 .cmp(&right.name.to_ascii_lowercase())
                 .then(left.pid.cmp(&right.pid))
         });
+        self.sweep.reset_background();
         self.benchmark_selected_process = None;
         self.benchmark_processes = processes;
         self.capture_status = Some(format!(
@@ -1269,6 +1272,7 @@ impl WinOptApp {
                         )
                         .clicked()
                     {
+                        self.sweep.reset_background();
                         self.benchmark_selected_process = Some(index);
                     }
                 }
