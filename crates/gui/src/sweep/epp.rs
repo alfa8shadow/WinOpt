@@ -1,4 +1,4 @@
-use super::{Output, Sweep, egui, runner};
+use super::{Output, ProcessRow, Sweep, egui, runner};
 use serde_json::Value;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -6,11 +6,13 @@ struct Request {
     target: u8,
     seconds: u64,
     database: String,
+    process: Option<(u32, u64, String)>,
 }
 
 pub(super) struct Panel {
     target: u8,
     seconds: u64,
+    until_exit: bool,
     reviewed: Option<(Request, u8)>,
     pending: Option<(Request, Option<u8>)>,
 }
@@ -20,6 +22,7 @@ impl Default for Panel {
         Self {
             target: 15,
             seconds: 60,
+            until_exit: false,
             reviewed: None,
             pending: None,
         }
@@ -30,6 +33,7 @@ fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     let old = data["original_ac"].as_u64()?;
     (data["preview"] == true
+        && data["until_exit"] == serde_json::json!(request.process)
         && data["balanced_active"] == true
         && data["ac_power"] == true
         && data["seconds"] == request.seconds
@@ -48,6 +52,7 @@ fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<String> {
     if id.is_empty()
         || lines.next().is_some()
         || end["trial"] != id
+        || applied["until_exit"] != serde_json::json!(request.process)
         || applied["applied_ac"] != request.target
         || applied["seconds"] != request.seconds
         || end["restored_ac_epp"] != old
@@ -95,6 +100,8 @@ impl Panel {
                 let label = match (ru, reason.as_str()) {
                     (true, "completed") => "Проба завершена",
                     (false, "completed") => "Trial complete",
+                    (true, "process_lost") => "Процесс завершился или стал недоступен",
+                    (false, "process_lost") => "Process exited or became unavailable",
                     (true, "power_changed") => "Питание или схема изменились",
                     (false, "power_changed") => "Power source or plan changed",
                     (true, _) => "Проба остановлена",
@@ -130,7 +137,12 @@ impl Panel {
             return String::new();
         }
         let data = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
-        let blocked = if data["preview"] != true {
+        let blocked = if request.process.is_some() && data["preview"] != true {
+            (
+                "Не удалось проверить процесс или EPP. Обновите список в бенчмарке и выберите приложение заново.",
+                "Process or EPP unavailable. Refresh the Benchmark list and select the app again.",
+            )
+        } else if data["preview"] != true {
             (
                 "Не удалось прочитать EPP схемы Balanced.",
                 "Could not read the Balanced EPP setting.",
@@ -161,17 +173,31 @@ impl Panel {
 }
 
 impl Sweep {
-    pub(super) fn epp_controls(&mut self, ui: &mut egui::Ui, ru: bool, db: &str, capturing: bool) {
+    pub(super) fn epp_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        ru: bool,
+        db: &str,
+        capturing: bool,
+        selected: Option<&ProcessRow>,
+    ) {
         egui::CollapsingHeader::new(if ru {
             "Balanced · проба настроек процессора"
         } else {
             "Balanced · CPU preference trial"
         })
         .id_salt("balanced-epp")
-        .show(ui, |ui| self.epp_form(ui, ru, db, capturing));
+        .show(ui, |ui| self.epp_form(ui, ru, db, capturing, selected));
     }
 
-    fn epp_form(&mut self, ui: &mut egui::Ui, ru: bool, db: &str, capturing: bool) {
+    fn epp_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        ru: bool,
+        db: &str,
+        capturing: bool,
+        selected: Option<&ProcessRow>,
+    ) {
         ui.label(if ru{"Только от сети. Чем ниже EPP, тем сильнее приоритет производительности. Возможны рост нагрева и шума. Проба действует на всю систему."}
                 else{"AC only. Lower EPP favors performance and may increase heat and fan noise. This trial affects the whole system."});
         let target = ui.add(egui::Slider::new(&mut self.epp.target, 0..=100).text("EPP"));
@@ -182,7 +208,31 @@ impl Sweep {
                 "Seconds"
             }),
         );
+        ui.checkbox(
+            &mut self.epp.until_exit,
+            if ru {
+                "Вернуть исходный EPP при выходе из выбранного приложения"
+            } else {
+                "Restore EPP when the selected app exits"
+            },
+        );
+        let process = if self.epp.until_exit {
+            let Some(row) = selected.filter(|p| p.pid != 0 && p.started != 0) else {
+                self.epp.clear_review();
+                ui.label(if ru {
+                    "Выберите запущенную игру или программу в бенчмарке."
+                } else {
+                    "Select a running game or app in Benchmark."
+                });
+                return;
+            };
+            ui.label(format!("{} · PID {}", row.name, row.pid));
+            Some((row.pid, row.started, row.name.clone()))
+        } else {
+            None
+        };
         let request = Request {
+            process,
             target: self.epp.target,
             seconds: self.epp.seconds,
             database: db.into(),
@@ -224,6 +274,12 @@ impl Sweep {
                     .arg(request.target.to_string())
                     .arg("--seconds")
                     .arg(request.seconds.to_string());
+                if let Some((pid, start, name)) = &request.process {
+                    cmd.arg("--until-exit")
+                        .arg(pid.to_string())
+                        .arg(start.to_string())
+                        .arg(name);
+                }
                 if let Some(old) = expected {
                     cmd.arg("--expected-ac")
                         .arg(old.to_string())
@@ -252,12 +308,21 @@ mod tests {
             target: 15,
             seconds: 60,
             database: "test.db".into(),
+            process: None,
         }
     }
     #[test]
     fn requires_matching_preview_on_ac() {
         let text = r#"{"preview":true,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15}"#;
         assert_eq!(preview(&request(), text.as_bytes()), Some(33));
+        let mut guarded = request();
+        guarded.process = Some((21, 80, "game.exe".into()));
+        assert_eq!(preview(&guarded, text.as_bytes()), None);
+        let mut data: Value = serde_json::from_str(text).unwrap();
+        data["until_exit"] = serde_json::json!([21, 80, "game.exe"]);
+        assert_eq!(preview(&guarded, data.to_string().as_bytes()), Some(33));
+        data["until_exit"][1] = serde_json::json!(81);
+        assert_eq!(preview(&guarded, data.to_string().as_bytes()), None);
         for change in [
             text.replace("true", "false"),
             text.replace("60", "30"),

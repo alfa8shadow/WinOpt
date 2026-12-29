@@ -216,21 +216,22 @@ impl WinOptApp {
         if let Some(report) = &self.sweep.report {
             show_quick(ui, report, ru);
         }
+        let process = self
+            .benchmark_selected_process
+            .and_then(|i| self.benchmark_processes.get(i))
+            .cloned();
         self.sweep.epp_controls(
             ui,
             ru,
             self.power_database_path.trim(),
             self.capture_running,
+            process.as_ref(),
         );
         if self.busy() {
             self.power_approved = false;
             self.profile_approved = false;
             return;
         }
-        let process = self
-            .benchmark_selected_process
-            .and_then(|i| self.benchmark_processes.get(i))
-            .cloned();
         if ui
             .button(if ru {
                 "Выбрать процесс в бенчмарке"

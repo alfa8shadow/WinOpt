@@ -1,3 +1,4 @@
+use super::target::GameProcess;
 use super::{Storage, cancelled, detect_ac_power_status, unix_ms};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -9,6 +10,7 @@ use winopt_power::{BALANCED_GUID, active_guid, epp};
 use winopt_recovery::epp::Trial;
 
 struct Options<'a> {
+    process: Option<GameProcess>,
     proposed: u8,
     seconds: u64,
     approval: Option<(u8, &'a str)>,
@@ -24,6 +26,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let mut args = args.iter().map(String::as_str);
     let proposed = percent(args.next().context("missing target EPP")?)?;
     let (mut seconds, mut expected, mut database) = (None, None, None);
+    let mut process = None;
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
         match flag {
@@ -42,6 +45,23 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
                         .context("missing persistent database path")?,
                 )
             }
+            "--until-exit" if process.is_none() => {
+                let pid = args.next().context("missing process ID")?.parse::<u32>()?;
+                let started = args
+                    .next()
+                    .context("missing process start time")?
+                    .parse::<u64>()?;
+                let name = args.next().context("missing process name")?;
+                ensure!(
+                    pid != 0 && started != 0 && !name.trim().is_empty() && !name.starts_with("--"),
+                    "invalid process identity"
+                );
+                process = Some(GameProcess {
+                    pid,
+                    started,
+                    name: name.into(),
+                });
+            }
             "--approved" if !approved => approved = true,
             "--cancel-on-eof" if !eof => eof = true,
             _ => anyhow::bail!("unexpected or repeated argument {flag}"),
@@ -58,6 +78,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         _ => anyhow::bail!("a trial requires --approved, --expected-ac and --database together"),
     };
     Ok(Options {
+        process,
         proposed,
         seconds,
         approval,
@@ -74,15 +95,25 @@ fn allowed() -> bool {
 
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        process,
         proposed,
         seconds,
         approval,
     } = parse(args)?;
     let original = epp::read()?;
+    if let Some(target) = &process {
+        target
+            .verify()
+            .context("selected process unavailable or restarted")?;
+    }
+    let identity = process
+        .as_ref()
+        .map(|p| (p.pid, p.started, p.name.as_str()));
+    let still_running = || process.as_ref().is_none_or(|p| p.verify().is_ok());
     let Some((expected, path)) = approval else {
         println!(
             "{}",
-            json!({"preview":true,"original_ac":original,"proposed_ac":proposed,
+            json!({"preview":true,"until_exit":identity,"original_ac":original,"proposed_ac":proposed,
             "seconds":seconds,"balanced_active":balanced(),"ac_power":detect_ac_power_status(),
             "unchanged":original==proposed,"may_increase_heat":proposed<original})
         );
@@ -109,13 +140,13 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     .run(
         &mut db,
-        allowed,
+        || allowed() && still_running(),
         || {
             let start = Instant::now();
             if writeln!(
                 std::io::stdout(),
                 "{}",
-                json!({"trial":id,"applied_ac":proposed,"seconds":seconds})
+                json!({"trial":id,"until_exit":identity,"applied_ac":proposed,"seconds":seconds})
             )
             .is_err()
             {
@@ -132,6 +163,10 @@ pub fn run(args: &[String]) -> Result<()> {
                     std::thread::sleep(
                         Duration::from_millis(250).min(duration.saturating_sub(start.elapsed())),
                     );
+                }
+                if !still_running() {
+                    reason = "process_lost";
+                    return;
                 }
                 if !allowed() {
                     reason = if cancelled() {
@@ -164,6 +199,11 @@ fn preview_and_approval_are_distinct() {
         Some((33, "test.db"))
     );
     for s in [
+        "15 --until-exit 0 3 test.exe",
+        "15 --until-exit 1 0 test.exe",
+        "15 --until-exit 1 2 --approved",
+        "15 --until-exit 1 2",
+        "15 --until-exit 1 2 test.exe --until-exit 1 2 test.exe",
         "101",
         "0 --seconds 601",
         "0 --seconds 9",
@@ -175,4 +215,19 @@ fn preview_and_approval_are_distinct() {
     ] {
         assert!(parse(&args(s)).is_err());
     }
+}
+
+#[test]
+fn exit_guard_rejects_reused_pid_before_any_power_change() {
+    let current = GameProcess::resolve(None, Some(std::process::id())).unwrap();
+    let mut args = [
+        "15".into(),
+        "--until-exit".into(),
+        current.pid.to_string(),
+        current.started.to_string(),
+        current.name,
+    ];
+    parse(&args).unwrap().process.unwrap().verify().unwrap();
+    args[3] = (current.started + 1).to_string();
+    assert!(parse(&args).unwrap().process.unwrap().verify().is_err());
 }
