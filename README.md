@@ -128,6 +128,11 @@ measurement input requirements, and verified dependency versions.
 - Use `--activity 15` for a bounded local process report, `--counters` for Windows
   counters and `--link-test 127.0.0.1 5` for a loopback-only ICMP smoke test.
   Results may contain process names. Keep them private.
+- Registry writes and recovery use the same guarded implementation in the
+  desktop app and CLI. Observation timestamps remain in the audit trail but
+  do not count as changes. If a failed write left the proposed value in place,
+  recovery checks it again before restoring and reading back the snapshot.
+  An unrelated value blocks recovery. Review conflicting transactions manually.
 - A per-user file lock serializes power and registry writers. Unfinished
   operations appear in Restore Center. Verify the database and settings
   before confirming a restore. Older builds cannot read the new cancelled state.

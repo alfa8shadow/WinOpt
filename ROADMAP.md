@@ -15,6 +15,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Pin one process by PID, name and start time for complete power experiments and automatic sweeps.
 - [x] Repeat the leading power plan against a fresh baseline and require a shared gain. Restore each temporary trial before applying the confirmed plan.
 - [x] Single-capture quick check with approximate one-second core, RAM and background CPU observations for up to ten slow frames, GUI and CLI.
+- [x] Shared registry write and recovery path with timestamp-independent value checks, verified compensation and conflict tests.
 
 ## Next milestones in priority order
 

@@ -13,6 +13,8 @@ pub enum RestoreError {
     Power(#[from] winopt_power::PowerError),
     #[error(transparent)]
     Registry(#[from] winopt_registry::RegistryProbeError),
+    #[error("Registry change failed ({cause}). Recovery: {outcome}")]
+    ApplyFailed { cause: String, outcome: String },
     #[error("Invalid or already completed restore request")]
     Invalid,
     #[error("The setting changed independently. No overwrite was attempted.")]
@@ -63,19 +65,98 @@ fn restore_value(key: &str, before: &Value, proposed: &Value) -> Result<Value, R
         );
     }
     let old: RegistryState = serde_json::from_value(before.clone())?;
-    if key != format!("registry:{}:{}:{}", old.hive, old.key, old.value_name) {
+    if !key.eq_ignore_ascii_case(&old.setting_id()) {
         return Err(RestoreError::Invalid);
     }
     let applied: RegistryData = serde_json::from_value(proposed.clone())?;
-    let read = || WindowsRegistry.inspect(&old.hive, &old.key, &old.value_name);
-    if read()? != old {
-        WindowsRegistry.restore_if_unchanged(&old, &applied)?;
+    guarded_registry(
+        &old,
+        &applied,
+        || Ok(WindowsRegistry.inspect(&old.hive, &old.key, &old.value_name)?),
+        || Ok(WindowsRegistry.restore_if_unchanged(&old, &applied)?),
+    )
+}
+
+fn guarded_registry(
+    old: &RegistryState,
+    applied: &RegistryData,
+    mut read: impl FnMut() -> Result<RegistryState, RestoreError>,
+    restore: impl FnOnce() -> Result<(), RestoreError>,
+) -> Result<Value, RestoreError> {
+    let current = read()?;
+    if !current.same_setting_and_value(old) {
+        if !current.contains_value(applied) {
+            return Err(RestoreError::Conflict);
+        }
+        restore()?;
     }
     let observed = read()?;
-    if observed != old {
+    if !observed.same_setting_and_value(old) {
         return Err(RestoreError::Unverified);
     }
     Ok(serde_json::to_value(observed)?)
+}
+
+/// The caller must own the writer lock and have created a fresh intent.
+pub fn apply_registry(
+    db: &mut Storage,
+    id: &str,
+    old: &RegistryState,
+    proposed: &RegistryData,
+    now: u64,
+) -> Result<RegistryState, RestoreError> {
+    let key = old.setting_id();
+    let before = serde_json::to_value(old)?;
+    let after = serde_json::to_value(proposed)?;
+    db.prepare_change(id, &key, &before, &after, now)?;
+    let read = || WindowsRegistry.inspect(&old.hive, &old.key, &old.value_name);
+    match read() {
+        Ok(current) if current.same_setting_and_value(old) => {}
+        other => {
+            db.cancel_before_write(id, now)?;
+            other?;
+            return Err(RestoreError::Conflict);
+        }
+    }
+    let result = (|| -> Result<RegistryState, RestoreError> {
+        WindowsRegistry.set(&old.hive, &old.key, &old.value_name, proposed)?;
+        let observed = read()?;
+        if !observed.contains_value(proposed) {
+            return Err(RestoreError::Unverified);
+        }
+        db.record_setting_operation(
+            id,
+            SettingOperationInput {
+                setting_id: &key,
+                original_value: &before,
+                proposed_value: &after,
+                applied_value: Some(&serde_json::to_value(&observed)?),
+                status: "applied_verified",
+                recorded_at_unix_ms: now,
+            },
+        )?;
+        db.mark_verified(id, now)?;
+        db.commit(id, now)?;
+        Ok(observed)
+    })();
+    result.map_err(|cause| {
+        // Even a failed write may have taken effect. Journal failure cannot
+        // short-circuit the guarded readback of the in-memory snapshot.
+        let errors = db
+            .require_rollback(id, now)
+            .err()
+            .map(|e| e.to_string())
+            .into_iter()
+            .collect();
+        let outcome = match finish(db, id, &key, &before, &after, now, errors) {
+            Ok(_) => "original value verified".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        RestoreError::ApplyFailed {
+            cause: cause.to_string(),
+            outcome,
+        }
+    })
 }
 
 /// A user-selected operation must match its immutable snapshot.
@@ -197,4 +278,67 @@ fn prevents_race_and_checks_readback() {
         .unwrap(),
         "old"
     );
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use winopt_registry::RegistryKind;
+    fn state(value: u32, at: u64) -> RegistryState {
+        RegistryState {
+            hive: "HKCU".into(),
+            key: "Test".into(),
+            value_name: "Level".into(),
+            existed: true,
+            kind: Some(RegistryKind::DWord),
+            value: Some(RegistryData::U32(value)),
+            observed_at_unix_ms: at,
+        }
+    }
+    #[test]
+    fn later_observation_is_not_a_change() {
+        let old = state(1, 1);
+        let mut later = state(1, 100);
+        later.hive = "hkcu".into();
+        assert_ne!(old, later);
+        assert!(old.same_setting_and_value(&later));
+        assert!(
+            guarded_registry(
+                &old,
+                &RegistryData::U32(2),
+                || Ok(later.clone()),
+                || panic!("unnecessary write")
+            )
+            .is_ok()
+        );
+        later.kind = Some(RegistryKind::QWord);
+        assert!(!old.same_setting_and_value(&later));
+        assert!(!later.contains_value(&RegistryData::U32(1)));
+    }
+    #[test]
+    fn verifies_restore_and_preserves_independent_changes() {
+        let old = state(1, 1);
+        let proposed = RegistryData::U32(2);
+        let mut reads = [state(2, 2), state(1, 3)].into_iter();
+        let mut wrote = false;
+        guarded_registry(
+            &old,
+            &proposed,
+            || Ok(reads.next().unwrap()),
+            || {
+                wrote = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(wrote);
+        assert!(matches!(
+            guarded_registry(&old, &proposed, || Ok(state(3, 4)), || panic!("conflict")),
+            Err(RestoreError::Conflict)
+        ));
+        assert!(matches!(
+            guarded_registry(&old, &proposed, || Ok(state(2, 5)), || Ok(())),
+            Err(RestoreError::Unverified)
+        ));
+    }
 }

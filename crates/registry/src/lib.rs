@@ -63,6 +63,26 @@ pub struct RegistryState {
     pub observed_at_unix_ms: u64,
 }
 
+impl RegistryState {
+    /// Observation time is audit metadata. Names are case-insensitive, data is not.
+    pub fn same_setting_and_value(&self, other: &Self) -> bool {
+        self.hive.eq_ignore_ascii_case(&other.hive)
+            && self.key.eq_ignore_ascii_case(&other.key)
+            && self.value_name.eq_ignore_ascii_case(&other.value_name)
+            && self.existed == other.existed
+            && self.kind == other.kind
+            && self.value == other.value
+    }
+    pub fn contains_value(&self, data: &RegistryData) -> bool {
+        self.existed
+            && self.value.as_ref() == Some(data)
+            && kind_for_data(data).is_ok_and(|kind| self.kind.as_ref() == Some(&kind))
+    }
+    pub fn setting_id(&self) -> String {
+        format!("registry:{}:{}:{}", self.hive, self.key, self.value_name)
+    }
+}
+
 impl WindowsRegistry {
     pub fn delete_state_value(
         &self,

@@ -1144,84 +1144,13 @@ fn registry_set(args: &[String]) -> Result<()> {
         ),
         created_at_unix_ms: now,
     })?;
-    let original_json = serde_json::to_value(&original)?;
-    let proposed_json = serde_json::to_value(&proposed)?;
-    storage.prepare_change(
+    let verified = winopt_recovery::restore::apply_registry(
+        &mut storage,
         &transaction_id,
-        &format!("registry:{hive}:{key}:{value_name}"),
-        &original_json,
-        &proposed_json,
+        &original,
+        &proposed,
         now,
     )?;
-
-    if registry.inspect(hive, key, value_name)? != original {
-        storage.cancel_before_write(&transaction_id, now)?;
-        bail!("registry changed independently before write. No change made");
-    }
-    if let Err(error) = registry.set(hive, key, value_name, &proposed) {
-        storage.require_rollback(&transaction_id, unix_ms()?)?;
-        storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
-                original_value: &original_json,
-                proposed_value: &proposed_json,
-                applied_value: None,
-                status: "apply_failed",
-                recorded_at_unix_ms: unix_ms()?,
-            },
-        )?;
-        storage.mark_failed(&transaction_id, unix_ms()?)?;
-        bail!("registry apply failed: {error}");
-    }
-    let result = (|| -> Result<_> {
-        let verified = registry.inspect(hive, key, value_name)?;
-        if !verified.existed
-            || verified.kind != registry_kind(&proposed)
-            || verified.value.as_ref() != Some(&proposed)
-        {
-            bail!("registry verification mismatch");
-        }
-        let verified_json = serde_json::to_value(&verified)?;
-        storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
-                original_value: &original_json,
-                proposed_value: &proposed_json,
-                applied_value: Some(&verified_json),
-                status: "applied_verified",
-                recorded_at_unix_ms: unix_ms()?,
-            },
-        )?;
-        storage.mark_verified(&transaction_id, unix_ms()?)?;
-        storage.commit(&transaction_id, unix_ms()?)?;
-        Ok(verified)
-    })();
-    let verified = match result {
-        Ok(v) => v,
-        Err(error) => {
-            let rollback = (|| -> Result<()> {
-                let current = registry.inspect(hive, key, value_name)?;
-                if current != original {
-                    registry.restore_if_unchanged(&original, &proposed)?;
-                }
-                if registry.inspect(hive, key, value_name)? != original {
-                    bail!("restore verification mismatch");
-                }
-                Ok(())
-            })();
-            storage
-                .require_rollback(&transaction_id, now)
-                .with_context(|| format!("apply error: {error}; restore: {rollback:?}"))?;
-            if let Err(failure) = rollback {
-                storage.mark_failed(&transaction_id, now)?;
-                bail!("apply error: {error}; restore: {failure}");
-            }
-            storage.mark_rolled_back(&transaction_id, now)?;
-            bail!("registry change failed: {error}; original state verified");
-        }
-    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1283,19 +1212,6 @@ fn parse_registry_data(kind: &str, value: &str) -> Result<RegistryData, Registry
         _ => Err(RegistryProbeError::Unsupported(format!(
             "unsupported registry kind: {kind}"
         ))),
-    }
-}
-
-fn registry_kind(value: &RegistryData) -> Option<winopt_registry::RegistryKind> {
-    use winopt_registry::RegistryKind;
-    match value {
-        RegistryData::U32(_) => Some(RegistryKind::DWord),
-        RegistryData::U64(_) => Some(RegistryKind::QWord),
-        RegistryData::String(_) => Some(RegistryKind::String),
-        RegistryData::ExpandString(_) => Some(RegistryKind::ExpandString),
-        RegistryData::Binary(_) => Some(RegistryKind::Binary),
-        RegistryData::MultiString(_) => Some(RegistryKind::MultiString),
-        RegistryData::Other { type_code, .. } => Some(RegistryKind::Other(*type_code)),
     }
 }
 
@@ -1550,17 +1466,8 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
             }))
         }
         Err(error) => {
-            storage.record_setting_operation(
-                &transaction_id,
-                winopt_storage::SettingOperationInput {
-                    setting_id: "power.active_scheme",
-                    original_value: &original_value,
-                    proposed_value: &proposed_value,
-                    applied_value: None,
-                    status: "apply_failed",
-                    recorded_at_unix_ms: unix_ms()?,
-                },
-            )?;
+            // A failed command may still have switched plans. Never let a
+            // logging error prevent compensation using the saved original.
             rollback_power_plan(
                 &mut storage,
                 &transaction_id,
