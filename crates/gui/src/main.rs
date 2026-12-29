@@ -90,6 +90,9 @@ struct WinOptApp {
     telemetry_shutdown: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     hidden: bool,
+    dark: bool,
+    expert: bool,
+    live: bool,
     receiver: Receiver<TelemetryReading>,
     localizer: Localizer,
     readings: VecDeque<TelemetryReading>,
@@ -254,6 +257,9 @@ impl WinOptApp {
         let _ = (start_in_background, egui_context);
 
         Ok(Self {
+            dark: true,
+            expert: false,
+            live: true,
             telemetry_thread: Some(telemetry_thread),
             telemetry_shutdown,
             paused,
@@ -360,9 +366,9 @@ impl WinOptApp {
             columns[1].group(|ui| {
                 ui.strong(self.localizer.text(TextKey::Memory));
                 if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!("{:.1}% used", sample.memory.usage_percent));
+                    ui.heading(format!("{:.1}%", sample.memory.usage_percent));
                     ui.label(format!(
-                        "Used: {} / {} MiB",
+                        "{} / {} MiB",
                         sample.memory.used_bytes / (1024 * 1024),
                         sample.memory.total_bytes / (1024 * 1024)
                     ));
@@ -690,14 +696,91 @@ impl WinOptApp {
         }
     }
 
-    fn latency(&self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Latency),
-            self.localizer.text(TextKey::LatencyDescription),
-        );
-        ui.label("No latency probe or measured latency samples are currently connected.");
-        ui.label("No latency value or chart is fabricated.");
+    fn latency(&mut self, ui: &mut egui::Ui) {
+        let ru = self.localizer.language() == Language::Russian;
+        ui.heading(if ru {
+            "Плавность и задержки"
+        } else {
+            "Frame pacing and latency"
+        });
+        ui.label(if ru{"Загрузите запись одной игры и одной сцены. Время до показа отсчитывается от Present и не включает весь путь от нажатия кнопки."}else{"Load a single game and scene. Present-to-display covers only part of input latency."});
+        if ui
+            .button(if ru {
+                "Открыть бенчмарк →"
+            } else {
+                "Open benchmark →"
+            })
+            .clicked()
+        {
+            self.selected_section = Section::Benchmark;
+        }
+        let Some(t) = &self.timings else {
+            return;
+        };
+        let m = &t.pacing;
+        if let Some(limit) = m.threshold_ms {
+            ui.separator();
+            ui.heading(if ru {
+                format!("{} эпизодов · {} длинных кадров", m.episodes, m.long_frames)
+            } else {
+                format!("{} episodes · {} long frames", m.episodes, m.long_frames)
+            });
+            ui.label(if ru {
+                format!("Порог {limit:.2} мс · Кадров от 50 мс — {}", m.over_50_ms)
+            } else {
+                format!(
+                    "Threshold {limit:.2} ms · Frames ≥ 50 ms — {}",
+                    m.over_50_ms
+                )
+            });
+        } else {
+            ui.label(if ru {
+                "Для анализа нужно 120 кадров."
+            } else {
+                "At least 120 frames required."
+            });
+        }
+        use winopt_benchmark::GpuBottleneck::*;
+        let (r, e) = match t.gpu_assessment.classification {
+            LikelyGpuBound => (
+                "Время GPU близко к длительности кадра. Сравните ту же сцену с меньшим качеством теней.",
+                "GPU time approaches the frame interval. Compare the same scene with reduced shadows.",
+            ),
+            LikelyCpuOrSubmissionBound => (
+                "Проверьте ограничитель FPS, загрузку отдельных ядер и фоновые задачи.",
+                "Check frame caps, individual CPU cores and background work.",
+            ),
+            MixedOrUnclear => (
+                "Нет однозначного ограничения по GPU.",
+                "GPU evidence is mixed.",
+            ),
+            InsufficientData => (
+                "Недостаточно данных о времени GPU.",
+                "Insufficient GPU timing data.",
+            ),
+        };
+        ui.label(if ru { r } else { e });
+        self.frametime_plot(ui);
+        if !m.worst.is_empty() {
+            egui::Grid::new("spikes").striped(true).show(ui, |ui| {
+                for h in if ru {
+                    ["Время, с", "Кадр, мс", "GPU, мс", "До показа, мс"]
+                } else {
+                    ["Time, s", "Frame, ms", "GPU, ms", "Display, ms"]
+                } {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for spike in &m.worst {
+                    ui.label(format!("{:.3}", spike.timestamp_seconds));
+                    ui.label(format!("{:.2}", spike.frametime_ms));
+                    for value in [spike.gpu_ms, spike.display_ms] {
+                        ui.label(value.map_or_else(|| "—".into(), |v| format!("{v:.2}")));
+                    }
+                    ui.end_row();
+                }
+            });
+        }
     }
 
     fn refresh_benchmark_processes(&mut self) {
@@ -2012,47 +2095,43 @@ impl WinOptApp {
             }
         });
         ui.separator();
-        ui.label("Mode: LIVE — CONTROLLED");
-        ui.label("Telemetry refresh: every 2 seconds (application display only).");
-        ui.label("Power-plan changes require explicit approval and a transaction database.");
-        ui.label("The first reversible writer is powercfg-based; destructive service and driver controls are not enabled.");
-        ui.separator();
-        ui.heading("Registry setting");
-        ui.horizontal(|ui| {
-            ui.label("Hive:");
-            ui.text_edit_singleline(&mut self.registry_hive);
-            ui.label("Key:");
-            ui.text_edit_singleline(&mut self.registry_key);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Value:");
-            ui.text_edit_singleline(&mut self.registry_value_name);
-            ui.label("Type:");
-            ui.text_edit_singleline(&mut self.registry_kind);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Proposed:");
-            ui.text_edit_singleline(&mut self.registry_value);
-            ui.label("Database:");
-            ui.text_edit_singleline(&mut self.registry_database);
-        });
-        ui.checkbox(
-            &mut self.registry_approved,
-            "I approve this Registry operation",
-        );
-        if ui.button("Inspect Registry value").clicked() {
-            self.inspect_registry_from_gui();
+        if self.expert {
+            ui.heading("Registry setting");
+            ui.horizontal(|ui| {
+                ui.label("Hive:");
+                ui.text_edit_singleline(&mut self.registry_hive);
+                ui.label("Key:");
+                ui.text_edit_singleline(&mut self.registry_key);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Value:");
+                ui.text_edit_singleline(&mut self.registry_value_name);
+                ui.label("Type:");
+                ui.text_edit_singleline(&mut self.registry_kind);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Proposed:");
+                ui.text_edit_singleline(&mut self.registry_value);
+                ui.label("Database:");
+                ui.text_edit_singleline(&mut self.registry_database);
+            });
+            ui.checkbox(
+                &mut self.registry_approved,
+                "I approve this Registry operation",
+            );
+            if ui.button("Inspect Registry value").clicked() {
+                self.inspect_registry_from_gui();
+            }
+            if ui.button("Apply approved Registry value").clicked() {
+                self.apply_registry_from_gui();
+            }
+            if ui.button("Rollback last Registry transaction").clicked() {
+                self.rollback_registry_from_gui();
+            }
+            if let Some(status) = &self.registry_status_text {
+                ui.label(status);
+            }
         }
-        if ui.button("Apply approved Registry value").clicked() {
-            self.apply_registry_from_gui();
-        }
-        if ui.button("Rollback last Registry transaction").clicked() {
-            self.rollback_registry_from_gui();
-        }
-        if let Some(status) = &self.registry_status_text {
-            ui.label(status);
-        }
-
         #[cfg(windows)]
         {
             ui.separator();
@@ -2333,7 +2412,8 @@ impl eframe::App for WinOptApp {
             }
         }
 
-        let pause = self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false));
+        let pause =
+            !self.live || self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.paused.swap(pause, Ordering::AcqRel) != pause
             && let Some(worker) = &self.telemetry_thread
         {
@@ -2342,58 +2422,114 @@ impl eframe::App for WinOptApp {
         }
         // Keep polling the native tray, but skip charts, layout and probes when hidden.
         context.request_repaint_after(Duration::from_secs(1));
-        if pause {
+        if self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false)) {
             return;
         }
-        context.set_visuals(egui::Visuals {
-            dark_mode: true,
-            panel_fill: egui::Color32::from_rgb(15, 18, 24),
-            window_fill: egui::Color32::from_rgb(20, 24, 32),
-            faint_bg_color: egui::Color32::from_rgb(26, 31, 40),
-            extreme_bg_color: egui::Color32::from_rgb(10, 12, 16),
-            window_stroke: egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 55, 68)),
-            ..egui::Visuals::dark()
-        });
+        let ru = self.localizer.language() == Language::Russian;
+        let mut visuals = if self.dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        let accent = egui::Color32::from_rgb(255, 87, 42);
+        let ink = if self.dark {
+            egui::Color32::from_rgb(243, 241, 234)
+        } else {
+            egui::Color32::from_rgb(27, 25, 24)
+        };
+        let paper = if self.dark {
+            egui::Color32::from_rgb(22, 22, 23)
+        } else {
+            egui::Color32::from_rgb(247, 245, 238)
+        };
+        visuals.panel_fill = paper;
+        visuals.override_text_color = Some(ink);
+        visuals.selection.bg_fill = if self.dark {
+            egui::Color32::from_rgb(126, 46, 24)
+        } else {
+            egui::Color32::from_rgb(255, 192, 163)
+        };
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, accent);
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(2_f32, accent);
+        context.set_visuals(visuals);
         context.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            style.spacing.window_margin = egui::Margin::same(12);
-            style.spacing.button_padding = egui::vec2(10.0, 7.0);
+            style.spacing.item_spacing = egui::vec2(10., 10.);
+            style.spacing.button_padding = egui::vec2(10., 7.);
+            style.spacing.interact_size.y = 30.;
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(23.));
         });
-
         egui::TopBottomPanel::top("safety-status").show(context, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("WINOPT");
-                ui.add_space(4.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.colored_label(
-                    egui::Color32::LIGHT_GREEN,
-                    self.localizer.text(TextKey::LiveControlled),
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("WINOPT").size(21.).strong());
+                ui.colored_label(accent, "◼");
+                ui.toggle_value(
+                    &mut self.live,
+                    if ru {
+                        "Мониторинг"
+                    } else {
+                        "Monitoring"
+                    },
                 );
-                ui.separator();
-                ui.label(self.localizer.text(TextKey::NoWindowsChanges));
-            });
-        });
-
-        egui::SidePanel::left("navigation")
-            .resizable(false)
-            .exact_width(210.0)
-            .show(context, |ui| {
-                ui.heading(self.localizer.text(TextKey::Sections));
-                ui.separator();
-                for section in Section::ALL {
-                    if ui
-                        .selectable_label(
-                            self.selected_section == section,
-                            self.localizer.text(section.text_key()),
-                        )
-                        .clicked()
-                    {
-                        self.selected_section = section;
-                    }
+                ui.toggle_value(&mut self.expert, if ru { "Эксперт" } else { "Expert" });
+                if ui
+                    .button(match (ru, self.dark) {
+                        (true, true) => "Светлая тема",
+                        (true, false) => "Тёмная тема",
+                        (false, true) => "Light theme",
+                        _ => "Dark theme",
+                    })
+                    .clicked()
+                {
+                    self.dark = !self.dark;
+                }
+                if ui.button(if ru { "EN" } else { "RU" }).clicked() {
+                    let _ = self.localizer.set_language(if ru {
+                        Language::English
+                    } else {
+                        Language::Russian
+                    });
                 }
             });
-
+        });
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(199.)
+            .show(context, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (i, section) in Section::ALL.into_iter().enumerate() {
+                        if !self.expert
+                            && matches!(
+                                section,
+                                Section::Cpu
+                                    | Section::Memory
+                                    | Section::Gpu
+                                    | Section::Storage
+                                    | Section::History
+                            )
+                        {
+                            continue;
+                        }
+                        let active = self.selected_section == section;
+                        let label = self.localizer.text(section.text_key());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{:02}", i + 1))
+                                    .monospace()
+                                    .color(if active {
+                                        accent
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    }),
+                            );
+                            if ui.selectable_label(active, label).clicked() {
+                                self.selected_section = section;
+                            }
+                        });
+                    }
+                });
+            });
         egui::CentralPanel::default().show(context, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
                 Section::Dashboard => self.dashboard(ui),

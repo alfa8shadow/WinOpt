@@ -11,7 +11,7 @@ use winopt_benchmark::{
 };
 use winopt_optimizer::{
     ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
-    evaluate_paired_statistical_experiment,
+    evaluate_with_fps_budget,
 };
 use winopt_power::{get_state, set_active};
 use winopt_rollback::{SettingSnapshot, TransactionIntent};
@@ -58,6 +58,16 @@ pub fn run(args: &[String]) -> Result<()> {
 
 pub fn run_report(args: &[String]) -> Result<Value> {
     require_approval(args)?;
+    let budget = if args.iter().any(|a| a == "--max-fps-loss") {
+        option(args, "--max-fps-loss")
+            .context("missing --max-fps-loss")?
+            .parse::<f64>()?
+    } else {
+        1.0
+    };
+    if !(0.0..=10.0).contains(&budget) {
+        bail!("--max-fps-loss must be 0..10");
+    }
     let presentmon = required_path(args, "--presentmon")?;
     if !presentmon.is_file() {
         bail!(
@@ -466,12 +476,13 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         }
     };
 
-    let analysis = match evaluate_paired_statistical_experiment(
+    let analysis = match evaluate_with_fps_budget(
         &baseline,
         &aa,
         &paired,
         BOOTSTRAP_RESAMPLES,
         created_at,
+        budget,
     ) {
         Ok(result) => result,
         Err(error) => {

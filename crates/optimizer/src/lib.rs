@@ -796,6 +796,8 @@ pub fn evaluate_statistical_experiment(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedStatisticalExperimentDecision {
     #[serde(default)]
+    pub allowed_fps_loss_percent: f64,
+    #[serde(default)]
     pub display_p95_delta: Option<BootstrapEstimate>,
     #[serde(default)]
     pub display_aa_noise_percent: Option<f64>,
@@ -827,6 +829,20 @@ pub fn evaluate_paired_statistical_experiment(
     resamples: usize,
     seed: u64,
 ) -> Result<PairedStatisticalExperimentDecision, AnalysisError> {
+    evaluate_with_fps_budget(baseline, aa, pairs, resamples, seed, 1.0)
+}
+
+pub fn evaluate_with_fps_budget(
+    baseline: &[RepetitionResult],
+    aa: &[RepetitionResult],
+    pairs: &[PairedRepetitionResult],
+    resamples: usize,
+    seed: u64,
+    max_fps_loss: f64,
+) -> Result<PairedStatisticalExperimentDecision, AnalysisError> {
+    if !(0.0..=10.0).contains(&max_fps_loss) {
+        return Err(AnalysisError::InvalidMeasurement);
+    }
     if baseline.len() < 3 || aa.len() < 4 || !aa.len().is_multiple_of(2) || pairs.len() < 3 {
         return Err(AnalysisError::InsufficientBlocks);
     }
@@ -953,9 +969,14 @@ pub fn evaluate_paired_statistical_experiment(
     let fps_gain =
         average_ci.lower_95 > 1.0 + aa_noise_average && low_ci.lower_95 > 0.5 + aa_noise_low;
     let smoother = p99_ci.upper_95 < -3.0 - aa_noise_p99 || p95_ci.upper_95 < -3.0 - aa_noise_p95;
+    let allowed_fps_loss_percent = if display_gain {
+        max_fps_loss
+    } else {
+        max_fps_loss.min(1.)
+    };
     let stable = aa_noise_is_acceptable
         && (fps_gain || smoother || display_gain)
-        && average_ci.lower_95 >= -1.0
+        && average_ci.lower_95 >= -allowed_fps_loss_percent
         && low_ci.lower_95 >= -1.0
         && extreme_ci.lower_95 >= -5.0
         && display_aa_noise_percent.is_none_or(|n| n <= 5.0)
@@ -984,6 +1005,7 @@ pub fn evaluate_paired_statistical_experiment(
     };
 
     Ok(PairedStatisticalExperimentDecision {
+        allowed_fps_loss_percent,
         display_p95_delta,
         display_aa_noise_percent,
         extreme_low_delta: Some(extreme_ci),
@@ -1335,6 +1357,17 @@ mod tests {
             p.candidate.display_p95_ms = Some(17.0);
         }
         assert_eq!(decide(&pairs).unwrap().decision, ExperimentDecision::Keep);
+        for p in &mut pairs {
+            p.candidate.average_fps = 94.;
+        }
+        assert_ne!(decide(&pairs).unwrap().decision, ExperimentDecision::Keep);
+        assert_eq!(
+            evaluate_with_fps_budget(&baseline, &aa, &pairs, 2000, 7, 7.)
+                .unwrap()
+                .decision,
+            ExperimentDecision::Keep
+        );
+        assert!(evaluate_with_fps_budget(&baseline, &aa, &pairs, 2000, 7, 11.).is_err());
         pairs[0].candidate.display_p95_ms = None;
         assert!(decide(&pairs).is_err());
     }

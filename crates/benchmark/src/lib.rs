@@ -679,6 +679,8 @@ pub struct TimingDistribution {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct TimingReport {
+    pub pacing: pacing::Pacing,
+    pub gpu_assessment: GpuBottleneckAssessment,
     pub frames: usize,
     pub dropped: usize,
     pub present_to_display: Option<TimingDistribution>,
@@ -708,6 +710,8 @@ impl TimingReport {
             })
         };
         Self {
+            pacing: pacing::Pacing::analyze(metrics),
+            gpu_assessment: assess_gpu_bottleneck(metrics),
             frames: metrics.len(),
             dropped: metrics.iter().filter(|m| m.frame.dropped).count(),
             present_to_display: distribution(|m| {
@@ -1024,3 +1028,5 @@ mod tests {
         );
     }
 }
+
+pub mod pacing;

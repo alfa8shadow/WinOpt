@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, path::PathBuf};
 use sysinfo::{ProcessesToUpdate, System};
-use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat, parse_presentmon_file};
+use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat};
 use winopt_cpu::{CpuProbe, SysinfoCpuProbe};
 use winopt_gpu::probe as probe_gpu;
 use winopt_hardware::HardwareReport;
@@ -171,9 +171,11 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
 
     let mut capture = PresentMonCapture::start(&executable, &output, &capture_args)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let status = capture
-        .wait()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let status = match option_text(args, "--timed") {
+        Some(v) => capture.wait_timed(v.parse()?),
+        None => capture.wait(),
+    }
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     if !status.success() {
         bail!(
             "PresentMon capture exited unsuccessfully ({}): {}",
@@ -187,12 +189,13 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
             output.display()
         );
     }
-    let frames = parse_presentmon_file(&output, PresentMonFormat::Csv).with_context(|| {
-        format!(
-            "failed to parse real PresentMon CSV at {}",
-            output.display()
-        )
-    })?;
+    let (frames, timings) = winopt_benchmark::read_timings(&output, PresentMonFormat::Csv)
+        .with_context(|| {
+            format!(
+                "failed to parse real PresentMon CSV at {}",
+                output.display()
+            )
+        })?;
     let summary = FpsRecord::from_frames(&frames)?;
     let session_database = option_value(args, "--session-db");
     let session_id = option_text(args, "--session-id");
@@ -202,7 +205,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
         let validity = serde_json::json!({
             "valid": true,
             "frame_count": frames.len(),
-            "source": "PresentMon",
+            "source": "PresentMon","timings":timings,
         });
         let active_power_plan = get_state().ok().and_then(|state| state.active_guid);
         let mut storage = Storage::open(database)?;
@@ -242,7 +245,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "capture_status": "completed",
+            "capture_status": "completed","timings":timings,
             "presentmon_executable": capture.executable(),
             "output": capture.output(),
             "raw_frame_count": frames.len(),
@@ -541,6 +544,13 @@ fn automatic_candidate_score(
         .and_then(|v| v.get("upper_95"))
         .and_then(|v| v.as_f64());
     let display = display_upper.unwrap_or_default();
+    let budget = statistics
+        .get("allowed_fps_loss_percent")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    if !(0.0..=10.0).contains(&budget) || (budget > 1.0 && display >= -2.0) {
+        return None;
+    }
     let benefit = average_fps_lower_95 + one_percent_low_lower_95
         - p95_frametime_upper_95
         - p99_frametime_upper_95
@@ -555,7 +565,7 @@ fn automatic_candidate_score(
         frametime_variance_upper_95,
     ];
     if values.iter().any(|value| !value.is_finite())
-        || average_fps_lower_95 < -1.0
+        || average_fps_lower_95 < -budget
         || one_percent_low_lower_95 < -1.0
         || display > 2.0
         || !(average_fps_lower_95 > 1.0 && one_percent_low_lower_95 > 0.5
@@ -734,7 +744,12 @@ fn automatic_run(args: &[String]) -> Result<()> {
         } else if let Some(pid) = &process_id {
             experiment_args.extend(["--process-id".to_owned(), pid.clone()]);
         }
-        for option_name in ["--timed", "--repetitions", "--settle-seconds"] {
+        for option_name in [
+            "--timed",
+            "--repetitions",
+            "--settle-seconds",
+            "--max-fps-loss",
+        ] {
             if let Some(value) = option_text(args, option_name) {
                 experiment_args.extend([option_name.to_owned(), value]);
             }
@@ -1742,7 +1757,7 @@ fn usage() -> &'static str {
   winopt-diag --automatic-run --enabled --approved --presentmon <PresentMon.exe>
                                     (--process-name <game.exe>|--process-id <pid>)
                                     --database <file> [--policy conservative|low-risk|balanced]
-                                    [--max-candidates <1..8>] [--timed <seconds>]
+                                    [--max-fps-loss <0..10>] [--max-candidates <1..8>] [--timed <seconds>]
                                     [--repetitions <3..10>] [--settle-seconds <1..120>]
                                     [--capture-dir <directory>]
   winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
