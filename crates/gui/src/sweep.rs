@@ -399,6 +399,27 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
                     line.push_str(&format!(" · {name} {cpu:.1}% CPU"));
                 }
                 ui.label(line);
+                let mut io_lines = Vec::new();
+                for (data, name) in [
+                    (&w["game_io"], Some(if ru {"Игра"} else {"Game"})),
+                    (&w["top_other_io"], w["top_other_io"]["name"].as_str()),
+                ] {
+                    if let (Some(name), Some(read), Some(written)) =
+                        (name, data["read_bytes"].as_u64(), data["written_bytes"].as_u64())
+                        && to > from && (read > 0 || written > 0)
+                    {
+                        let scale = (to - from) * 1048576.;
+                        io_lines.push(format!("{name} {:.2} / {:.2}", read as f64 / scale, written as f64 / scale));
+                    }
+                }
+                if !io_lines.is_empty() {
+                    let label = if ru {"Чтение / запись, МиБ/с"} else {"Read / write, MiB/s"};
+                    ui.small(format!("{label} · {}", io_lines.join(" · "))).on_hover_text(if ru {
+                        "Счётчики процессов включают кэш и другие виды ввода-вывода. По ним нельзя определить загрузку диска."
+                    } else {
+                        "Process counters include cached and non-disk I/O. They do not measure disk utilization."
+                    });
+                }
             }
         }
     });

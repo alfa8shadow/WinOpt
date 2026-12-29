@@ -124,8 +124,10 @@ measurement input requirements, and verified dependency versions.
   job. The GUI offers the same trial under Optimizer after a read-only
   preview. The CLI requires `--approved` for changes. See [limits and recovery](docs/LATENCY.ru.md#приоритет-фоновой-задачи).
 - `--quick-check --presentmon <exe> --process-id <pid>` records one 30-second
-  diagnostic capture with approximate per-second CPU and memory context for
-  long frames. No power plan changes. The GUI offers this separately from
+  diagnostic capture with approximate per-second CPU, memory and process I/O
+  context for long frames. Each aligned window reports game_io and top_other_io
+  as read and write byte deltas. Process counters may include cached and
+  non-disk activity. No power plan changes. The GUI offers this separately from
   in-depth comparison. See [timing and privacy notes](docs/LATENCY.ru.md).
 - --automatic-run performs an approved, AC-powered measurement sweep of
   installed Windows power plans only. It runs baseline/A/A plus paired A/B
