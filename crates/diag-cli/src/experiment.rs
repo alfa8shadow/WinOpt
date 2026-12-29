@@ -7,8 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use winopt_benchmark::{
-    FpsRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
-    parse_presentmon_file,
+    FpsRecord, PresentMonCapture, diagnose_presentmon_elevation, parse_presentmon_metrics_csv,
 };
 use winopt_optimizer::{
     ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
@@ -32,6 +31,7 @@ struct CaptureContext<'a> {
     process_name: Option<&'a str>,
     process_id: Option<u32>,
     capture_seconds: u32,
+    require_ac: bool,
 }
 
 struct PairedExperimentContext<'a> {
@@ -211,6 +211,7 @@ pub fn run_report(args: &[String]) -> Result<Value> {
 
     let mut sessions = Vec::with_capacity(repetitions * 3 + aa_repetitions);
     let capture_context = CaptureContext {
+        require_ac: args.iter().any(|s| s == "--require-ac"),
         presentmon: &presentmon,
         capture_dir: &capture_dir,
         process_name: process_name.as_deref(),
@@ -927,6 +928,9 @@ fn capture_sample(
             output.display()
         );
     }
+    if context.require_ac && super::detect_ac_power_status() != Some(true) {
+        bail!("AC power unavailable before capture");
+    }
     let start = unix_ms()?;
     let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
     if let Some(name) = context.process_name {
@@ -945,18 +949,46 @@ fn capture_sample(
         PresentMonCapture::start(context.presentmon.to_path_buf(), output.clone(), &arguments)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let status = capture
-        .wait()
+        .wait_timed(context.capture_seconds)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let end = unix_ms()?;
     if !status.success() || !output.is_file() {
         bail!("PresentMon failed or did not create {}", output.display());
     }
 
-    let frames = parse_presentmon_file(&output, PresentMonFormat::Csv)
+    if context.require_ac && super::detect_ac_power_status() != Some(true) {
+        bail!("AC power unavailable after capture");
+    }
+    let metrics = parse_presentmon_metrics_csv(fs::File::open(&output)?)
         .context("failed to parse measured PresentMon CSV")?;
+    let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
+    if frames.len() < 1000
+        || frames
+            .last()
+            .zip(frames.first())
+            .is_none_or(|(last, first)| {
+                last.timestamp_seconds - first.timestamp_seconds
+                    < f64::from(context.capture_seconds) * 0.9
+            })
+    {
+        bail!(
+            "insufficient capture: need 1000 frames and 90% of requested duration; increase --timed"
+        );
+    }
+    let timings = winopt_benchmark::TimingReport::from_metrics(&metrics);
+    let display_p95_ms = timings.present_to_display.as_ref().map(|d| d.p95_ms);
+    if metrics.iter().any(|m| m.until_displayed_ms.is_some())
+        && timings
+            .present_to_display
+            .as_ref()
+            .is_none_or(|d| d.count * 10 < metrics.len() * 9)
+    {
+        bail!("insufficient MsUntilDisplayed coverage");
+    }
     let summary = FpsRecord::from_frames(&frames)
         .context("PresentMon capture contains no valid frame measurements")?;
     let repetition = RepetitionResult {
+        display_p95_ms,
         average_fps: summary.average_fps,
         one_percent_low_fps: summary.one_percent_low_fps,
         point_one_percent_low_fps: summary.point_one_percent_low_fps,
@@ -981,7 +1013,7 @@ fn capture_sample(
         summary: Some(serde_json::to_value(&summary)?),
         validity: json!({
             "valid":true,
-            "source":"PresentMon CSV",
+            "source":"PresentMon CSV","timings":timings,
             "phase":phase,
             "repetition":index,
             "frame_count":summary.frame_count,

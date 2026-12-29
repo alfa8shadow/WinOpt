@@ -142,3 +142,7 @@ measurement input requirements, and verified dependency versions.
 - Restore Center itself inspects an existing transaction database read-only.
   Explicit approved power-plan and registry rollback commands are implemented;
   this does not mean every pending record is automatically restored.
+
+[Сравнение задержек и измерений вне игр](docs/LATENCY.ru.md)
+
+[Игровые сессии и управление фоновой нагрузкой](docs/GAME_SESSION.ru.md)

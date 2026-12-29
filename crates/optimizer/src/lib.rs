@@ -642,6 +642,8 @@ pub fn score(
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RepetitionResult {
+    #[serde(default)]
+    pub display_p95_ms: Option<f64>,
     pub average_fps: f64,
     pub one_percent_low_fps: f64,
     pub point_one_percent_low_fps: f64,
@@ -793,6 +795,13 @@ pub fn evaluate_statistical_experiment(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedStatisticalExperimentDecision {
+    #[serde(default)]
+    pub display_p95_delta: Option<BootstrapEstimate>,
+    #[serde(default)]
+    pub display_aa_noise_percent: Option<f64>,
+    #[serde(default)]
+    pub extreme_low_delta: Option<BootstrapEstimate>,
+
     pub decision: ExperimentDecision,
     pub average_fps_delta: BootstrapEstimate,
     pub low_fps_delta: BootstrapEstimate,
@@ -897,13 +906,70 @@ pub fn evaluate_paired_statistical_experiment(
 
     // Positive FPS deltas are improvements. Positive frame-time and variance
     // deltas are regressions, so they are hard constraints on keeping a change.
+    let extreme = pairs
+        .iter()
+        .map(|p| {
+            percent_change(
+                p.original.point_one_percent_low_fps,
+                p.candidate.point_one_percent_low_fps,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let extreme_ci = bootstrap_paired_median(&extreme, resamples, seed.wrapping_add(5))?;
+    let samples = baseline
+        .iter()
+        .chain(aa)
+        .chain(pairs.iter().flat_map(|p| [&p.original, &p.candidate]));
+    let (display_p95_delta, display_aa_noise_percent) =
+        if samples.clone().any(|r| r.display_p95_ms.is_some()) {
+            let read = |r: &RepetitionResult| {
+                r.display_p95_ms
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or(AnalysisError::InvalidComparison)
+            };
+            for r in baseline {
+                read(r)?;
+            }
+            let noise = paired_aa_noise(&aa.iter().map(read).collect::<Result<Vec<_>, _>>()?)?;
+            let changes = pairs
+                .iter()
+                .map(|p| percent_change(read(&p.original)?, read(&p.candidate)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            (
+                Some(bootstrap_paired_median(
+                    &changes,
+                    resamples,
+                    seed.wrapping_add(6),
+                )?),
+                Some(noise),
+            )
+        } else {
+            (None, None)
+        };
+    let display_gain = display_p95_delta
+        .as_ref()
+        .zip(display_aa_noise_percent)
+        .is_some_and(|(ci, n)| ci.upper_95 < -2.0 - n);
+    let fps_gain =
+        average_ci.lower_95 > 1.0 + aa_noise_average && low_ci.lower_95 > 0.5 + aa_noise_low;
+    let smoother = p99_ci.upper_95 < -3.0 - aa_noise_p99 || p95_ci.upper_95 < -3.0 - aa_noise_p95;
     let stable = aa_noise_is_acceptable
-        && average_ci.lower_95 > 1.0 + aa_noise_average
-        && low_ci.lower_95 > 0.5 + aa_noise_low
-        && p95_ci.upper_95 <= 2.0 + aa_noise_p95
-        && p99_ci.upper_95 <= 2.0 + aa_noise_p99
-        && variance_ci.upper_95 <= 5.0 + aa_noise_variance;
-    let harmful = average_ci.upper_95 < -2.0
+        && (fps_gain || smoother || display_gain)
+        && average_ci.lower_95 >= -1.0
+        && low_ci.lower_95 >= -1.0
+        && extreme_ci.lower_95 >= -5.0
+        && display_aa_noise_percent.is_none_or(|n| n <= 5.0)
+        && display_p95_delta
+            .as_ref()
+            .is_none_or(|ci| ci.upper_95 <= 2.0)
+        && p95_ci.upper_95 <= 2.0
+        && p99_ci.upper_95 <= 2.0
+        && variance_ci.upper_95 <= 5.0;
+    let harmful = extreme_ci.upper_95 < -5.0
+        || display_p95_delta
+            .as_ref()
+            .is_some_and(|ci| ci.lower_95 > 2.0)
+        || average_ci.upper_95 < -2.0
         || low_ci.upper_95 < -2.0
         || p95_ci.lower_95 > 5.0
         || p99_ci.lower_95 > 5.0
@@ -918,6 +984,9 @@ pub fn evaluate_paired_statistical_experiment(
     };
 
     Ok(PairedStatisticalExperimentDecision {
+        display_p95_delta,
+        display_aa_noise_percent,
+        extreme_low_delta: Some(extreme_ci),
         decision,
         average_fps_delta: average_ci,
         low_fps_delta: low_ci,
@@ -1207,6 +1276,7 @@ mod tests {
         Vec<PairedRepetitionResult>,
     ) {
         let sample = |average_fps, low_fps, p95, p99, variance| RepetitionResult {
+            display_p95_ms: None,
             average_fps,
             one_percent_low_fps: low_fps,
             point_one_percent_low_fps: low_fps * 0.85,
@@ -1244,6 +1314,29 @@ mod tests {
             },
         ];
         (baseline, aa, pairs)
+    }
+
+    #[test]
+    fn latency_can_win_or_veto_fps() {
+        let (mut baseline, mut aa, mut pairs) = paired_samples();
+        for r in baseline.iter_mut().chain(&mut aa) {
+            r.display_p95_ms = Some(20.0);
+        }
+        for p in &mut pairs {
+            p.original.display_p95_ms = Some(20.0);
+            p.candidate.display_p95_ms = Some(25.0);
+        }
+        let decide = |pairs: &[PairedRepetitionResult]| {
+            evaluate_paired_statistical_experiment(&baseline, &aa, pairs, 2000, 7)
+        };
+        assert_ne!(decide(&pairs).unwrap().decision, ExperimentDecision::Keep);
+        for p in &mut pairs {
+            p.candidate = p.original;
+            p.candidate.display_p95_ms = Some(17.0);
+        }
+        assert_eq!(decide(&pairs).unwrap().decision, ExperimentDecision::Keep);
+        pairs[0].candidate.display_p95_ms = None;
+        assert!(decide(&pairs).is_err());
     }
 
     #[test]
@@ -1298,6 +1391,7 @@ mod tests {
     #[test]
     fn statistical_experiment_requires_aa_and_three_repetitions() {
         let sample = |average| RepetitionResult {
+            display_p95_ms: None,
             average_fps: average,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,
@@ -1319,6 +1413,7 @@ mod tests {
     #[test]
     fn aa_noise_uses_absolute_pair_deltas_for_each_metric() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
+            display_p95_ms: None,
             average_fps,
             one_percent_low_fps,
             point_one_percent_low_fps: 60.0,
@@ -1352,6 +1447,7 @@ mod tests {
     #[test]
     fn excessive_aa_frametime_noise_never_authorizes_a_candidate() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
+            display_p95_ms: None,
             average_fps,
             one_percent_low_fps,
             point_one_percent_low_fps: 60.0,
@@ -1386,6 +1482,7 @@ mod tests {
     #[test]
     fn statistical_experiment_rejects_invalid_aa_measurements() {
         let sample = |average_fps| RepetitionResult {
+            display_p95_ms: None,
             average_fps,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,
@@ -1410,6 +1507,7 @@ mod tests {
     #[test]
     fn repeated_experiment_requires_three_samples_and_handles_inconclusive_results() {
         let sample = |average_fps| RepetitionResult {
+            display_p95_ms: None,
             average_fps,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,
@@ -1613,3 +1711,4 @@ mod tests {
         assert_ne!(gpu_bound.value, cpu_bound.value);
     }
 }
+pub mod workload;

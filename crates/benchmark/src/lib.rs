@@ -108,6 +108,27 @@ impl PresentMonCapture {
         &self.output
     }
 
+    pub fn wait_timed(&mut self, seconds: u32) -> Result<ExitStatus, BenchmarkError> {
+        let started = std::time::Instant::now();
+        loop {
+            let child = self
+                .child
+                .as_mut()
+                .ok_or(BenchmarkError::CaptureNotRunning)?;
+            if let Some(status) = child.try_wait()? {
+                self.child = None;
+                return Ok(status);
+            }
+            if started.elapsed().as_secs() >= u64::from(seconds) + 15 {
+                self.stop()?;
+                return Err(BenchmarkError::CaptureUnavailable(
+                    "PresentMon timed out".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     pub fn wait(&mut self) -> Result<ExitStatus, BenchmarkError> {
         let child = self
             .child
@@ -422,7 +443,7 @@ pub fn parse_presentmon_metrics_csv(
             Ok(metrics)
         })
         .collect()
-    }
+}
 
 /// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
 pub fn parse_presentmon_metrics_json(
@@ -632,6 +653,94 @@ impl BlockComparison {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresentMonFormat {
+    Csv,
+    Json,
+}
+pub fn parse_presentmon_csv(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
+    Ok(parse_presentmon_metrics_csv(reader)?
+        .into_iter()
+        .map(|m| m.frame)
+        .collect())
+}
+pub fn parse_presentmon_json(reader: impl Read) -> Result<Vec<FrameRecord>, BenchmarkError> {
+    Ok(parse_presentmon_metrics_json(reader)?
+        .into_iter()
+        .map(|m| m.frame)
+        .collect())
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingDistribution {
+    pub count: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingReport {
+    pub frames: usize,
+    pub dropped: usize,
+    pub present_to_display: Option<TimingDistribution>,
+    pub present_to_render_complete: Option<TimingDistribution>,
+    pub gpu: Option<TimingDistribution>,
+    pub present_api: Option<TimingDistribution>,
+}
+impl TimingReport {
+    pub fn from_metrics(metrics: &[PresentMonFrameMetrics]) -> Self {
+        let distribution = |get: fn(&PresentMonFrameMetrics) -> Option<f64>| {
+            let mut values: Vec<_> = metrics
+                .iter()
+                .filter_map(get)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .collect();
+            if values.is_empty() {
+                return None;
+            }
+            values.sort_by(f64::total_cmp);
+            let count = values.len();
+            let at = |q: usize| values[(count * q).div_ceil(100) - 1];
+            Some(TimingDistribution {
+                count,
+                p50_ms: at(50),
+                p95_ms: at(95),
+                p99_ms: at(99),
+            })
+        };
+        Self {
+            frames: metrics.len(),
+            dropped: metrics.iter().filter(|m| m.frame.dropped).count(),
+            present_to_display: distribution(|m| {
+                m.until_displayed_ms
+                    .filter(|x| !m.frame.dropped && *x > 0.0)
+            }),
+            present_to_render_complete: distribution(|m| m.until_render_complete_ms),
+            gpu: distribution(|m| m.gpu_time_ms),
+            present_api: distribution(|m| m.present_api_ms),
+        }
+    }
+}
+pub fn read_timings(
+    path: impl AsRef<Path>,
+    format: PresentMonFormat,
+) -> Result<(Vec<FrameRecord>, TimingReport), BenchmarkError> {
+    let reader = BufReader::new(File::open(path)?);
+    let metrics = match format {
+        PresentMonFormat::Csv => parse_presentmon_metrics_csv(reader)?,
+        PresentMonFormat::Json => parse_presentmon_metrics_json(reader)?,
+    };
+    let report = TimingReport::from_metrics(&metrics);
+    Ok((metrics.into_iter().map(|m| m.frame).collect(), report))
+}
+#[test]
+fn display_percentiles_exclude_missing_and_dropped() {
+    let metrics=parse_presentmon_metrics_csv(&b"TimeInSeconds,MsBetweenPresents,Dropped,MsUntilDisplayed\n1,10,0,9\n2,10,1,80\n3,10,0,NA\n4,10,0,12\n"[..]).unwrap();
+    let t = TimingReport::from_metrics(&metrics);
+    assert_eq!(t.dropped, 1);
+    let d = t.present_to_display.unwrap();
+    assert_eq!((d.count, d.p50_ms, d.p95_ms, d.p99_ms), (2, 9., 12., 12.));
+    assert!(t.gpu.is_none());
+}
 pub fn parse_presentmon_file(
     path: impl AsRef<Path>,
     format: PresentMonFormat,

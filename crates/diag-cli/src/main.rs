@@ -1,8 +1,8 @@
 mod experiment;
+mod game;
 
 use anyhow::{Context, Result, bail};
-#[cfg(windows)]
-use std::process::Command;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, path::PathBuf};
 use sysinfo::{ProcessesToUpdate, System};
@@ -32,6 +32,14 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
         Some("--benchmark") => benchmark_report(&args[1..]),
+        Some("--compare-workload") => {
+            let path = args.get(1).context("expected a workload JSON file")?;
+            let metrics: Vec<winopt_optimizer::workload::Metric> =
+                serde_json::from_reader(std::fs::File::open(path)?)?;
+            let report = winopt_optimizer::workload::compare(&metrics)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Some("--capture-presentmon") => capture_presentmon(&args[1..]),
         Some("--restore-db") => restore_report(&args[1..]),
         Some("--power-status") => power_status(),
@@ -40,6 +48,7 @@ fn main() -> Result<()> {
         Some("--registry-status") => registry_status(&args[1..]),
         Some("--registry-set") => registry_set(&args[1..]),
         Some("--registry-restore") => registry_restore(&args[1..]),
+        Some("--game-session") => game::run(&args[1..]),
         Some("--processes") => process_list(),
         Some("--candidates") => candidate_list(),
         Some("--experiment-run") => experiment::run(&args[1..]),
@@ -275,7 +284,7 @@ fn benchmark_report(args: &[String]) -> Result<()> {
         Some(extension) if extension.eq_ignore_ascii_case("json") => PresentMonFormat::Json,
         _ => PresentMonFormat::Csv,
     });
-    let frames = parse_presentmon_file(&path, format).with_context(|| {
+    let (frames, timings) = winopt_benchmark::read_timings(&path, format).with_context(|| {
         format!(
             "failed to parse measured PresentMon data at {}",
             path.display()
@@ -286,7 +295,7 @@ fn benchmark_report(args: &[String]) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "source": path,
-            "measurement_source": "PresentMon input",
+            "measurement_source": "PresentMon input","timings":timings,
             "summary": summary,
             "raw_frame_count": frames.len(),
         }))?
@@ -397,66 +406,7 @@ fn automatic_hardware_context() -> Result<AdaptiveHardwareContext> {
 fn detect_ac_power_status() -> Option<bool> {
     #[cfg(windows)]
     {
-        // Read ACLineStatus from the Windows power-status API directly.
-        // BatteryStatus WMI can be stale or disagree across multiple batteries;
-        // an unknown OS value must never authorize an automatic power change.
-        const SCRIPT: &str = r#"
-$source = @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class WinOptSystemPowerStatus
-{
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SYSTEM_POWER_STATUS
-    {
-        public byte ACLineStatus;
-        public byte BatteryFlag;
-        public byte BatteryLifePercent;
-        public byte SystemStatusFlag;
-        public uint BatteryLifeTime;
-        public uint BatteryFullLifeTime;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
-
-    public static string Read()
-    {
-        if (!GetSystemPowerStatus(out SYSTEM_POWER_STATUS status))
-        {
-            return "UNKNOWN";
-        }
-
-        if (status.ACLineStatus == 1)
-        {
-            return "AC";
-        }
-        if (status.ACLineStatus == 0)
-        {
-            return "BATTERY";
-        }
-        return "UNKNOWN";
-    }
-}
-'@
-
-try {
-    Add-Type -TypeDefinition $source -ErrorAction Stop
-    [WinOptSystemPowerStatus]::Read()
-} catch {
-    'UNKNOWN'
-}
-"#;
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let status = String::from_utf8_lossy(&output.stdout);
-        parse_ac_power_status(&status)
+        classify_supply(windows::System::Power::PowerManager::PowerSupplyStatus().ok()?)
     }
     #[cfg(not(windows))]
     {
@@ -464,10 +414,12 @@ try {
     }
 }
 
-fn parse_ac_power_status(status: &str) -> Option<bool> {
-    match status.trim().to_ascii_uppercase().as_str() {
-        "AC" | "ONLINE" => Some(true),
-        "BATTERY" | "OFFLINE" => Some(false),
+#[cfg(windows)]
+fn classify_supply(status: windows::System::Power::PowerSupplyStatus) -> Option<bool> {
+    use windows::System::Power::PowerSupplyStatus;
+    match status {
+        PowerSupplyStatus::Adequate => Some(true),
+        PowerSupplyStatus::NotPresent | PowerSupplyStatus::Inadequate => Some(false),
         _ => None,
     }
 }
@@ -545,6 +497,8 @@ fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
 
 #[derive(Debug, Clone)]
 struct AutomaticCandidateScore {
+    benefit: f64,
+    display_upper: Option<f64>,
     guid: String,
     name: String,
     average_fps_lower_95: f64,
@@ -582,7 +536,18 @@ fn automatic_candidate_score(
         .get("upper_95")?
         .as_f64()?;
 
+    let display_upper = statistics
+        .get("display_p95_delta")
+        .and_then(|v| v.get("upper_95"))
+        .and_then(|v| v.as_f64());
+    let display = display_upper.unwrap_or_default();
+    let benefit = average_fps_lower_95 + one_percent_low_lower_95
+        - p95_frametime_upper_95
+        - p99_frametime_upper_95
+        - 2.0 * display;
     let values = [
+        benefit,
+        display,
         average_fps_lower_95,
         one_percent_low_lower_95,
         p95_frametime_upper_95,
@@ -590,8 +555,13 @@ fn automatic_candidate_score(
         frametime_variance_upper_95,
     ];
     if values.iter().any(|value| !value.is_finite())
-        || average_fps_lower_95 <= 1.0
-        || one_percent_low_lower_95 <= 0.5
+        || average_fps_lower_95 < -1.0
+        || one_percent_low_lower_95 < -1.0
+        || display > 2.0
+        || !(average_fps_lower_95 > 1.0 && one_percent_low_lower_95 > 0.5
+            || display < -2.0
+            || p99_frametime_upper_95 < -3.0
+            || p95_frametime_upper_95 < -3.0)
         || p95_frametime_upper_95 > 2.0
         || p99_frametime_upper_95 > 2.0
         || frametime_variance_upper_95 > 5.0
@@ -600,6 +570,8 @@ fn automatic_candidate_score(
     }
 
     Some(AutomaticCandidateScore {
+        benefit,
+        display_upper,
         guid: guid.to_owned(),
         name: name.to_owned(),
         average_fps_lower_95,
@@ -727,7 +699,11 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let capture_dir =
         option_value(args, "--capture-dir").unwrap_or_else(|| PathBuf::from("winopt-captures"));
     let assessment = assess_automatic(true, policy, &candidates, &[]);
-    let selected_candidates: Vec<_> = candidates.into_iter().take(candidate_limit).collect();
+    let selected_candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|c| assessment.eligible_candidate_ids.contains(&c.id))
+        .take(candidate_limit)
+        .collect();
     let mut results = Vec::with_capacity(selected_candidates.len());
     let mut scores = Vec::new();
 
@@ -742,6 +718,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             .join(plan.guid.replace('-', "").to_ascii_lowercase());
 
         let mut experiment_args = vec![
+            "--require-ac".to_owned(),
             "--presentmon".to_owned(),
             presentmon.display().to_string(),
             "--candidate-power-plan".to_owned(),
@@ -882,8 +859,8 @@ fn automatic_run(args: &[String]) -> Result<()> {
 
     scores.sort_by(|left, right| {
         right
-            .average_fps_lower_95
-            .total_cmp(&left.average_fps_lower_95)
+            .benefit
+            .total_cmp(&left.benefit)
             .then_with(|| {
                 right
                     .one_percent_low_lower_95
@@ -950,7 +927,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             "candidate_limit": candidate_limit,
             "tested_candidates": results,
             "selected_candidate": selected.as_ref().map(|best| serde_json::json!({
-                "name": best.name,
+                "name": best.name,"benefit":best.benefit,"display_p95_upper_95_percent":best.display_upper,
                 "guid": best.guid,
                 "average_fps_lower_95_percent": best.average_fps_lower_95,
                 "one_percent_low_lower_95_percent": best.one_percent_low_lower_95,
@@ -961,7 +938,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             "final_power_plan": {"guid": final_active},
             "apply_transaction": final_apply,
             "assessment": assessment,
-            "selection_rule": "Keep only measured improvements with positive average FPS and 1% low confidence bounds while p95/p99 frame times and frame-time variance remain within guardrails."
+            "selection_rule": "Rank guarded improvements by FPS + low - P95 - P99 - 2 * display P95 using conservative percentage bounds. Missing display timing is unscored."
         }))?
     );
     Ok(())
@@ -1060,15 +1037,15 @@ fn registry_set(args: &[String]) -> Result<()> {
         storage.mark_failed(&transaction_id, unix_ms()?)?;
         bail!("registry apply failed: {error}");
     }
-    let verified = registry
-        .inspect(hive, key, value_name)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let verified_json = serde_json::to_value(&verified)?;
-    let exact = verified.existed
-        && verified.kind == registry_kind(&proposed)
-        && verified.value.as_ref() == Some(&proposed);
-    if !exact {
-        storage.require_rollback(&transaction_id, unix_ms()?)?;
+    let result = (|| -> Result<_> {
+        let verified = registry.inspect(hive, key, value_name)?;
+        if !verified.existed
+            || verified.kind != registry_kind(&proposed)
+            || verified.value.as_ref() != Some(&proposed)
+        {
+            bail!("registry verification mismatch");
+        }
+        let verified_json = serde_json::to_value(&verified)?;
         storage.record_setting_operation(
             &transaction_id,
             winopt_storage::SettingOperationInput {
@@ -1076,43 +1053,38 @@ fn registry_set(args: &[String]) -> Result<()> {
                 original_value: &original_json,
                 proposed_value: &proposed_json,
                 applied_value: Some(&verified_json),
-                status: "verification_failed",
+                status: "applied_verified",
                 recorded_at_unix_ms: unix_ms()?,
             },
         )?;
-        registry
-            .restore(&original)
-            .map_err(|error| anyhow::anyhow!("failed to restore registry value: {error}"))?;
-        let restored = registry.inspect(hive, key, value_name)?;
-        let restored_json = serde_json::to_value(&restored)?;
-        storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: &format!("registry:{hive}:{key}:{value_name}"),
-                original_value: &original_json,
-                proposed_value: &proposed_json,
-                applied_value: Some(&restored_json),
-                status: "restored_verified",
-                recorded_at_unix_ms: unix_ms()?,
-            },
-        )?;
-        storage.mark_rolled_back(&transaction_id, unix_ms()?)?;
-        bail!("registry verification failed; exact original state was restored");
-    }
-
-    storage.record_setting_operation(
-        &transaction_id,
-        winopt_storage::SettingOperationInput {
-            setting_id: &format!("registry:{hive}:{key}:{value_name}"),
-            original_value: &original_json,
-            proposed_value: &proposed_json,
-            applied_value: Some(&verified_json),
-            status: "applied_verified",
-            recorded_at_unix_ms: unix_ms()?,
-        },
-    )?;
-    storage.mark_verified(&transaction_id, unix_ms()?)?;
-    storage.commit(&transaction_id, unix_ms()?)?;
+        storage.mark_verified(&transaction_id, unix_ms()?)?;
+        storage.commit(&transaction_id, unix_ms()?)?;
+        Ok(verified)
+    })();
+    let verified = match result {
+        Ok(v) => v,
+        Err(error) => {
+            let rollback = (|| -> Result<()> {
+                let current = registry.inspect(hive, key, value_name)?;
+                if current != original {
+                    registry.restore_if_unchanged(&original, &proposed)?;
+                }
+                if registry.inspect(hive, key, value_name)? != original {
+                    bail!("restore verification mismatch");
+                }
+                Ok(())
+            })();
+            storage
+                .require_rollback(&transaction_id, now)
+                .with_context(|| format!("apply error: {error}; restore: {rollback:?}"))?;
+            if let Err(failure) = rollback {
+                storage.mark_failed(&transaction_id, now)?;
+                bail!("apply error: {error}; restore: {failure}");
+            }
+            storage.mark_rolled_back(&transaction_id, now)?;
+            bail!("registry change failed: {error}; original state verified");
+        }
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1334,6 +1306,9 @@ fn power_set(args: &[String]) -> Result<()> {
 }
 
 fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
+    change_plan(args, false)
+}
+fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     let target = args
         .first()
         .context("usage: winopt-diag --power-set <GUID> --approved --database <file>")?;
@@ -1406,9 +1381,7 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
 
     match set_active(target) {
         Ok(()) => {
-            let verified = get_state()
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                .active_guid;
+            let verified = get_state().ok().and_then(|state| state.active_guid);
             if verified
                 .as_deref()
                 .map(|guid| guid.eq_ignore_ascii_case(target))
@@ -1444,7 +1417,9 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
                     );
                 }
                 storage.mark_verified(&transaction_id, unix_ms()?)?;
-                storage.commit(&transaction_id, unix_ms()?)?;
+                if !temporary {
+                    storage.commit(&transaction_id, unix_ms()?)?;
+                }
                 Ok(())
             })();
 
@@ -1747,6 +1722,7 @@ fn usage() -> &'static str {
   winopt-diag --benchmark <file>    Summarize measured PresentMon CSV/JSON input
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
                                     [--process-name <game.exe>|--process-id <pid>] [--timed <seconds>]
+  winopt-diag --compare-workload <file.json>  Compare paired metrics (read-only)
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
   winopt-diag --power-set <GUID> --approved --database <file>
@@ -1755,6 +1731,7 @@ fn usage() -> &'static str {
                                     Restore the original power plan from a transaction
   winopt-diag --profiles             List built-in optimization profile definitions
   winopt-diag --profile-load <file>  Import and inspect a JSON profile
+  winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
   winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)
   winopt-diag --profile-apply <file> --approved --database <file>
   winopt-diag --processes            List running executable processes
@@ -1786,10 +1763,13 @@ mod automatic_tests {
     use super::*;
 
     #[test]
-    fn ac_power_parser_does_not_treat_unknown_as_online() {
-        assert_eq!(parse_ac_power_status("AC"), Some(true));
-        assert_eq!(parse_ac_power_status("OFFLINE"), Some(false));
-        assert_eq!(parse_ac_power_status("unknown"), None);
+    #[cfg(windows)]
+    fn unknown_supply_never_authorizes_changes() {
+        use windows::System::Power::PowerSupplyStatus;
+        assert_eq!(classify_supply(PowerSupplyStatus(99)), None);
+        assert_eq!(classify_supply(PowerSupplyStatus::Adequate), Some(true));
+        assert_eq!(classify_supply(PowerSupplyStatus::Inadequate), Some(false));
+        assert_eq!(classify_supply(PowerSupplyStatus::NotPresent), Some(false));
     }
 
     #[test]
@@ -1872,21 +1852,5 @@ mod automatic_tests {
             "decision": {"decision": "Inconclusive", "statistics": {}}
         });
         assert!(automatic_candidate_score(&report, "guid", "Candidate").is_none());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ac_power_parser_accepts_only_explicit_online_or_offline_values() {
-        assert_eq!(parse_ac_power_status("AC"), Some(true));
-        assert_eq!(parse_ac_power_status("Online"), Some(true));
-        assert_eq!(parse_ac_power_status("BATTERY"), Some(false));
-        assert_eq!(parse_ac_power_status("Offline"), Some(false));
-        assert_eq!(parse_ac_power_status("UNKNOWN"), None);
-        assert_eq!(parse_ac_power_status(""), None);
-        assert_eq!(parse_ac_power_status("AC maybe"), None);
     }
 }

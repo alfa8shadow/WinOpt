@@ -19,8 +19,8 @@ use std::{
 use sysinfo::{ProcessesToUpdate, System};
 use tracing::info;
 use winopt_benchmark::{
-    FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, diagnose_presentmon_elevation,
-    parse_presentmon_file,
+    FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, TimingReport,
+    diagnose_presentmon_elevation, read_timings,
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
 use winopt_hardware::HardwareReport;
@@ -88,6 +88,8 @@ struct ProcessRow {
 struct WinOptApp {
     telemetry_thread: Option<JoinHandle<()>>,
     telemetry_shutdown: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    hidden: bool,
     receiver: Receiver<TelemetryReading>,
     localizer: Localizer,
     readings: VecDeque<TelemetryReading>,
@@ -98,6 +100,7 @@ struct WinOptApp {
     restore_report: Option<RecoveryReport>,
     restore_error: Option<String>,
     benchmark_path: String,
+    timings: Option<TimingReport>,
     benchmark_summary: Option<FpsRecord>,
     benchmark_frames: Option<Vec<FrameRecord>>,
     benchmark_error: Option<String>,
@@ -146,16 +149,24 @@ impl WinOptApp {
         start_in_background: bool,
         egui_context: &egui::Context,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(8);
         let telemetry_shutdown = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(start_in_background));
+        let worker_paused = Arc::clone(&paused);
         let worker_shutdown = Arc::clone(&telemetry_shutdown);
         let telemetry_thread = thread::Builder::new()
             .name("winopt-telemetry".to_owned())
             .spawn(move || {
+                while worker_paused.load(Ordering::Acquire) {
+                    if worker_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::park();
+                }
                 let mut sampler = match TelemetrySampler::new() {
                     Ok(sampler) => sampler,
                     Err(error) => {
-                        let _ = sender.send(TelemetryReading {
+                        let _ = sender.try_send(TelemetryReading {
                             sampled_at: SystemTime::now(),
                             elapsed_seconds: 0.0,
                             telemetry: Err(error.to_string()),
@@ -178,6 +189,11 @@ impl WinOptApp {
                         if worker_shutdown.load(Ordering::Acquire) {
                             return;
                         }
+                        if worker_paused.load(Ordering::Acquire) {
+                            thread::park();
+                            next_sample = Instant::now();
+                            continue;
+                        }
                         let now = Instant::now();
                         if now >= next_sample {
                             break;
@@ -196,7 +212,10 @@ impl WinOptApp {
                                 "Network telemetry provider could not be initialized".to_owned()
                             }),
                     };
-                    if sender.send(reading).is_err() {
+                    if matches!(
+                        sender.try_send(reading),
+                        Err(mpsc::TrySendError::Disconnected(_))
+                    ) {
                         break;
                     }
                     next_sample += SAMPLE_INTERVAL;
@@ -237,6 +256,11 @@ impl WinOptApp {
         Ok(Self {
             telemetry_thread: Some(telemetry_thread),
             telemetry_shutdown,
+            paused,
+            #[cfg(windows)]
+            hidden: start_in_background && tray.is_some(),
+            #[cfg(not(windows))]
+            hidden: false,
             receiver,
             localizer,
             readings: VecDeque::with_capacity(HISTORY_LIMIT),
@@ -247,6 +271,7 @@ impl WinOptApp {
             restore_report: None,
             restore_error: None,
             benchmark_path: String::new(),
+            timings: None,
             benchmark_summary: None,
             benchmark_frames: None,
             benchmark_error: None,
@@ -845,6 +870,8 @@ impl WinOptApp {
             ui.text_edit_singleline(&mut self.benchmark_path);
         });
         if ui.button("Summarize measured file").clicked() {
+            self.timings = None;
+            self.benchmark_frames = None;
             let path = self.benchmark_path.trim();
             if path.is_empty() {
                 self.benchmark_summary = None;
@@ -859,9 +886,10 @@ impl WinOptApp {
                     }
                     _ => PresentMonFormat::Csv,
                 };
-                match parse_presentmon_file(path, format) {
-                    Ok(frames) => match FpsRecord::from_frames(&frames) {
+                match read_timings(path, format) {
+                    Ok((frames, timings)) => match FpsRecord::from_frames(&frames) {
                         Ok(summary) => {
+                            self.timings = Some(timings);
                             self.benchmark_summary = Some(summary);
                             self.benchmark_frames = Some(frames);
                             self.benchmark_error = None;
@@ -928,6 +956,60 @@ impl WinOptApp {
                 self.localizer.text(TextKey::Elapsed),
                 summary.elapsed_seconds
             ));
+            if let Some(t) = &self.timings {
+                let ru = self.localizer.language() == Language::Russian;
+                ui.separator();
+                ui.strong(if ru {
+                    "Задержки по этапам, мс"
+                } else {
+                    "Stage timings, ms"
+                });
+                egui::Grid::new("timing_report")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for label in ["", "P50", "P95", "P99", if ru { "Кадры" } else { "Frames" }]
+                        {
+                            ui.label(label);
+                        }
+                        ui.end_row();
+                        for (label, data) in [
+                            (
+                                if ru {
+                                    "До показа"
+                                } else {
+                                    "Present to display"
+                                },
+                                &t.present_to_display,
+                            ),
+                            (
+                                if ru {
+                                    "До конца рендера"
+                                } else {
+                                    "Present to render complete"
+                                },
+                                &t.present_to_render_complete,
+                            ),
+                            ("GPU", &t.gpu),
+                            ("Present API", &t.present_api),
+                        ] {
+                            ui.label(label);
+                            if let Some(d) = data {
+                                for x in [d.p50_ms, d.p95_ms, d.p99_ms] {
+                                    ui.label(format!("{x:.2}"));
+                                }
+                                ui.label(format!("{}/{}", d.count, t.frames));
+                            } else {
+                                ui.label("—");
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.small(if ru {
+                    "Отсчёт до показа начинается с Present. Задержка ввода не измеряется."
+                } else {
+                    "Display timing starts at Present. Input latency is not measured."
+                });
+            }
             self.frametime_plot(ui);
         } else if self.benchmark_error.is_none() {
             ui.label("No PresentMon measurement has been loaded.");
@@ -2233,6 +2315,8 @@ impl eframe::App for WinOptApp {
             {
                 match action {
                     tray::TrayAction::ShowWindow => {
+                        self.hidden = false;
+                        context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         context.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -2246,11 +2330,23 @@ impl eframe::App for WinOptApp {
             let close_requested = context.input(|input| input.viewport().close_requested());
             if close_requested && self.tray.is_some() && !self.exit_requested {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hidden = true;
                 context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
 
+        let pause = self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.paused.swap(pause, Ordering::AcqRel) != pause
+            && let Some(worker) = &self.telemetry_thread
+        {
+            worker.thread().unpark();
+            self.readings.clear();
+        }
+        // Keep polling the native tray, but skip charts, layout and probes when hidden.
         context.request_repaint_after(Duration::from_secs(1));
+        if pause {
+            return;
+        }
         context.set_visuals(egui::Visuals {
             dark_mode: true,
             panel_fill: egui::Color32::from_rgb(15, 18, 24),
@@ -2334,12 +2430,34 @@ fn rollback_power_plan_gui(
     let original = original_value
         .as_str()
         .ok_or_else(|| "stored original power plan GUID is invalid".to_owned())?;
-    let restore_result = set_active(original);
-    let restore_error = restore_result.as_ref().err().map(|error| error.to_string());
-    let observed = get_state()
-        .ok()
-        .and_then(|state| state.active_guid)
-        .map(serde_json::Value::String);
+    let read = || {
+        get_state()
+            .map_err(|e| e.to_string())?
+            .active_guid
+            .ok_or_else(|| "unknown power plan".to_string())
+    };
+    let restore_error = (|| -> Result<(), String> {
+        let active = read()?;
+        if active.eq_ignore_ascii_case(original) {
+            return Ok(());
+        }
+        if !proposed_value
+            .as_str()
+            .is_some_and(|id| active.eq_ignore_ascii_case(id))
+        {
+            return Err("independent power plan change".into());
+        }
+        set_active(original).map_err(|e| e.to_string())
+    })()
+    .err();
+    let observed = read().ok().map(serde_json::Value::String);
+    let restore_error = restore_error.or_else(|| {
+        (!observed
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.eq_ignore_ascii_case(original)))
+        .then(|| "restore not verified".to_owned())
+    });
     let status = if restore_error.is_some() {
         "rollback_failed"
     } else {

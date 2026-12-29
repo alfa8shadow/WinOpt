@@ -24,6 +24,10 @@ base64.workspace = true
 sysinfo.workspace = true
 winopt-optimizer = { path = "../optimizer" }
 winopt-knowledge = { path = "../knowledge" }
+ctrlc = "3.4"
 
 [dev-dependencies]
 winopt-rollback = { path = "../rollback" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["System_Power"] }
