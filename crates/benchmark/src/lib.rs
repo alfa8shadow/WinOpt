@@ -224,6 +224,9 @@ impl FrameRecord {
     }
 }
 
+mod coverage;
+pub use coverage::CaptureCoverage;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FpsRecord {
     pub frame_count: usize,

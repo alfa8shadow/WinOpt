@@ -197,3 +197,17 @@ cargo audit
 The release profile uses link-time optimization and symbol stripping. A
 successful release build confirms compilation and linking; it is not itself a
 benchmark proving faster Windows or game performance.
+
+## Timed capture quality
+
+Quick checks expose a coverage object. Use the summary only if duration_ok
+and consistent are both true. The timestamp span and summed frame times
+must each cover 90–110% of the requested duration. WinOpt computes the
+maximum absolute cumulative clock discrepancy for both frame-start and
+frame-end timestamp conventions and takes the smaller maximum. The current
+tolerance is 1% of the requested duration capped at 100 ms. This heuristic
+requires validation on live captures and cannot detect scene changes.
+
+Unreliable quick checks retain raw measurements and omit load matching.
+Power comparisons reject these captures before scoring. Accepted sessions
+store coverage alongside the active power plan in configuration_snapshot.

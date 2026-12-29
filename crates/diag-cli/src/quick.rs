@@ -267,12 +267,14 @@ pub fn run(args: &[String]) -> Result<()> {
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
     let summary = FpsRecord::from_frames(&frames)?;
     let timings = TimingReport::from_metrics(&metrics);
+    let coverage = winopt_benchmark::CaptureCoverage::assess(&frames, seconds)?;
     let slack = alignment(
         seconds,
         elapsed,
         frames[0].timestamp_seconds,
         frames[frames.len() - 1].timestamp_seconds,
-    );
+    )
+    .filter(|_| coverage.usable());
     let spikes: Vec<_> = timings
         .pacing
         .worst
@@ -287,7 +289,7 @@ pub fn run(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({"status":"quick_check","pid":pid,
-        "capture":output,"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,
+        "capture":output,"coverage":coverage,"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,
         "note":"Approximate one-second sampling. Process I/O counters include cached and non-disk activity. Overlap does not establish cause."}))?
     );
     Ok(())

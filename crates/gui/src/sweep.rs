@@ -281,6 +281,18 @@ impl WinOptApp {
 }
 
 fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
+    let coverage = &r["coverage"];
+    if coverage["duration_ok"] == false || coverage["consistent"] == false {
+        ui.colored_label(egui::Color32::YELLOW, if ru {
+            "Длительность записи или метки кадров расходятся с измерениями. Повторите запись в той же сцене. Привязка нагрузки отключена."
+        } else {
+            "Capture duration or frame timestamps disagree with measurements. Repeat the same scene. Load matching is disabled."
+        });
+        if let Some(path) = r["capture"].as_str() {
+            ui.small(path);
+        }
+        return;
+    }
     let s = &r["summary"];
     let t = &r["timings"];
     let label = if ru {

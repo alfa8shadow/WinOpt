@@ -1014,17 +1014,19 @@ fn capture_sample(
     let metrics = parse_trial(fs::File::open(&output)?, Some(context.target.pid))
         .context("failed to parse measured PresentMon CSV")?;
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
-    if frames.len() < 1000
-        || frames
-            .last()
-            .zip(frames.first())
-            .is_none_or(|(last, first)| {
-                last.timestamp_seconds - first.timestamp_seconds
-                    < f64::from(context.capture_seconds) * 0.9
-            })
-    {
+    if frames.len() < 1000 {
+        bail!("insufficient capture: need 1000 frames; increase --timed");
+    }
+    let coverage = winopt_benchmark::CaptureCoverage::assess(&frames, context.capture_seconds)?;
+    if !coverage.usable() {
         bail!(
-            "insufficient capture: need 1000 frames and 90% of requested duration; increase --timed"
+            "unreliable capture: requested {} s, timestamps {:.3} s, frame total {:.3} s, drift {:.1} ms (limit {:.1} ms). Repeat the same scene. CSV: {}",
+            context.capture_seconds,
+            coverage.timestamp_span_s,
+            coverage.measured_frame_s,
+            coverage.drift_ms,
+            coverage.drift_limit_ms,
+            output.display()
         );
     }
     let timings = winopt_benchmark::TimingReport::from_metrics(&metrics);
@@ -1082,7 +1084,7 @@ fn capture_sample(
         frametime_variance_ms2: Some(summary.frametime_variance_ms2),
         cpu_timing_metrics: None,
         gpu_timing_metrics: None,
-        configuration_snapshot: Some(json!({"active_power_plan":power_plan})),
+        configuration_snapshot: Some(json!({"active_power_plan":power_plan,"coverage":coverage})),
         experiment_decision: None,
     };
     Ok((session, repetition))
