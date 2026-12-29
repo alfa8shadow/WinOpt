@@ -123,6 +123,9 @@ measurement input requirements, and verified dependency versions.
   temporary CPU priority change for one explicitly selected encoding or archive
   job. The GUI offers the same trial under Optimizer after a read-only
   preview. The CLI requires `--approved` for changes. See [limits and recovery](docs/LATENCY.ru.md#приоритет-фоновой-задачи).
+- `--game-load --process-id <pid>` samples the selected process for 15 seconds
+  without elevation or PresentMon. Reports CPU, memory, process I/O and up to
+  five other CPU users. No frame or latency estimates. Also available in Optimizer.
 - `--quick-check --presentmon <exe> --process-id <pid>` records one 30-second
   diagnostic capture with approximate per-second CPU, memory and process I/O
   context for long frames. Each aligned window reports game_io and top_other_io

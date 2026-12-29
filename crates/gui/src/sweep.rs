@@ -2,11 +2,18 @@ use super::*;
 mod background;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Load,
+    Quick,
+    Compare,
+}
+
 pub(super) struct Sweep {
     worker: Option<JoinHandle<std::io::Result<Output>>>,
     pipe: Option<ChildStdin>,
     approved: bool,
-    quick: bool,
+    mode: Run,
     background: background::Picker,
     report: Option<serde_json::Value>,
     budget: u8,
@@ -19,7 +26,7 @@ impl Default for Sweep {
             worker: None,
             pipe: None,
             approved: false,
-            quick: false,
+            mode: Run::Compare,
             background: Default::default(),
             report: None,
             budget: 1,
@@ -57,6 +64,10 @@ impl WinOptApp {
         self.sweep.status = match result {
             Ok(Ok(out)) if out.status.success() => {
                 match serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    Ok(r) if r["status"] == "game_load" => {
+                        self.sweep.report = Some(r);
+                        String::new()
+                    }
                     Ok(r) if r["status"] == "quick_check" => {
                         if let Some(path) = r["capture"].as_str() {
                             self.benchmark_path = path.to_owned();
@@ -99,38 +110,45 @@ impl WinOptApp {
             Err(_) => "Runner stopped. Check recovery history.".into(),
         };
     }
-    fn launch_sweep(&mut self, game: &ProcessRow, quick: bool) -> std::io::Result<()> {
+    fn launch_sweep(&mut self, game: &ProcessRow, mode: Run) -> std::io::Result<()> {
         let mut cmd = runner()?;
         let db = Path::new(self.power_database_path.trim());
-        let captures = if quick {
-            std::path::PathBuf::from("winopt-captures")
-        } else {
-            db.with_extension("captures")
+        let seconds = match mode {
+            Run::Load => {
+                cmd.arg("--game-load");
+                "15"
+            }
+            Run::Quick => {
+                cmd.args(["--quick-check", "--capture-dir", "winopt-captures"]);
+                "30"
+            }
+            Run::Compare => {
+                cmd.args(["--automatic-run", "--approved", "--enabled"])
+                    .arg("--database")
+                    .arg(db)
+                    .arg("--max-fps-loss")
+                    .arg(self.sweep.budget.to_string())
+                    .arg("--max-candidates")
+                    .arg(self.sweep.candidates.to_string())
+                    .args(["--repetitions", "3"])
+                    .arg("--capture-dir")
+                    .arg(db.with_extension("captures"));
+                "30"
+            }
         };
-        if quick {
-            cmd.arg("--quick-check");
-        } else {
-            cmd.args(["--automatic-run", "--approved", "--enabled"])
-                .arg("--database")
-                .arg(db)
-                .arg("--max-fps-loss")
-                .arg(self.sweep.budget.to_string())
-                .arg("--max-candidates")
-                .arg(self.sweep.candidates.to_string())
-                .args(["--repetitions", "3"]);
+        if mode != Run::Load {
+            cmd.arg("--presentmon")
+                .arg(self.presentmon_executable.trim());
         }
-        cmd.arg("--presentmon")
-            .arg(self.presentmon_executable.trim())
-            .arg("--capture-dir")
-            .arg(captures)
-            .arg("--process-id")
+        cmd.arg("--process-id")
             .arg(game.pid.to_string())
             .arg("--expect-game")
             .arg(game.started.to_string())
             .arg(&game.name)
-            .args(["--timed", "30"]);
+            .args(["--timed", seconds]);
         self.sweep.start(cmd)?;
-        self.sweep.quick = quick;
+        self.sweep.mode = mode;
+        self.sweep.approved = false;
         self.sweep.reset_background();
         self.sweep.report = None;
         Ok(())
@@ -149,7 +167,13 @@ impl WinOptApp {
                         .background
                         .progress(ru, self.sweep.pipe.is_none()),
                 );
-            } else if self.sweep.quick {
+            } else if self.sweep.mode == Run::Load {
+                ui.label(if ru {
+                    "Измеряем нагрузку процессов, 15 секунд."
+                } else {
+                    "Sampling process load for 15 seconds."
+                });
+            } else if self.sweep.mode == Run::Quick {
                 ui.label(if ru {
                     "Идёт запись игры и нагрузки, 30 секунд."
                 } else {
@@ -201,6 +225,27 @@ impl WinOptApp {
             }
             self.sweep
                 .quick_job_links(ui, ru, &p, &self.benchmark_processes, self.capture_running);
+            if ui
+                .add_enabled(
+                    !self.capture_running,
+                    egui::Button::new(if ru {
+                        "Нагрузка без прав администратора · 15 с"
+                    } else {
+                        "Process load without admin rights · 15 s"
+                    }),
+                )
+                .clicked()
+            {
+                if let Err(e) = self.launch_sweep(&p, Run::Load) {
+                    self.sweep.status = e.to_string();
+                }
+                return;
+            }
+            ui.small(if ru {
+                "CPU, память и ввод-вывод. Без записи кадров и сохранения файлов."
+            } else {
+                "CPU, memory and I/O. No frame recording or saved files."
+            });
             ui.label("PresentMon");
             ui.text_edit_singleline(&mut self.presentmon_executable);
             self.sweep
@@ -231,7 +276,7 @@ impl WinOptApp {
                 )
                 .clicked()
             {
-                if let Err(e) = self.launch_sweep(&p, true) {
+                if let Err(e) = self.launch_sweep(&p, Run::Quick) {
                     self.sweep.status = e.to_string();
                 }
                 return;
@@ -287,7 +332,7 @@ impl WinOptApp {
                 .clicked()
             {
                 self.sweep.approved = false;
-                if let Err(e) = self.launch_sweep(&p, false) {
+                if let Err(e) = self.launch_sweep(&p, Run::Compare) {
                     self.sweep.status = e.to_string();
                 }
             }
@@ -296,7 +341,55 @@ impl WinOptApp {
     }
 }
 
+fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
+    let game = &r["game"];
+    let Some(name) = game["name"].as_str() else {
+        return;
+    };
+    let cpu = game["window_cpu_percent"].as_f64().unwrap_or_default();
+    let ram = game["peak_ram_bytes"].as_f64().unwrap_or_default() / 1048576.;
+    let io = game["io_bytes"].as_f64().unwrap_or_default() / 1048576.;
+    let available = r["min_available_bytes"].as_f64().unwrap_or_default() / 1073741824.;
+    let busy = r["core_at_least_90_s"].as_f64().unwrap_or_default();
+    let duration = r["duration_s"].as_f64().unwrap_or_default();
+    ui.strong(format!("{name} · PID {} · CPU {cpu:.1}%", r["pid"]));
+    ui.label(if ru {
+        format!("Пик памяти {ram:.0} МиБ · ввод-вывод {io:.1} МиБ · минимум доступной памяти {available:.1} ГиБ")
+    } else {
+        format!("Peak RAM {ram:.0} MiB · I/O {io:.1} MiB · minimum available RAM {available:.1} GiB")
+    });
+    ui.label(if ru {
+        format!("Хотя бы один логический процессор загружен на 90% и выше · ≈{busy:.1} из {duration:.1} с")
+    } else {
+        format!("At least one logical CPU at 90% or more · ≈{busy:.1} of {duration:.1} s")
+    });
+    if let Some(rows) = r["top_other_cpu"].as_array().filter(|v| !v.is_empty()) {
+        ui.small(if ru {
+            "Другие процессы по средней загрузке CPU"
+        } else {
+            "Other processes by average CPU usage"
+        });
+        for row in rows {
+            if let (Some(name), Some(percent)) =
+                (row["name"].as_str(), row["window_cpu_percent"].as_f64())
+            {
+                ui.label(format!("{name} · PID {} · {percent:.1}%", row["pid"]));
+            }
+        }
+    }
+    ui.small(if ru {
+        "Этот замер не определяет FPS, задержку или причину фриза."
+    } else {
+        "This check cannot determine FPS, latency or the cause of a stall."
+    });
+    ui.separator();
+}
+
 fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
+    if r["status"] == "game_load" {
+        show_load(ui, r, ru);
+        return;
+    }
     let coverage = &r["coverage"];
     if coverage["duration_ok"] == false || coverage["consistent"] == false {
         ui.colored_label(egui::Color32::YELLOW, if ru {

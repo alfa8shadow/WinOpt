@@ -37,6 +37,24 @@ pub struct Activity {
 }
 
 pub fn observe(seconds: u32) -> std::io::Result<Activity> {
+    observe_cancellable(seconds, || false)
+}
+
+pub fn observe_cancellable(
+    seconds: u32,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::io::Result<Activity> {
+    let check = |stop: bool| {
+        if stop {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "activity observation cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check(cancelled())?;
     if !(2..=600).contains(&seconds) {
         return Err(std::io::Error::other("expected 2..600 seconds"));
     }
@@ -65,7 +83,9 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
     let mut history = Vec::new();
     let mut previous = 0.;
     for _ in 0..seconds {
+        check(cancelled())?;
         thread::sleep(Duration::from_secs(1));
+        check(cancelled())?;
         refresh(&mut system);
         let elapsed_s = start.elapsed().as_secs_f64();
         let delta = elapsed_s - previous;
@@ -130,4 +150,12 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
 fn rejects_unbounded_runs() {
     assert!(observe(0).is_err());
     assert!(observe(601).is_err());
+}
+
+#[test]
+fn cancelled_observation_never_returns_partial_data() {
+    assert_eq!(
+        observe_cancellable(15, || true).unwrap_err().kind(),
+        std::io::ErrorKind::Interrupted
+    );
 }

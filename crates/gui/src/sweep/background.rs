@@ -371,7 +371,33 @@ fn quick_jobs(report: &Value, game: &ProcessRow, rows: &[ProcessRow]) -> Vec<(us
         || !report["game_name"]
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(&game.name))
-        || report["alignment_slack_s"].as_f64().is_none()
+    {
+        return Vec::new();
+    }
+    if report["status"] == "game_load" {
+        return report["top_other_cpu"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|job| {
+                let name = job["name"].as_str()?;
+                let pid = u32::try_from(job["pid"].as_u64()?).ok()?;
+                let start = job["started_unix_s"].as_u64()?;
+                let cpu = job["window_cpu_percent"].as_f64()?;
+                if pid <= 4
+                    || pid == game.pid
+                    || !(0.05..=100.).contains(&cpu)
+                    || !winopt_optimizer::supports_background_trial(name)
+                {
+                    return None;
+                }
+                rows.iter()
+                    .position(|row| same_instance(row, pid, start, name))
+                    .map(|index| (index, cpu))
+            })
+            .collect();
+    }
+    if report["alignment_slack_s"].as_f64().is_none()
         || report["coverage"]["duration_ok"] != true
         || report["coverage"]["consistent"] != true
     {
@@ -426,7 +452,9 @@ impl Sweep {
         if jobs.is_empty() {
             return;
         }
-        ui.small(if ru {
+        ui.small(if report["status"] == "game_load" {
+            if ru {"Средняя загрузка CPU за весь замер. Выбор только откроет проверку."} else {"Average CPU over the full observation. Selection only opens review."}
+        } else if ru {
             "Пик CPU рядом с длинными кадрами. Совпадение не доказывает причину фриза. Выбор только откроет проверку."
         } else {
             "Peak CPU near long frames. Overlap does not prove a cause. Selecting a job only opens review."
@@ -572,6 +600,10 @@ mod tests {
         });
         assert_eq!(quick_jobs(&report, &game, &jobs), vec![(0, 9.)]);
         assert!(quick_jobs(&report, &row(10, 56, "game.exe"), &jobs).is_empty());
+        let load = serde_json::json!({"status":"game_load","pid":10,"game_started_unix_s":55,"game_name":"game.exe",
+            "top_other_cpu":[{"pid":20,"started_unix_s":66,"name":"7z.exe","window_cpu_percent":3.},
+                {"pid":21,"started_unix_s":78,"name":"ffmpeg.exe","window_cpu_percent":8.}]});
+        assert_eq!(quick_jobs(&load, &game, &jobs), vec![(0, 3.)]);
         report["alignment_slack_s"] = Value::Null;
         assert!(quick_jobs(&report, &game, &jobs).is_empty());
     }

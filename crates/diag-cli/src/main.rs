@@ -1,5 +1,6 @@
 mod experiment;
 mod game;
+mod game_load;
 mod priority;
 mod quick;
 mod target;
@@ -41,7 +42,13 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
         args.first().map(String::as_str),
-        Some("--automatic-run" | "--experiment-run" | "--quick-check" | "--background-trial")
+        Some(
+            "--automatic-run"
+                | "--experiment-run"
+                | "--quick-check"
+                | "--game-load"
+                | "--background-trial"
+        )
     ) {
         ctrlc::set_handler(cancel)?;
         if args.iter().any(|a| a == "--cancel-on-eof") {
@@ -74,6 +81,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
         Some("--background-trial") => priority::run(&args[1..]),
+        Some("--game-load") => game_load::run(&args[1..]),
         Some("--quick-check") => quick::run(&args[1..]),
         Some("--benchmark") => benchmark_report(&args[1..]),
         Some("--compare-workload") => {
@@ -1590,6 +1598,7 @@ fn usage() -> &'static str {
     "WinOpt commands:
   winopt-diag                       Print live CPU, memory, hardware and OS information
   winopt-diag --json                Print live diagnostics as JSON
+  winopt-diag --game-load --process-id <pid> [--expect-game <start-unix-s> <name>] [--timed <2..120>]
   winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
   winopt-diag --benchmark <file>    Summarize measured PresentMon CSV/JSON input
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
