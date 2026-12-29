@@ -237,3 +237,14 @@ coverage, verified restore and delta_during_minus_before. Positive frame
 time deltas indicate slower frames. Each record requires 1000 frames.
 This exploratory pair does not establish a causal improvement. Test the
 complete helper and recorder lifecycle on an isolated Windows machine.
+
+### Latency in priority comparisons
+
+The latency object has independent display, click_to_photon and
+input_to_photon entries. Only status measured carries before and during
+P95 values, counts, source, and signed P50 and P95 deltas in milliseconds.
+Each delta is the second value minus the first. Other statuses are missing,
+mixed_origin and insufficient. Display timing requires matching origins and
+90% frame coverage in each capture. Input and click estimates each need at
+least 40 valid events per capture. This reporting threshold does not imply
+statistical confidence. These estimates never affect automatic selection.

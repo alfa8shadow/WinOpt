@@ -225,7 +225,9 @@ impl FrameRecord {
 }
 
 mod coverage;
+mod latency;
 pub use coverage::CaptureCoverage;
+pub use latency::{LatencyComparison, MIN_INPUT_OBSERVATIONS};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FpsRecord {

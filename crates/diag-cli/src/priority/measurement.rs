@@ -172,6 +172,7 @@ pub(super) fn run(
             "event":"priority_comparison", "restore":end, "game_pid":game.pid, "job_pid":job.pid,
             "normal":{"path":before,"summary":a.summary,"timings":a.timings,"coverage":a.coverage},
             "below_normal":{"path":during,"summary":b.summary,"timings":b.timings,"coverage":b.coverage},
+            "latency":winopt_benchmark::LatencyComparison::between(&a.timings,&b.timings),
             "delta_during_minus_before":{
                 "average_fps":b.summary.average_fps-a.summary.average_fps,
                 "one_percent_low_fps":b.summary.one_percent_low_fps-a.summary.one_percent_low_fps,

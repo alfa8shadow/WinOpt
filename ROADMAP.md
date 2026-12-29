@@ -21,6 +21,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Desktop preferences, optional ten-second sampling, pause on focus loss or capture, event-driven tray and dashboard updates.
 - [x] Opt-in CLI trial to temporarily lower one background encoder or archiver from Normal to BelowNormal. Preview by default, bounded lifetime and guarded readback.
 - [x] Opt-in paired 30-second PresentMon captures before and during a background priority trial in GUI and CLI. Require verified restoration before reporting deltas.
+- [x] Compare estimated click, input and display latency separately during priority trials. Skip sparse data and mismatched display sources.
 - [x] Desktop background job picker with a separate preview, explicit one-shot approval, PID/start-time checks and cancellation.
 - [x] Compare idle and game activity windows in GUI and CLI with duration-weighted CPU and per-process memory and I/O deltas.
 - [x] Link measured background jobs to an optional priority preview by name, PID and start time. Show measured CPU and baseline delta when available.

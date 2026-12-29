@@ -67,7 +67,7 @@ fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> 
     let low = d["one_percent_low_fps"].as_f64()?;
     let p99 = d["p99_frametime_ms"].as_f64()?;
     let stalls = d["frames_at_least_50_ms"].as_i64()?;
-    Some(if ru {
+    let mut message = if ru {
         format!(
             "Приоритет восстановлен. Изменение за одну пару замеров · FPS {fps:+.1} · 1% Low {low:+.1} · P99 {p99:+.2} мс · кадров ≥50 мс {stalls:+}. Для времени кадра меньше значит лучше. Повторите в той же сцене."
         )
@@ -75,7 +75,63 @@ fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> 
         format!(
             "Priority restored. Change in one pair · FPS {fps:+.1} · 1% low {low:+.1} · P99 {p99:+.2} ms · frames ≥50 ms {stalls:+}. Lower frame time is better. Repeat in the same scene."
         )
-    })
+    };
+    let mut has_input = false;
+    for field in ["display", "click_to_photon", "input_to_photon"] {
+        let pair = &r["latency"][field];
+        if pair["status"] != "measured" {
+            continue;
+        }
+        let label = match (field, pair["source"].as_str()?) {
+            ("display", "cpu_to_display") => {
+                if ru {
+                    "CPU → показ"
+                } else {
+                    "CPU to display"
+                }
+            }
+            ("display", "present_to_display") => {
+                if ru {
+                    "Present → показ"
+                } else {
+                    "Present to display"
+                }
+            }
+            ("click_to_photon", "click_to_photon") => {
+                if ru {
+                    "Оценка от клика до показа"
+                } else {
+                    "Estimated click to display"
+                }
+            }
+            ("input_to_photon", "input_to_photon") => {
+                if ru {
+                    "Оценка от ввода до показа"
+                } else {
+                    "Estimated input to display"
+                }
+            }
+            _ => continue,
+        };
+        let before = pair["before_p95_ms"].as_f64()?;
+        let during = pair["during_p95_ms"].as_f64()?;
+        let delta = pair["delta_p95_ms"].as_f64()?;
+        let n = pair["before_count"].as_u64()?;
+        let m = pair["during_count"].as_u64()?;
+        let unit = if ru { "мс" } else { "ms" };
+        message.push_str(&format!(
+            "\n{label} P95 · {before:.2} → {during:.2} {unit} ({delta:+.2} {unit}, n = {n} → {m})"
+        ));
+        has_input |= field != "display";
+    }
+    if !has_input {
+        message.push_str(if ru {
+            "\nНедостаточно данных для сравнения задержки ввода."
+        } else {
+            "\nInsufficient data to compare input latency."
+        });
+    }
+    Some(message)
 }
 
 impl Picker {
@@ -543,6 +599,16 @@ mod tests {
                 .unwrap()
                 .contains("-3.00")
         );
+        assert!(
+            comparison_text(&r, selection, false)
+                .unwrap()
+                .contains("Insufficient data")
+        );
+        r["latency"] = serde_json::json!({"input_to_photon":{
+            "source":"input_to_photon","status":"measured","before_p95_ms":10.0,
+            "during_p95_ms":8.0,"delta_p95_ms":-2.0,"before_count":60,"during_count":53}});
+        let text = comparison_text(&r, selection, true).unwrap();
+        assert!(text.contains("-2.00 мс") && text.contains("60 → 53"));
         r["restore"]["event"] = "job_exited".into();
         assert!(comparison_text(&r, selection, false).is_none());
     }

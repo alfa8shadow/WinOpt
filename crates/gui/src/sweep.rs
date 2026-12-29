@@ -356,8 +356,28 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
                 "Estimated click to display"
             },
         ),
+        (
+            "input_to_photon",
+            if ru {
+                "Оценка от ввода до показа"
+            } else {
+                "Estimated input to display"
+            },
+        ),
     ] {
         if let Some(value) = t[field]["p95_ms"].as_f64() {
+            if matches!(field, "click_to_photon" | "input_to_photon")
+                && t[field]["count"].as_u64().unwrap_or_default()
+                    < winopt_benchmark::MIN_INPUT_OBSERVATIONS as u64
+            {
+                let count = &t[field]["count"];
+                ui.small(if ru {
+                    format!("{label} · мало наблюдений для P95 (n = {count})")
+                } else {
+                    format!("{label} · too few samples for P95 (n = {count})")
+                });
+                continue;
+            }
             ui.label(format!(
                 "{label} P95 · {value:.1} {unit} (n = {})",
                 t[field]["count"]
