@@ -1598,7 +1598,7 @@ fn usage() -> &'static str {
     "WinOpt commands:
   winopt-diag                       Print live CPU, memory, hardware and OS information
   winopt-diag --json                Print live diagnostics as JSON
-  winopt-diag --game-load --process-id <pid> [--expect-game <start-unix-s> <name>] [--timed <2..120>]
+  winopt-diag --game-load --process-id <pid> [--gpu] [--expect-game <start-unix-s> <name>] [--timed <2..120>]
   winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
   winopt-diag --benchmark <file>    Summarize measured PresentMon CSV/JSON input
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>

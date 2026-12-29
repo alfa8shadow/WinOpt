@@ -1,3 +1,4 @@
+pub mod limits;
 use nvml_wrapper::{
     Nvml, enum_wrappers::device::TemperatureSensor, error::NvmlError,
     struct_wrappers::device::Utilization,

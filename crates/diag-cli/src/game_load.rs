@@ -148,9 +148,16 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     );
     let game = GameProcess::resolve(None, Some(pid))?;
     game.check_selection(args)?;
+    let gpu_requested = args.iter().any(|a| a == "--gpu");
+    let mut monitor = gpu_requested
+        .then(winopt_gpu::limits::Monitor::open)
+        .flatten();
     let mut lowest = None;
     let helper = std::process::id();
     let activity = observe_with_samples(seconds, cancelled, |system, elapsed| {
+        if let Some(gpu) = &mut monitor {
+            gpu.sample(elapsed);
+        }
         let rows = system
             .processes()
             .values()
@@ -167,6 +174,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     game.verify()?;
     ensure!(!cancelled(), "cancelled");
     let mut output = report(&activity, &game, helper)?;
+    if gpu_requested {
+        output["gpu_limits"] =
+            serde_json::to_value(monitor.map(|m| m.finish()).unwrap_or_default())?;
+    }
     output["memory_low_point"] = lowest.context("missing memory observation")?.detail;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())

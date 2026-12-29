@@ -14,6 +14,7 @@ pub(super) struct Sweep {
     pipe: Option<ChildStdin>,
     approved: bool,
     mode: Run,
+    gpu_limits: bool,
     background: background::Picker,
     report: Option<serde_json::Value>,
     budget: u8,
@@ -27,6 +28,7 @@ impl Default for Sweep {
             pipe: None,
             approved: false,
             mode: Run::Compare,
+            gpu_limits: false,
             background: Default::default(),
             report: None,
             budget: 1,
@@ -116,6 +118,9 @@ impl WinOptApp {
         let seconds = match mode {
             Run::Load => {
                 cmd.arg("--game-load");
+                if self.sweep.gpu_limits {
+                    cmd.arg("--gpu");
+                }
                 "15"
             }
             Run::Quick => {
@@ -225,6 +230,8 @@ impl WinOptApp {
             }
             self.sweep
                 .quick_job_links(ui, ru, &p, &self.benchmark_processes, self.capture_running);
+            ui.checkbox(&mut self.sweep.gpu_limits, if ru {"Проверить нагрев и ограничения NVIDIA"} else {"Check NVIDIA temperature and limits"})
+                .on_hover_text(if ru {"Только на время замера нагрузки. Обращение к датчикам может разбудить дискретную видеокарту."}else{"Only during the load check. Reading sensors can wake a discrete GPU."});
             if ui
                 .add_enabled(
                     !self.capture_running,
@@ -353,7 +360,56 @@ fn show_process_bytes(ui: &mut egui::Ui, rows: &serde_json::Value, field: &str, 
     }
 }
 
+fn show_gpu_limits(ui: &mut egui::Ui, devices: &[serde_json::Value], ru: bool) {
+    if devices.is_empty() {
+        ui.small(if ru {
+            "Датчики NVIDIA недоступны."
+        } else {
+            "NVIDIA telemetry unavailable."
+        });
+        return;
+    }
+    for gpu in devices {
+        let name = gpu["name"].as_str().unwrap_or("NVIDIA");
+        let value = |key: &str| {
+            gpu[key]
+                .as_u64()
+                .map_or_else(|| "—".into(), |v| v.to_string())
+        };
+        let peak = value("peak_temperature_c");
+        let utilization = value("peak_utilization_percent");
+        ui.strong(if ru {
+            format!("{name} · пики за замер · {peak} °C · {utilization}%")
+        } else {
+            format!("{name} · observed peaks · {peak} °C · {utilization}%")
+        });
+        let ratio =
+            |count: &str, observed: &str| match (gpu[count].as_u64(), gpu[observed].as_u64()) {
+                (Some(n), Some(m)) if m > 0 => format!("{n}/{m}"),
+                _ => "—".to_owned(),
+            };
+        let thermal = ratio("thermal_samples", "thermal_observed");
+        let power = ratio("power_cap_samples", "power_cap_observed");
+        ui.label(if ru {
+            format!("Отсчёты с ограничениями · нагрев {thermal} · лимит мощности {power}")
+        } else {
+            format!("Samples reporting limits · thermal {thermal} · power cap {power}")
+        });
+        if gpu["thermal_samples"].as_u64().is_some_and(|n| n > 0) {
+            ui.label(if ru {"Драйвер сообщил о снижении частоты из-за нагрева. Сравните ту же сцену после остывания."}else{"The driver reported thermal slowdown. Compare the same scene after cooling down."});
+        }
+    }
+    ui.small(if ru {
+        "Данные всей видеокарты. Прочерк означает отсутствие данных."
+    } else {
+        "Device-wide observations. A dash means unavailable."
+    });
+}
+
 fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
+    if let Some(devices) = r["gpu_limits"].as_array() {
+        show_gpu_limits(ui, devices, ru);
+    }
     let game = &r["game"];
     let Some(name) = game["name"].as_str() else {
         return;
