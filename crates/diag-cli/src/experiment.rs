@@ -320,7 +320,8 @@ pub fn run_report(args: &[String]) -> Result<Value> {
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(&experiment)?;
 
-    if !current_active_plan()?.eq_ignore_ascii_case(&original_guid)
+    if super::cancelled()
+        || !current_active_plan()?.eq_ignore_ascii_case(&original_guid)
         || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
     {
         storage.mark_failed(&transaction_id, unix_ms()?)?;
@@ -476,7 +477,7 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         }
     };
 
-    let analysis = match evaluate_with_fps_budget(
+    let mut analysis = match evaluate_with_fps_budget(
         &baseline,
         &aa,
         &paired,
@@ -504,6 +505,11 @@ pub fn run_report(args: &[String]) -> Result<Value> {
             return Err(anyhow::anyhow!(error)).context("paired statistical analysis failed");
         }
     };
+    if super::cancelled()
+        || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
+    {
+        analysis.decision = ExperimentDecision::Inconclusive;
+    }
     experiment.statistical_analysis = Some(serde_json::to_value(&analysis)?);
 
     let (decision, verification, rollback, final_state) = match analysis.decision {
@@ -864,7 +870,12 @@ fn activate_and_settle_plan(
             "active power plan changed before paired capture; expected {expected_guid}, observed {active}"
         );
     }
-    thread::sleep(paired.settle);
+    for _ in 0..paired.settle.as_secs() * 5 {
+        if super::cancelled() {
+            bail!("experiment cancelled");
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
     let settled = current_active_plan()?;
     if !settled.eq_ignore_ascii_case(expected_guid) {
         bail!(
@@ -948,6 +959,9 @@ fn capture_sample(
     if context.require_ac && super::detect_ac_power_status() != Some(true) {
         bail!("AC power unavailable before capture");
     }
+    if super::cancelled() {
+        bail!("experiment cancelled");
+    }
     let start = unix_ms()?;
     let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
     if let Some(name) = context.process_name {
@@ -966,7 +980,7 @@ fn capture_sample(
         PresentMonCapture::start(context.presentmon.to_path_buf(), output.clone(), &arguments)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let status = capture
-        .wait_timed(context.capture_seconds)
+        .wait_cancellable(context.capture_seconds, super::cancelled)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let end = unix_ms()?;
     if !status.success() || !output.is_file() {
@@ -1055,131 +1069,14 @@ fn rollback_power_plan(
     original_guid: &str,
     candidate_guid: &str,
 ) -> Result<Value> {
-    let timestamp = unix_ms().unwrap_or(0);
-    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
-        storage.mark_failed(transaction_id, timestamp)?;
-        return Err(error).context("could not persist the rollback requirement");
-    }
-
-    let current = match current_active_plan() {
-        Ok(value) => value,
-        Err(error) => {
-            let _ = storage.mark_failed(transaction_id, timestamp);
-            return Err(error).context("cannot inspect active plan before rollback");
-        }
-    };
-
-    if current.eq_ignore_ascii_case(original_guid) {
-        record_power_operation(
-            storage,
-            transaction_id,
-            original_guid,
-            candidate_guid,
-            Some(json!(original_guid)),
-            "restored_verified",
-            timestamp,
-        )?;
-        storage.mark_rolled_back(transaction_id, timestamp)?;
-        return Ok(
-            json!({"attempted":false,"restored":true,"reason":"original plan is already active"}),
-        );
-    }
-
-    if !current.eq_ignore_ascii_case(candidate_guid) {
-        record_power_operation(
-            storage,
-            transaction_id,
-            original_guid,
-            candidate_guid,
-            Some(json!(current)),
-            "restore_conflict",
-            timestamp,
-        )?;
-        storage.mark_failed(transaction_id, timestamp)?;
-        return Ok(json!({
-            "attempted":false,"restored":false,
-            "reason":"active plan changed independently; refusing to overwrite it",
-            "observed_power_plan":current,
-        }));
-    }
-
-    // Re-check immediately before issuing powercfg /setactive.
-    let immediately_before_restore = match current_active_plan() {
-        Ok(value) => value,
-        Err(error) => {
-            storage.mark_failed(transaction_id, timestamp)?;
-            return Err(error).context("cannot re-check active plan immediately before rollback");
-        }
-    };
-    if immediately_before_restore.eq_ignore_ascii_case(original_guid) {
-        record_power_operation(
-            storage,
-            transaction_id,
-            original_guid,
-            candidate_guid,
-            Some(json!(original_guid)),
-            "restored_verified",
-            timestamp,
-        )?;
-        storage.mark_rolled_back(transaction_id, timestamp)?;
-        return Ok(json!({
-            "attempted": false,
-            "restored": true,
-            "reason": "original plan was restored independently before WinOpt rollback",
-        }));
-    }
-    if !immediately_before_restore.eq_ignore_ascii_case(candidate_guid) {
-        record_power_operation(
-            storage,
-            transaction_id,
-            original_guid,
-            candidate_guid,
-            Some(json!(immediately_before_restore)),
-            "restore_conflict",
-            timestamp,
-        )?;
-        storage.mark_failed(transaction_id, timestamp)?;
-        return Ok(json!({
-            "attempted": false,
-            "restored": false,
-            "reason": "active plan changed independently immediately before rollback; refusing to overwrite it",
-            "observed_power_plan": immediately_before_restore,
-        }));
-    }
-
-    let command_error = set_active(original_guid)
-        .err()
-        .map(|error| error.to_string());
-    let final_active = current_active_plan().ok();
-    let restored = final_active
-        .as_deref()
-        .map(|value| value.eq_ignore_ascii_case(original_guid))
-        .unwrap_or(false);
-    record_power_operation(
+    let observed = winopt_recovery::restore::compensate_power(
         storage,
         transaction_id,
-        original_guid,
-        candidate_guid,
-        final_active.as_ref().map(|value| json!(value)),
-        if restored {
-            "restored_verified"
-        } else {
-            "rollback_failed"
-        },
-        timestamp,
+        &json!(original_guid),
+        &json!(candidate_guid),
+        unix_ms().unwrap_or_default(),
     )?;
-    if restored {
-        storage.mark_rolled_back(transaction_id, timestamp)?;
-    } else {
-        storage.mark_failed(transaction_id, timestamp)?;
-    }
-    Ok(json!({
-        "attempted":true,
-        "restored":restored,
-        "verified":restored,
-        "observed_power_plan":final_active,
-        "restore_command_error":command_error,
-    }))
+    Ok(json!({"restored":true,"verified":true,"observed_power_plan":observed}))
 }
 
 fn record_power_operation(

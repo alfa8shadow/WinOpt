@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod startup;
+mod sweep;
 #[cfg(windows)]
 mod tray;
 
@@ -234,6 +235,7 @@ impl Diagnostics {
     }
 }
 struct WinOptApp {
+    sweep: sweep::Sweep,
     diagnostics: Diagnostics,
     telemetry_thread: Option<JoinHandle<()>>,
     telemetry_shutdown: Arc<AtomicBool>,
@@ -406,6 +408,7 @@ impl WinOptApp {
         let _ = (start_in_background, egui_context);
 
         Ok(Self {
+            sweep: Default::default(),
             diagnostics: Diagnostics::default(),
             dark: true,
             expert: false,
@@ -423,7 +426,7 @@ impl WinOptApp {
             selected_section: Section::Dashboard,
             hardware: HardwareReport::detect(),
             os: OsReport::detect(),
-            restore_database_path: String::new(),
+            restore_database_path: "winopt-transactions.db".into(),
             restore_report: None,
             restore_error: None,
             benchmark_path: String::new(),
@@ -443,7 +446,7 @@ impl WinOptApp {
             active_capture: None,
             power_status: get_state().ok(),
             power_error: None,
-            power_database_path: String::new(),
+            power_database_path: "winopt-transactions.db".into(),
             power_target_guid: String::new(),
             power_approved: false,
             power_transaction_id: None,
@@ -960,6 +963,7 @@ impl WinOptApp {
                 .cmp(&right.name.to_ascii_lowercase())
                 .then(left.pid.cmp(&right.pid))
         });
+        self.benchmark_selected_process = None;
         self.benchmark_processes = processes;
         self.capture_status = Some(format!(
             "Enumerated {} running processes.",
@@ -1262,7 +1266,19 @@ impl WinOptApp {
             .show(ui, |ui| {
                 ui.label(self.localizer.text(TextKey::HelpOptimizerText));
             });
-        if ui.button("Refresh power plans").clicked() {
+        self.sweep_controls(ui);
+        if self.busy() {
+            return;
+        }
+        let ru = self.localizer.language() == Language::Russian;
+        if ui
+            .button(if ru {
+                "Обновить список схем"
+            } else {
+                "Refresh power plans"
+            })
+            .clicked()
+        {
             match get_state() {
                 Ok(state) => {
                     self.power_status = Some(state);
@@ -1274,36 +1290,69 @@ impl WinOptApp {
         match &self.power_status {
             Some(state) => {
                 for plan in &state.plans {
-                    ui.label(format!(
-                        "{} — {}{}",
-                        plan.guid,
-                        plan.name,
-                        if plan.active { " [ACTIVE]" } else { "" }
-                    ));
+                    let label = if plan.active {
+                        format!("● {}", plan.name)
+                    } else {
+                        plan.name.to_owned()
+                    };
+                    if ui
+                        .selectable_label(self.power_target_guid == plan.guid, label)
+                        .clicked()
+                    {
+                        self.power_target_guid.clone_from(&plan.guid);
+                        self.power_approved = false;
+                    }
                 }
             }
             None => {
-                ui.label("Power-plan state is unavailable.");
+                ui.label(if ru {
+                    "Не удалось получить список схем."
+                } else {
+                    "Power-plan state is unavailable."
+                });
             }
         }
         ui.separator();
         ui.checkbox(
             &mut self.power_approved,
-            "I approve this reversible power-plan change",
+            if ru {
+                "Разрешаю обратимое изменение схемы питания"
+            } else {
+                "I approve this reversible power-plan change"
+            },
         );
         ui.horizontal(|ui| {
-            ui.label("Target GUID:");
+            ui.label(if ru {
+                "GUID выбранной схемы"
+            } else {
+                "Target GUID:"
+            });
             ui.text_edit_singleline(&mut self.power_target_guid);
         });
         ui.horizontal(|ui| {
-            ui.label("Transaction database:");
+            ui.label(if ru {
+                "База восстановления"
+            } else {
+                "Transaction database:"
+            });
             ui.text_edit_singleline(&mut self.power_database_path);
         });
-        if ui.button("Apply approved power plan").clicked() {
+        if ui
+            .button(if ru {
+                "Применить выбранную схему"
+            } else {
+                "Apply approved power plan"
+            })
+            .clicked()
+        {
             self.apply_power_plan_from_gui();
         }
         ui.horizontal(|ui| {
-            ui.label("Transaction ID:");
+            ui.label(if ru {
+                "Номер операции"
+            } else {
+                "Transaction ID:"
+            });
             let text = self.power_transaction_id.as_deref().unwrap_or("");
             let mut editable = text.to_owned();
             if ui.text_edit_singleline(&mut editable).changed() {
@@ -1311,13 +1360,23 @@ impl WinOptApp {
                     (!editable.trim().is_empty()).then(|| editable.trim().to_owned());
             }
         });
-        if ui.button("Restore approved transaction").clicked() {
+        if ui
+            .button(if ru {
+                "Вернуть прежнюю схему"
+            } else {
+                "Restore approved transaction"
+            })
+            .clicked()
+        {
             self.restore_power_plan_from_gui();
         }
         if let Some(error) = &self.power_error {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
         ui.separator();
+        if !self.expert {
+            return;
+        }
         ui.heading("Automatic candidate assessment (read-only)");
         ui.label(
             "This GUI section evaluates candidate eligibility only. It never applies a system change.",
@@ -1386,9 +1445,7 @@ impl WinOptApp {
         if let Some(status) = &self.automatic_status_text {
             ui.label(status);
         }
-        ui.label(
-            "Measured paired experiments and automatic power-plan selection run through the diagnostic CLI. GUI restore actions above always use the saved transaction and verify the current plan before rollback.",
-        );
+        ui.label("Restore actions check the saved transaction and the current plan.");
     }
 
     fn apply_power_plan_from_gui(&mut self) {
@@ -1397,6 +1454,7 @@ impl WinOptApp {
             self.power_error = Some("Explicit approval is required.".to_owned());
             return;
         }
+        self.power_approved = false;
         let target = self.power_target_guid.trim().to_owned();
         let database = self.power_database_path.trim().to_owned();
         if target.is_empty() || database.is_empty() {
@@ -1589,120 +1647,8 @@ impl WinOptApp {
             self.power_error = Some("Transaction ID is required.".to_owned());
             return;
         };
-        let mut storage = match Storage::open(Path::new(&database)) {
-            Ok(storage) => storage,
-            Err(error) => {
-                self.power_error = Some(error.to_string());
-                return;
-            }
-        };
-        let record = match storage.get_transaction(&transaction_id) {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                self.power_error = Some("Transaction was not found.".to_owned());
-                return;
-            }
-            Err(error) => {
-                self.power_error = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(operation) = record
-            .operations
-            .iter()
-            .find(|operation| operation.setting_id == "power.active_scheme")
-        else {
-            self.power_error =
-                Some("Transaction does not contain a power-plan operation.".to_owned());
-            return;
-        };
-        let Some(original) = operation.original_value.as_str() else {
-            self.power_error = Some("Stored original GUID is invalid.".to_owned());
-            return;
-        };
-        let Some(proposed) = operation.proposed_value.as_str() else {
-            self.power_error = Some("Stored proposed GUID is invalid.".to_owned());
-            return;
-        };
-        let current = match get_state() {
-            Ok(state) => state.active_guid,
-            Err(error) => {
-                self.power_error = Some(format!("Could not inspect active power plan: {error}"));
-                return;
-            }
-        };
-        if current
-            .as_deref()
-            .map(|guid| guid.eq_ignore_ascii_case(proposed))
-            != Some(true)
-        {
-            self.power_error = Some(
-                "Active power plan changed since this transaction; restore was refused.".to_owned(),
-            );
-            return;
-        }
-        let now = match unix_ms() {
-            Ok(now) => now,
-            Err(error) => {
-                self.power_error = Some(error);
-                return;
-            }
-        };
-        if let Err(error) = storage.require_rollback(&transaction_id, now) {
-            self.power_error = Some(format!("Could not record rollback intent: {error}"));
-            return;
-        }
-        let original_value = serde_json::json!(original);
-        if let Err(error) = set_active(original) {
-            let observed = get_state()
-                .ok()
-                .and_then(|state| state.active_guid)
-                .map(serde_json::Value::String);
-            let record_result = storage.record_setting_operation(
-                &transaction_id,
-                winopt_storage::SettingOperationInput {
-                    setting_id: "power.active_scheme",
-                    original_value: &original_value,
-                    proposed_value: &operation.proposed_value,
-                    applied_value: observed.as_ref(),
-                    status: "rollback_failed",
-                    recorded_at_unix_ms: now,
-                },
-            );
-            let state_result = storage.mark_failed(&transaction_id, now);
-            self.power_error = Some(format!(
-                "Power-plan restore failed: {error}; transaction record: {}; final state: {}",
-                record_result
-                    .err()
-                    .map_or_else(|| "saved".to_owned(), |error| error.to_string()),
-                state_result
-                    .err()
-                    .map_or_else(|| "saved".to_owned(), |error| error.to_string())
-            ));
-            return;
-        }
-        if let Err(error) = storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: "power.active_scheme",
-                original_value: &original_value,
-                proposed_value: &operation.proposed_value,
-                applied_value: Some(&original_value),
-                status: "restored_verified",
-                recorded_at_unix_ms: now,
-            },
-        ) {
-            self.power_error = Some(format!(
-                "Power plan was restored, but the outcome could not be recorded: {error}"
-            ));
-            return;
-        }
-        if let Err(error) = storage.mark_rolled_back(&transaction_id, now) {
-            self.power_error = Some(format!(
-                "Power plan was restored, but transaction state could not be updated: {error}"
-            ));
-            return;
-        }
+        self.power_approved = false;
+        self.power_error = restore_record(&database, &transaction_id, true).err();
         self.power_status = get_state().ok();
     }
 
@@ -1821,152 +1767,17 @@ impl WinOptApp {
                 Some("No Registry transaction ID is available for rollback.".to_owned());
             return;
         };
-        let mut storage = match Storage::open(&self.registry_database) {
-            Ok(storage) => storage,
-            Err(error) => {
-                self.registry_status_text =
-                    Some(format!("Transaction database open failed: {error}"));
-                return;
-            }
-        };
-        let record = match storage.get_transaction(&transaction_id) {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                self.registry_status_text = Some("Registry transaction was not found.".to_owned());
-                return;
-            }
-            Err(error) => {
-                self.registry_status_text = Some(format!("Transaction lookup failed: {error}"));
-                return;
-            }
-        };
-        let Some(operation) = record
-            .operations
-            .iter()
-            .find(|operation| operation.setting_id.starts_with("registry:"))
-        else {
-            self.registry_status_text =
-                Some("Transaction contains no Registry operation.".to_owned());
-            return;
-        };
-        let original = match serde_json::from_value::<winopt_registry::RegistryState>(
-            operation.original_value.clone(),
-        ) {
-            Ok(state) => state,
-            Err(error) => {
-                self.registry_status_text =
-                    Some(format!("Original Registry snapshot is invalid: {error}"));
-                return;
-            }
-        };
-        let proposed: RegistryData = match serde_json::from_value(operation.proposed_value.clone())
-        {
-            Ok(value) => value,
-            Err(error) => {
-                self.registry_status_text =
-                    Some(format!("Proposed Registry value is invalid: {error}"));
-                return;
-            }
-        };
-        let now = match unix_ms() {
-            Ok(now) => now,
-            Err(error) => {
-                self.registry_status_text = Some(error);
-                return;
-            }
-        };
-        if let Err(error) = storage.require_rollback(&transaction_id, now) {
-            self.registry_status_text = Some(format!("Could not record rollback intent: {error}"));
+        if !self.registry_approved {
+            self.registry_status_text = Some("Confirm the restore operation first.".into());
             return;
         }
-        match WindowsRegistry.restore_if_unchanged(&original, &proposed) {
-            Ok(()) => {
-                let restored = match WindowsRegistry.inspect(
-                    &original.hive,
-                    &original.key,
-                    &original.value_name,
-                ) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        self.registry_status_text = Some(format!(
-                            "Registry restore command succeeded, but verification failed: {error}"
-                        ));
-                        return;
-                    }
-                };
-                let exact = restored.existed == original.existed
-                    && restored.kind == original.kind
-                    && restored.value == original.value;
-                if !exact {
-                    let state_error = storage.mark_failed(&transaction_id, now).err();
-                    self.registry_status_text = Some(format!(
-                        "Registry restore did not match the original snapshot; transaction marked failed{}",
-                        state_error.map_or_else(String::new, |error| format!(": {error}"))
-                    ));
-                    return;
-                }
-                let restored_value = match serde_json::to_value(&restored) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        self.registry_status_text = Some(format!(
-                            "Registry value was restored, but verification could not be recorded: {error}"
-                        ));
-                        return;
-                    }
-                };
-                if let Err(error) = storage.record_setting_operation(
-                    &transaction_id,
-                    winopt_storage::SettingOperationInput {
-                        setting_id: &operation.setting_id,
-                        original_value: &operation.original_value,
-                        proposed_value: &operation.proposed_value,
-                        applied_value: Some(&restored_value),
-                        status: "restored_verified",
-                        recorded_at_unix_ms: now,
-                    },
-                ) {
-                    self.registry_status_text = Some(format!(
-                        "Registry value was restored, but outcome could not be recorded: {error}"
-                    ));
-                    return;
-                }
-                if let Err(error) = storage.mark_rolled_back(&transaction_id, now) {
-                    self.registry_status_text = Some(format!(
-                        "Registry value was restored, but transaction state could not be updated: {error}"
-                    ));
-                    return;
-                }
-                self.registry_status_text =
-                    Some("Registry original state restored and verified.".to_owned());
-            }
-            Err(error) => {
-                let observed = WindowsRegistry
-                    .inspect(&original.hive, &original.key, &original.value_name)
-                    .ok()
-                    .and_then(|state| serde_json::to_value(state).ok());
-                let record_result = storage.record_setting_operation(
-                    &transaction_id,
-                    winopt_storage::SettingOperationInput {
-                        setting_id: &operation.setting_id,
-                        original_value: &operation.original_value,
-                        proposed_value: &operation.proposed_value,
-                        applied_value: observed.as_ref(),
-                        status: "rollback_failed",
-                        recorded_at_unix_ms: now,
-                    },
-                );
-                let state_result = storage.mark_failed(&transaction_id, now);
-                self.registry_status_text = Some(format!(
-                    "Registry rollback failed: {error}; operation record: {}; transaction state: {}",
-                    record_result
-                        .err()
-                        .map_or_else(|| "saved".to_owned(), |error| error.to_string()),
-                    state_result
-                        .err()
-                        .map_or_else(|| "saved".to_owned(), |error| error.to_string())
-                ));
-            }
-        }
+        self.registry_approved = false;
+        self.registry_status_text = Some(
+            match restore_record(&self.registry_database, &transaction_id, false) {
+                Ok(()) => "Original value verified.".into(),
+                Err(e) => e,
+            },
+        );
     }
 
     fn apply_registry_from_gui(&mut self) {
@@ -1975,6 +1786,7 @@ impl WinOptApp {
             self.registry_status_text = Some("Explicit Registry approval is required.".to_owned());
             return;
         }
+        self.registry_approved = false;
         let proposed = match self.registry_kind.to_ascii_lowercase().as_str() {
             "dword" => match self.registry_value.parse::<u32>() {
                 Ok(value) => RegistryData::U32(value),
@@ -2417,6 +2229,7 @@ impl WinOptApp {
         if let Some(error) = &self.restore_error {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
+        let ru = self.localizer.language() == Language::Russian;
         if let Some(report) = &self.restore_report {
             if report.has_pending_transactions() {
                 for transaction in &report.pending_transactions {
@@ -2426,6 +2239,34 @@ impl WinOptApp {
                             transaction.intent.transaction_id, transaction.state
                         ));
                         ui.label(&transaction.intent.description);
+                        if let [op] = transaction.operations.as_slice() {
+                            ui.label(format!("{} → {}", op.original_value, op.proposed_value));
+                            if ui
+                                .button(if ru {
+                                    "Перейти к подтверждению отката"
+                                } else {
+                                    "Review restore"
+                                })
+                                .clicked()
+                            {
+                                if op.setting_id == "power.active_scheme" {
+                                    self.power_database_path =
+                                        self.restore_database_path.trim().to_owned();
+                                    self.power_transaction_id =
+                                        Some(transaction.intent.transaction_id.clone());
+                                    self.power_approved = false;
+                                    self.selected_section = Section::Optimizer;
+                                } else if op.setting_id.starts_with("registry:") {
+                                    self.registry_database =
+                                        self.restore_database_path.trim().to_owned();
+                                    self.registry_transaction_id =
+                                        Some(transaction.intent.transaction_id.clone());
+                                    self.registry_approved = false;
+                                    self.expert = true;
+                                    self.selected_section = Section::Settings;
+                                }
+                            }
+                        }
                         ui.label(format!(
                             "Recorded snapshots: {}",
                             transaction.snapshots.len()
@@ -2532,6 +2373,7 @@ impl Drop for WinOptApp {
 
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_sweep();
         self.refresh_readings();
 
         #[cfg(windows)]
@@ -2563,8 +2405,10 @@ impl eframe::App for WinOptApp {
             }
         }
 
-        let pause =
-            !self.live || self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false));
+        let pause = self.busy()
+            || !self.live
+            || self.hidden
+            || context.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.paused.swap(pause, Ordering::AcqRel) != pause
             && let Some(worker) = &self.telemetry_thread
         {
@@ -2682,6 +2526,9 @@ impl eframe::App for WinOptApp {
                 });
             });
         egui::CentralPanel::default().show(context, |ui| {
+            if self.busy() {
+                self.selected_section = Section::Optimizer;
+            }
             egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
                 Section::Dashboard => self.dashboard(ui),
                 Section::Hardware => self.hardware(ui),
@@ -2708,85 +2555,22 @@ fn rollback_power_plan_gui(
     proposed_value: &serde_json::Value,
     timestamp: u64,
 ) -> Result<(), String> {
-    let mut persistence_errors = Vec::new();
-    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
-        persistence_errors.push(format!("rollback intent: {error}"));
-    }
-    let original = original_value
-        .as_str()
-        .ok_or_else(|| "stored original power plan GUID is invalid".to_owned())?;
-    let read = || {
-        get_state()
-            .map_err(|e| e.to_string())?
-            .active_guid
-            .ok_or_else(|| "unknown power plan".to_string())
-    };
-    let restore_error = (|| -> Result<(), String> {
-        let active = read()?;
-        if active.eq_ignore_ascii_case(original) {
-            return Ok(());
-        }
-        if !proposed_value
-            .as_str()
-            .is_some_and(|id| active.eq_ignore_ascii_case(id))
-        {
-            return Err("independent power plan change".into());
-        }
-        set_active(original).map_err(|e| e.to_string())
-    })()
-    .err();
-    let observed = read().ok().map(serde_json::Value::String);
-    let restore_error = restore_error.or_else(|| {
-        (!observed
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .is_some_and(|id| id.eq_ignore_ascii_case(original)))
-        .then(|| "restore not verified".to_owned())
-    });
-    let status = if restore_error.is_some() {
-        "rollback_failed"
-    } else {
-        "rollback_applied"
-    };
-    if let Err(error) = storage.record_setting_operation(
+    winopt_recovery::restore::compensate_power(
+        storage,
         transaction_id,
-        winopt_storage::SettingOperationInput {
-            setting_id: "power.active_scheme",
-            original_value,
-            proposed_value,
-            applied_value: observed.as_ref(),
-            status,
-            recorded_at_unix_ms: timestamp,
-        },
-    ) {
-        persistence_errors.push(format!("rollback result: {error}"));
-    }
-    let state_result = if restore_error.is_some() {
-        storage.mark_failed(transaction_id, timestamp)
-    } else {
-        storage.mark_rolled_back(transaction_id, timestamp)
-    };
-    if let Err(error) = state_result {
-        persistence_errors.push(format!("final transaction state: {error}"));
-    }
-    if let Some(error) = restore_error {
-        return Err(format!(
-            "system restore failed: {error}{}",
-            if persistence_errors.is_empty() {
-                String::new()
-            } else {
-                format!("; database errors: {}", persistence_errors.join("; "))
-            }
-        ));
-    }
-    if persistence_errors.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "system restore succeeded but transaction could not be fully recorded: {}",
-            persistence_errors.join("; ")
-        ))
-    }
+        original_value,
+        proposed_value,
+        timestamp,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn restore_record(database: &str, id: &str, power: bool) -> Result<(), String> {
+    let mut storage = Storage::open(database).map_err(|e| e.to_string())?;
+    winopt_recovery::restore::restore_saved(&mut storage, id, power, unix_ms()?)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn registry_state_matches(

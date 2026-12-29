@@ -45,6 +45,10 @@ pub fn diagnose_presentmon_elevation(presentmon: impl AsRef<Path>) -> ElevationD
 }
 
 fn is_elevated() -> bool {
+    static ELEVATION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATION.get_or_init(query_elevation)
+}
+fn query_elevation() -> bool {
     let output = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -89,7 +93,10 @@ impl PresentMonCapture {
             ));
         }
         let mut command = Command::new(&executable);
-        command.args(arguments);
+        command
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
         let child = command
             .spawn()
             .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))?;
@@ -109,8 +116,21 @@ impl PresentMonCapture {
     }
 
     pub fn wait_timed(&mut self, seconds: u32) -> Result<ExitStatus, BenchmarkError> {
+        self.wait_cancellable(seconds, || false)
+    }
+    pub fn wait_cancellable(
+        &mut self,
+        seconds: u32,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<ExitStatus, BenchmarkError> {
         let started = std::time::Instant::now();
         loop {
+            if cancel() {
+                self.stop()?;
+                return Err(BenchmarkError::CaptureUnavailable(
+                    "capture cancelled".into(),
+                ));
+            }
             let child = self
                 .child
                 .as_mut()

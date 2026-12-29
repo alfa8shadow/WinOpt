@@ -27,8 +27,28 @@ use winopt_rollback::TransactionIntent;
 use winopt_storage::{BenchmarkSession, Storage};
 use winopt_telemetry::sample;
 
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn cancelled() -> bool {
+    CANCELLED.load(std::sync::atomic::Ordering::Acquire)
+}
+fn cancel() {
+    CANCELLED.store(true, std::sync::atomic::Ordering::Release);
+}
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--automatic-run" | "--experiment-run")
+    ) {
+        ctrlc::set_handler(cancel)?;
+        if args.iter().any(|a| a == "--cancel-on-eof") {
+            std::thread::spawn(|| {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                cancel();
+            });
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
         Some("--benchmark") => benchmark_report(&args[1..]),
@@ -721,6 +741,16 @@ fn automatic_run(args: &[String]) -> Result<()> {
         option_value(args, "--database").context("--automatic-run requires --database <file>")?;
     let capture_dir =
         option_value(args, "--capture-dir").unwrap_or_else(|| PathBuf::from("winopt-captures"));
+    let lock = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(format!("{}.session.lock", database.display()))?;
+    lock.try_lock()
+        .context("another session owns this database")?;
+    if !Storage::open(&database)?.pending_transactions()?.is_empty() {
+        bail!("inspect pending changes with --restore-db first");
+    }
     let assessment = assess_automatic(true, policy, &candidates, &[]);
     let selected_candidates: Vec<_> = candidates
         .into_iter()
@@ -731,6 +761,12 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let mut scores = Vec::new();
 
     for candidate in &selected_candidates {
+        if cancelled() {
+            bail!("selection cancelled");
+        }
+        if !current_active_plan()?.eq_ignore_ascii_case(&original_guid) {
+            bail!("active plan changed before candidate test");
+        }
         let plan = state
             .plans
             .iter()
@@ -921,6 +957,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
             "--database".to_owned(),
             database.display().to_string(),
         ];
+        if cancelled() {
+            bail!("selection cancelled before final apply");
+        }
         Some(power_set_report(&apply_args)?)
     } else {
         None
@@ -1136,46 +1175,9 @@ fn registry_restore(args: &[String]) -> Result<()> {
     let database = option_value(args, "--database")
         .context("--registry-restore requires --database <database>")?;
     let mut storage = Storage::open(&database)?;
-    let record = storage
-        .get_transaction(transaction_id)?
-        .with_context(|| format!("transaction {transaction_id} was not found"))?;
-    let operation = record
-        .operations
-        .iter()
-        .find(|operation| operation.setting_id.starts_with("registry:"))
-        .context("transaction does not contain a registry operation")?;
-    let original: winopt_registry::RegistryState =
-        serde_json::from_value(operation.original_value.clone())?;
-    let proposed: RegistryData = serde_json::from_value(operation.proposed_value.clone())?;
-    storage.require_rollback(transaction_id, unix_ms()?)?;
-    if WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name)? != original {
-        WindowsRegistry
-            .restore_if_unchanged(&original, &proposed)
-            .map_err(|error| anyhow::anyhow!("failed to restore registry value: {error}"))?;
-    }
-    let restored = WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name)?;
-    let exact = restored.existed == original.existed
-        && restored.kind == original.kind
-        && restored.value == original.value;
-    if !exact {
-        storage.require_rollback(transaction_id, unix_ms()?)?;
-        storage.mark_failed(transaction_id, unix_ms()?)?;
-        bail!("restored registry state did not match the exact original snapshot");
-    }
-    let now = unix_ms()?;
-    let restored_json = serde_json::to_value(&restored)?;
-    storage.record_setting_operation(
-        transaction_id,
-        winopt_storage::SettingOperationInput {
-            setting_id: &operation.setting_id,
-            original_value: &operation.original_value,
-            proposed_value: &operation.proposed_value,
-            applied_value: Some(&restored_json),
-            status: "restored_verified",
-            recorded_at_unix_ms: now,
-        },
-    )?;
-    storage.mark_rolled_back(transaction_id, unix_ms()?)?;
+    let restored =
+        winopt_recovery::restore::restore_saved(&mut storage, transaction_id, false, unix_ms()?)?;
+    let original = &restored;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1517,42 +1519,12 @@ fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
     }
     let mut storage = Storage::open(&database)
         .with_context(|| format!("failed to open transaction database {}", database.display()))?;
-    let record = storage
-        .get_transaction(transaction_id)?
-        .with_context(|| format!("transaction {transaction_id} was not found"))?;
-    let operation = record
-        .operations
-        .iter()
-        .find(|operation| operation.setting_id == "power.active_scheme")
-        .context("transaction does not contain a power.active_scheme operation")?;
-    let original_value = operation.original_value.clone();
-    let proposed_value = operation.proposed_value.clone();
-    let original = original_value
-        .as_str()
-        .context("stored power plan GUID is not a JSON string")?
-        .to_owned();
-
-    // The rollback helper refuses to overwrite a third-party power-plan change.
-    // It also handles the case where the original plan has already been restored.
-    rollback_power_plan(
-        &mut storage,
-        transaction_id,
-        &original_value,
-        &proposed_value,
-    )?;
-    let final_active = current_active_plan()?;
-    if !final_active.eq_ignore_ascii_case(&original) {
-        bail!(
-            "power-plan restoration did not verify; expected {}, observed {}",
-            original,
-            final_active
-        );
-    }
-
+    let final_active =
+        winopt_recovery::restore::restore_saved(&mut storage, transaction_id, true, unix_ms()?)?;
     Ok(serde_json::json!({
         "restored": true,
         "transaction_id": transaction_id,
-        "active_guid": original,
+        "active_guid": final_active,
     }))
 }
 
@@ -1582,143 +1554,13 @@ fn rollback_power_plan(
     original_value: &serde_json::Value,
     proposed_value: &serde_json::Value,
 ) -> Result<()> {
-    let original = original_value
-        .as_str()
-        .context("stored original power plan GUID is invalid")?;
-    let proposed = proposed_value
-        .as_str()
-        .context("stored proposed power plan GUID is invalid")?;
-    let timestamp = unix_ms()?;
-    let mut persistence_errors = Vec::new();
-    if let Err(error) = storage.require_rollback(transaction_id, timestamp) {
-        persistence_errors.push(format!("could not persist rollback requirement: {error}"));
-    }
-
-    // Never overwrite a plan selected independently during an experiment.
-    let before_restore =
-        current_active_plan().context("could not inspect active power plan before rollback")?;
-    if !before_restore.eq_ignore_ascii_case(original)
-        && !before_restore.eq_ignore_ascii_case(proposed)
-    {
-        if let Err(error) = storage.record_setting_operation(
-            transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: "power.active_scheme",
-                original_value,
-                proposed_value,
-                applied_value: Some(&serde_json::json!(before_restore)),
-                status: "restore_conflict",
-                recorded_at_unix_ms: timestamp,
-            },
-        ) {
-            persistence_errors.push(format!("could not record restore conflict: {error}"));
-        }
-        if let Err(error) = storage.mark_failed(transaction_id, timestamp) {
-            persistence_errors.push(format!("could not mark the transaction failed: {error}"));
-        }
-        bail!(
-            "active power plan changed independently to {}; refusing to overwrite it during rollback{}",
-            before_restore,
-            if persistence_errors.is_empty() {
-                String::new()
-            } else {
-                format!("; persistence errors: {}", persistence_errors.join("; "))
-            }
-        );
-    }
-
-    let mut command_error = None;
-    if before_restore.eq_ignore_ascii_case(proposed) {
-        // Minimize the race window between checking the active scheme and writing.
-        let immediately_before_restore = current_active_plan()
-            .context("could not re-check active power plan immediately before rollback")?;
-        if !immediately_before_restore.eq_ignore_ascii_case(original)
-            && !immediately_before_restore.eq_ignore_ascii_case(proposed)
-        {
-            if let Err(error) = storage.record_setting_operation(
-                transaction_id,
-                winopt_storage::SettingOperationInput {
-                    setting_id: "power.active_scheme",
-                    original_value,
-                    proposed_value,
-                    applied_value: Some(&serde_json::json!(immediately_before_restore)),
-                    status: "restore_conflict",
-                    recorded_at_unix_ms: timestamp,
-                },
-            ) {
-                persistence_errors.push(format!("could not record late restore conflict: {error}"));
-            }
-            if let Err(error) = storage.mark_failed(transaction_id, timestamp) {
-                persistence_errors.push(format!("could not mark the transaction failed: {error}"));
-            }
-            bail!(
-                "active power plan changed independently to {} immediately before rollback; refusing to overwrite it{}",
-                immediately_before_restore,
-                if persistence_errors.is_empty() {
-                    String::new()
-                } else {
-                    format!("; persistence errors: {}", persistence_errors.join("; "))
-                }
-            );
-        }
-        if immediately_before_restore.eq_ignore_ascii_case(proposed) {
-            command_error = set_active(original).err().map(|error| error.to_string());
-        }
-    }
-
-    let observed = current_active_plan().ok();
-    let restored = observed
-        .as_deref()
-        .is_some_and(|active| active.eq_ignore_ascii_case(original));
-    let status = if restored {
-        "restored_verified"
-    } else {
-        "rollback_failed"
-    };
-    let applied_value = observed.clone().map(serde_json::Value::String);
-    if let Err(error) = storage.record_setting_operation(
+    winopt_recovery::restore::compensate_power(
+        storage,
         transaction_id,
-        winopt_storage::SettingOperationInput {
-            setting_id: "power.active_scheme",
-            original_value,
-            proposed_value,
-            applied_value: applied_value.as_ref(),
-            status,
-            recorded_at_unix_ms: unix_ms()?,
-        },
-    ) {
-        persistence_errors.push(format!("could not record rollback result: {error}"));
-    }
-
-    let state_result = if restored {
-        storage.mark_rolled_back(transaction_id, unix_ms()?)
-    } else {
-        storage.mark_failed(transaction_id, unix_ms()?)
-    };
-    if let Err(error) = state_result {
-        persistence_errors.push(format!("could not persist final rollback state: {error}"));
-    }
-
-    if !restored {
-        bail!(
-            "power-plan restoration failed{}; observed active plan {:?}{}",
-            command_error
-                .map(|error| format!(": {error}"))
-                .unwrap_or_default(),
-            observed,
-            if persistence_errors.is_empty() {
-                String::new()
-            } else {
-                format!("; persistence errors: {}", persistence_errors.join("; "))
-            }
-        );
-    }
-    if !persistence_errors.is_empty() {
-        bail!(
-            "original power plan was restored and verified, but transaction history could not be fully persisted: {}",
-            persistence_errors.join("; ")
-        );
-    }
+        original_value,
+        proposed_value,
+        unix_ms().unwrap_or_default(),
+    )?;
     Ok(())
 }
 

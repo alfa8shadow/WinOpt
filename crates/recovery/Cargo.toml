@@ -9,3 +9,6 @@ license.workspace = true
 thiserror.workspace = true
 winopt-rollback = { path = "../rollback" }
 winopt-storage = { path = "../storage" }
+serde_json.workspace = true
+winopt-power = { path = "../power" }
+winopt-registry = { path = "../registry" }
