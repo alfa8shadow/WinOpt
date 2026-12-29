@@ -12,7 +12,7 @@ use winopt_optimizer::{
     evaluate_with_fps_budget,
 };
 use winopt_power::{get_state, set_active};
-use winopt_rollback::{SettingSnapshot, TransactionIntent};
+use winopt_rollback::TransactionIntent;
 use winopt_storage::{BenchmarkSession, ExperimentRecord, SettingOperationInput, Storage};
 
 const DEFAULT_CAPTURE_SECONDS: u32 = 30;
@@ -283,26 +283,14 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         ),
         created_at_unix_ms: unix_ms()?,
     })?;
-    let original_value = json!(original_guid);
-    storage.record_snapshots(
+    if let Err(error) = storage.prepare_change(
         &transaction_id,
-        &[SettingSnapshot {
-            setting_id: POWER_SETTING_ID.to_owned(),
-            original_value: original_value.clone(),
-        }],
-        unix_ms()?,
-    )?;
-
-    if let Err(error) = record_power_operation(
-        &mut storage,
-        &transaction_id,
-        &original_guid,
-        &candidate_guid,
-        None,
-        "planned",
+        POWER_SETTING_ID,
+        &json!(original_guid),
+        &json!(candidate_guid),
         unix_ms()?,
     ) {
-        let _ = storage.mark_failed(&transaction_id, unix_ms().unwrap_or(created_at));
+        let _ = storage.cancel_before_write(&transaction_id, unix_ms().unwrap_or(created_at));
         mark_experiment_failed(
             &mut storage,
             &mut experiment,

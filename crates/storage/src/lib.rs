@@ -111,6 +111,38 @@ impl Storage {
         Self::initialize(connection)
     }
 
+    /// Never create, migrate or initialize a file while resolving a stranded intent.
+    pub fn cancel_empty_intent(
+        path: impl AsRef<Path>,
+        id: &str,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if load_state(&tx, id)? != Some(TransactionState::Intent) {
+            return Err(StorageError::InvalidIntent);
+        }
+        let empty:bool=tx.query_row("SELECT
+            NOT EXISTS(SELECT 1 FROM snapshots WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operations WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operation_history WHERE transaction_id=?1)
+            AND (SELECT COUNT(*) FROM state_history WHERE transaction_id=?1)=1
+            AND EXISTS(SELECT 1 FROM state_history WHERE transaction_id=?1 AND previous_state IS NULL AND current_state=?2)",
+            params![id,TransactionState::Intent.as_db_value()],|r|r.get(0))?;
+        if !empty {
+            return Err(StorageError::InvalidIntent);
+        }
+        update_state(
+            &tx,
+            id,
+            TransactionState::Intent,
+            TransactionState::Cancelled,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.pragma_update(None, "query_only", true)?;
@@ -188,7 +220,9 @@ impl Storage {
         after: &serde_json::Value,
         now: u64,
     ) -> Result<(), StorageError> {
-        self.record_snapshots(
+        let tx = self.connection.transaction()?;
+        Self::record_snapshots_in(
+            &tx,
             id,
             &[SettingSnapshot {
                 setting_id: key.into(),
@@ -196,7 +230,8 @@ impl Storage {
             }],
             now,
         )?;
-        self.record_setting_operation(
+        Self::record_setting_operation_in(
+            &tx,
             id,
             SettingOperationInput {
                 setting_id: key,
@@ -206,10 +241,23 @@ impl Storage {
                 status: "planned",
                 recorded_at_unix_ms: now,
             },
-        )
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub fn record_snapshots(
         &mut self,
+        transaction_id: &str,
+        snapshots: &[SettingSnapshot],
+        recorded_at_unix_ms: u64,
+    ) -> Result<(), StorageError> {
+        let transaction = self.connection.transaction()?;
+        Self::record_snapshots_in(&transaction, transaction_id, snapshots, recorded_at_unix_ms)?;
+        transaction.commit()?;
+        Ok(())
+    }
+    fn record_snapshots_in(
+        transaction: &Transaction<'_>,
         transaction_id: &str,
         snapshots: &[SettingSnapshot],
         recorded_at_unix_ms: u64,
@@ -227,8 +275,7 @@ impl Storage {
             }
         }
 
-        let transaction = self.connection.transaction()?;
-        let current = load_state(&transaction, transaction_id)?
+        let current = load_state(transaction, transaction_id)?
             .ok_or_else(|| StorageError::NotFound(transaction_id.to_owned()))?;
         let next = current.transition_to(TransactionState::Snapshotted)?;
         for snapshot in snapshots {
@@ -243,13 +290,12 @@ impl Storage {
             )?;
         }
         update_state(
-            &transaction,
+            transaction,
             transaction_id,
             current,
             next,
             recorded_at_unix_ms,
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -322,6 +368,16 @@ impl Storage {
         transaction_id: &str,
         operation: SettingOperationInput<'_>,
     ) -> Result<(), StorageError> {
+        let transaction = self.connection.transaction()?;
+        Self::record_setting_operation_in(&transaction, transaction_id, operation)?;
+        transaction.commit()?;
+        Ok(())
+    }
+    fn record_setting_operation_in(
+        transaction: &Transaction<'_>,
+        transaction_id: &str,
+        operation: SettingOperationInput<'_>,
+    ) -> Result<(), StorageError> {
         if operation.setting_id.trim().is_empty() {
             return Err(StorageError::InvalidSnapshot);
         }
@@ -336,7 +392,6 @@ impl Storage {
         let proposed_json = serde_json::to_string(operation.proposed_value)?;
         let operation_id = format!("{transaction_id}:{}", operation.setting_id);
         let recorded_at = to_i64(operation.recorded_at_unix_ms)?;
-        let transaction = self.connection.transaction()?;
         transaction.execute(
             "INSERT INTO setting_operations
              (operation_id, transaction_id, setting_id, original_value_json,
@@ -373,7 +428,6 @@ impl Storage {
                 recorded_at,
             ],
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -1447,6 +1501,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_plan_insert_preserves_only_intent() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("failure")).unwrap();
+        db.connection.execute_batch("CREATE TRIGGER reject_plan BEFORE INSERT ON setting_operation_history BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+        assert!(
+            db.prepare_change(
+                "failure",
+                "key",
+                &serde_json::json!(1),
+                &serde_json::json!(2),
+                4
+            )
+            .is_err()
+        );
+        let record = db.get_transaction("failure").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Intent);
+        assert!(record.snapshots.is_empty() && record.operations.is_empty());
+    }
+    #[test]
+    fn resolves_only_pristine_intents_in_existing_files() {
+        let dir = TestDatabase::named("recover-empty");
+        let path = dir.0.clone();
+        assert!(Storage::cancel_empty_intent(&path, "empty", 4).is_err());
+        assert!(!path.exists());
+        let mut db = Storage::open(&path).unwrap();
+        for id in ["empty", "prepared", "ambiguous"] {
+            db.create_intent(&intent(id)).unwrap();
+        }
+        db.prepare_change(
+            "prepared",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        db.connection
+            .execute(
+                "INSERT INTO snapshots VALUES ('ambiguous','key','null')",
+                [],
+            )
+            .unwrap();
+        Storage::cancel_empty_intent(&path, "empty", 4).unwrap();
+        for id in ["empty", "prepared", "ambiguous", "missing"] {
+            assert!(Storage::cancel_empty_intent(&path, id, 5).is_err());
+        }
+        assert_eq!(db.pending_transactions().unwrap().len(), 2);
+        assert_eq!(
+            db.get_transaction("empty").unwrap().unwrap().state,
+            TransactionState::Cancelled
+        );
+    }
     #[test]
     fn cancelled_before_write_is_terminal() {
         let mut db = Storage::open_in_memory().unwrap();

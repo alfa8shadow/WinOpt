@@ -59,6 +59,7 @@ fn main() -> Result<()> {
                     | "--power-restore"
                     | "--registry-set"
                     | "--registry-restore"
+                    | "--cancel-empty-intent"
                     | "--profile-apply"
             )
         ) {
@@ -78,6 +79,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--capture-presentmon") => capture_presentmon(&args[1..]),
+        Some("--cancel-empty-intent") => {
+            if args.len() != 4 || args[3] != "--approved" {
+                bail!("usage: winopt-diag --cancel-empty-intent <file> <id> --approved");
+            }
+            Storage::cancel_empty_intent(&args[1], &args[2], unix_ms()?)?;
+            println!("Empty intent cancelled. Windows settings unchanged.");
+            Ok(())
+        }
         Some("--restore-db") => restore_report(&args[1..]),
         Some("--power-status") => power_status(),
         Some("--power-set") => power_set(&args[1..]),
@@ -1621,6 +1630,7 @@ fn usage() -> &'static str {
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
                                     [--process-name <game.exe>|--process-id <pid>] [--timed <seconds>]
   winopt-diag --compare-workload <file.json>  Compare paired metrics (read-only)
+  winopt-diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
   winopt-diag --power-set <GUID> --approved --database <file>

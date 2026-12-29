@@ -2541,7 +2541,13 @@ impl WinOptApp {
         );
         ui.horizontal(|ui| {
             ui.label(self.tr("Путь к существующей базе", "Existing database path:"));
-            ui.text_edit_singleline(&mut self.restore_database_path);
+            if ui
+                .text_edit_singleline(&mut self.restore_database_path)
+                .changed()
+            {
+                self.restore_report = None;
+                self.restore_error = None;
+            }
         });
         if ui
             .button(self.tr(
@@ -2577,6 +2583,7 @@ impl WinOptApp {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
         let ru = self.localizer.language() == Language::Russian;
+        let mut close_intent = None;
         if let Some(report) = &self.restore_report {
             if report.has_pending_transactions() {
                 for transaction in &report.pending_transactions {
@@ -2586,7 +2593,14 @@ impl WinOptApp {
                             transaction.intent.transaction_id, transaction.state
                         ));
                         ui.label(&transaction.intent.description);
-                        if let [op] = transaction.operations.as_slice() {
+                        if transaction.operations.is_empty(){
+                        if transaction.state==winopt_rollback::TransactionState::Intent && transaction.snapshots.is_empty(){
+                        ui.label(if ru{"Нет записанного плана или снимка. Закрытие меняет только журнал."}else{"No recorded plan or snapshot. Closing updates history only."});
+                        if ui.button(if ru{"Закрыть пустую заявку"}else{"Close empty intent"}).clicked(){close_intent=Some(transaction.intent.transaction_id.clone());}
+                        }else{
+                        ui.label(if ru{"Журнал неполный. Для отката недостаточно данных."}else{"Incomplete history. Insufficient data for restore."});
+                        }
+                        }else if let [op] = transaction.operations.as_slice() {
                             ui.label(format!("{} → {}", op.original_value, op.proposed_value));
                             if ui
                                 .button(if ru {
@@ -2615,7 +2629,7 @@ impl WinOptApp {
                             }
                         }
                         ui.label(format!(
-                            "Recorded snapshots: {}",
+                            "{} {}",if ru {"Сохранено снимков:"}else{"Recorded snapshots:"},
                             transaction.snapshots.len()
                         ));
                     });
@@ -2635,6 +2649,26 @@ impl WinOptApp {
                 "Откройте базу с историей изменений.",
                 "No transaction database has been opened.",
             ));
+        }
+
+        if let Some(id) = close_intent {
+            let path = self.restore_database_path.trim();
+            let result = (|| -> Result<RecoveryReport, String> {
+                let _writer = winopt_recovery::writer::acquire().map_err(|e| e.to_string())?;
+                Storage::cancel_empty_intent(path, &id, unix_ms()?).map_err(|e| e.to_string())?;
+                let db = Storage::open_read_only(path).map_err(|e| e.to_string())?;
+                detect_pending(&db).map_err(|e| e.to_string())
+            })();
+            match result {
+                Ok(report) => {
+                    self.restore_report = Some(report);
+                    self.restore_error = None;
+                }
+                Err(error) => {
+                    self.restore_report = None;
+                    self.restore_error = Some(error);
+                }
+            }
         }
     }
 
