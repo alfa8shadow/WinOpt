@@ -111,6 +111,51 @@ impl Storage {
         Self::initialize(connection)
     }
 
+    /// Recovery must not create a new database or migrate an unrelated file.
+    pub fn open_for_restore(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let db = Self { connection };
+        if !db.has_recovery_tables()? {
+            return Err(StorageError::IncompleteHistory);
+        }
+        Ok(db)
+    }
+
+    pub fn has_recovery_tables(&self) -> Result<bool, StorageError> {
+        Self::recovery_tables(&self.connection)
+    }
+
+    fn recovery_tables(connection: &Connection) -> Result<bool, StorageError> {
+        Ok(connection.query_row(
+            "SELECT count(*)=5 FROM sqlite_master WHERE type='table' AND name IN
+            ('transactions','snapshots','setting_operations','setting_operation_history','state_history')",
+            [], |row| row.get(0))?)
+    }
+
+    pub fn can_cancel_empty_intent(&self, id: &str) -> Result<bool, StorageError> {
+        Self::empty_intent(&self.connection, id)
+    }
+
+    fn empty_intent(connection: &Connection, id: &str) -> Result<bool, StorageError> {
+        if !Self::recovery_tables(connection)? {
+            return Ok(false);
+        }
+        let raw: Option<String> = connection.query_row(
+            "SELECT intent_json FROM transactions WHERE transaction_id=?1 AND state=?2
+            AND NOT EXISTS(SELECT 1 FROM snapshots WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operations WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operation_history WHERE transaction_id=?1)
+            AND (SELECT COUNT(*) FROM state_history WHERE transaction_id=?1)=1
+            AND EXISTS(SELECT 1 FROM state_history WHERE transaction_id=?1 AND previous_state IS NULL AND current_state=?2)",
+            params![id, TransactionState::Intent.as_db_value()], |row| row.get(0)).optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let intent: TransactionIntent = serde_json::from_str(&raw)?;
+        Ok(intent.transaction_id == id && validate_intent(&intent).is_ok())
+    }
+
     /// Never create, migrate or initialize a file while resolving a stranded intent.
     pub fn cancel_empty_intent(
         path: impl AsRef<Path>,
@@ -119,17 +164,7 @@ impl Storage {
     ) -> Result<(), StorageError> {
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if load_state(&tx, id)? != Some(TransactionState::Intent) {
-            return Err(StorageError::InvalidIntent);
-        }
-        let empty:bool=tx.query_row("SELECT
-            NOT EXISTS(SELECT 1 FROM snapshots WHERE transaction_id=?1)
-            AND NOT EXISTS(SELECT 1 FROM setting_operations WHERE transaction_id=?1)
-            AND NOT EXISTS(SELECT 1 FROM setting_operation_history WHERE transaction_id=?1)
-            AND (SELECT COUNT(*) FROM state_history WHERE transaction_id=?1)=1
-            AND EXISTS(SELECT 1 FROM state_history WHERE transaction_id=?1 AND previous_state IS NULL AND current_state=?2)",
-            params![id,TransactionState::Intent.as_db_value()],|r|r.get(0))?;
-        if !empty {
+        if !Self::empty_intent(&tx, id)? {
             return Err(StorageError::InvalidIntent);
         }
         update_state(
@@ -1034,7 +1069,10 @@ impl Storage {
             )
             .optional()?;
         row.map(|(intent_json, state, updated_at)| {
-            let intent = serde_json::from_str(&intent_json)?;
+            let intent: TransactionIntent = serde_json::from_str(&intent_json)?;
+            if intent.transaction_id != transaction_id {
+                return Err(StorageError::MismatchedIntent);
+            }
             let state = TransactionState::from_db_value(&state)?;
             let snapshots = self.load_snapshots(transaction_id)?;
             let operations = self.setting_operations(transaction_id)?;
@@ -1300,10 +1338,14 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("transaction serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Recovery history is incomplete. Inspect the database read-only.")]
+    IncompleteHistory,
     #[error("invalid transaction transition: {0}")]
     State(#[from] winopt_rollback::TransactionStateError),
     #[error("transaction {0} was not found")]
     NotFound(String),
+    #[error("Stored transaction ID does not match the journal entry")]
+    MismatchedIntent,
     #[error("transaction intent requires a non-empty ID and description")]
     InvalidIntent,
     #[error("at least one snapshot is required")]
@@ -1521,10 +1563,28 @@ mod tests {
         assert!(record.snapshots.is_empty() && record.operations.is_empty());
     }
     #[test]
+    fn rejects_redirected_and_missing_history_entries() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("a")).unwrap();
+        db.create_intent(&intent("b")).unwrap();
+        db.connection.execute("UPDATE transactions SET intent_json=(SELECT intent_json FROM transactions WHERE transaction_id='b') WHERE transaction_id='a'", []).unwrap();
+        assert!(matches!(
+            db.get_transaction("a"),
+            Err(StorageError::MismatchedIntent)
+        ));
+        assert!(!db.can_cancel_empty_intent("a").unwrap());
+        db.connection
+            .execute("DELETE FROM state_history WHERE transaction_id='b'", [])
+            .unwrap();
+        assert!(!db.can_cancel_empty_intent("b").unwrap());
+    }
+
+    #[test]
     fn resolves_only_pristine_intents_in_existing_files() {
         let dir = TestDatabase::named("recover-empty");
         let path = dir.0.clone();
         assert!(Storage::cancel_empty_intent(&path, "empty", 4).is_err());
+        assert!(Storage::open_for_restore(&path).is_err());
         assert!(!path.exists());
         let mut db = Storage::open(&path).unwrap();
         for id in ["empty", "prepared", "ambiguous"] {
@@ -1544,7 +1604,12 @@ mod tests {
                 [],
             )
             .unwrap();
+        let reader = Storage::open_read_only(&path).unwrap();
+        assert!(reader.can_cancel_empty_intent("empty").unwrap());
+        assert!(!reader.can_cancel_empty_intent("prepared").unwrap());
+        assert!(!reader.can_cancel_empty_intent("ambiguous").unwrap());
         Storage::cancel_empty_intent(&path, "empty", 4).unwrap();
+        assert!(!reader.can_cancel_empty_intent("empty").unwrap());
         for id in ["empty", "prepared", "ambiguous", "missing"] {
             assert!(Storage::cancel_empty_intent(&path, id, 5).is_err());
         }
@@ -1711,6 +1776,13 @@ mod tests {
 
         let storage =
             Storage::open_read_only(&database.0).expect("legacy database should open read-only");
+        assert!(!storage.can_cancel_empty_intent("legacy-history").unwrap());
+        assert!(matches!(
+            Storage::open_for_restore(&database.0),
+            Err(StorageError::IncompleteHistory)
+        ));
+        assert!(Storage::cancel_empty_intent(&database.0, "legacy-history", 4).is_err());
+        assert!(!storage.has_recovery_tables().unwrap());
         assert!(
             storage
                 .setting_operation_events("legacy-history")

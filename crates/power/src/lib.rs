@@ -143,8 +143,12 @@ pub fn get_state() -> Result<PowerPlanState, PowerError> {
     Ok(PowerPlanState { plans, active_guid })
 }
 
+pub fn is_scheme_guid(guid: &str) -> bool {
+    guid.len() == 36 && parse_guid(guid).is_some()
+}
+
 pub fn set_active(guid: &str) -> Result<(), PowerError> {
-    if guid.trim().is_empty() || parse_guid(guid).is_none() {
+    if !is_scheme_guid(guid) {
         return Err(PowerError::Parse("invalid power plan GUID".to_owned()));
     }
     let output = run_powercfg(&["/setactive", guid])?;

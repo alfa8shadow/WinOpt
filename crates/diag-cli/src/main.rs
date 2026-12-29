@@ -405,6 +405,8 @@ fn restore_report(args: &[String]) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({
             "read_only": true,
             "pending_transactions": recovery.pending_transactions,
+            "closable_intents": recovery.closable_intents,
+            "reviewable_restores": recovery.reviewable_restores,
             "history": history,
         }))?
     );
@@ -1180,7 +1182,7 @@ fn registry_restore(args: &[String]) -> Result<()> {
     }
     let database = option_value(args, "--database")
         .context("--registry-restore requires --database <database>")?;
-    let mut storage = Storage::open(&database)?;
+    let mut storage = Storage::open_for_restore(&database)?;
     let restored =
         winopt_recovery::restore::restore_saved(&mut storage, transaction_id, false, unix_ms()?)?;
     let original = &restored;
@@ -1508,7 +1510,7 @@ fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
     if !approved {
         bail!("power plan restoration requires --approved");
     }
-    let mut storage = Storage::open(&database)
+    let mut storage = Storage::open_for_restore(&database)
         .with_context(|| format!("failed to open transaction database {}", database.display()))?;
     let final_active =
         winopt_recovery::restore::restore_saved(&mut storage, transaction_id, true, unix_ms()?)?;

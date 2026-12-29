@@ -36,8 +36,16 @@ queried on every telemetry interval.
 The GUI can launch a PresentMon capture, inspect registry values, apply an
 explicitly approved power plan, and restore recorded power/registry operations
 through transaction safeguards. The Restore Center itself opens an existing
-database read-only and only lists pending transactions; it does not perform
-restores from that inspection view. The Optimizer page performs read-only
+database read-only. The CLI report from --restore-db also lists closable_intents
+and reviewable_restores by transaction ID. Closing an empty intent only updates
+the journal after rechecking the original state event and absence of snapshots,
+operations and operation history under a write lock. Restore review requires
+a single matching snapshot and a supported operation. Restoring requires
+separate approval and a check of the live setting. Restore commands do not
+create missing files or migrate older databases. A database without the
+operation history table remains available for inspection only in these flows.
+
+The Optimizer page performs read-only
 candidate assessment and explicit reversible power-plan operations. Repeated
 paired experiments and the bounded automatic power-plan sweep are currently
 available through the diagnostic CLI, not as background GUI automation.

@@ -21,10 +21,11 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Desktop background job picker with a separate preview, explicit one-shot approval, PID/start-time checks and cancellation.
 - [x] Compare idle and game activity windows in GUI and CLI with duration-weighted CPU and per-process memory and I/O deltas.
 - [x] Link measured background jobs to an optional priority preview by name, PID and start time. Show measured CPU and baseline delta when available.
+- [x] Separate pristine intents from incomplete legacy journals in GUI and CLI. Require a matching snapshot for restore review and open existing journals without migration.
 
 ## Next milestones in priority order
 
-1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Test legacy incomplete operations separately from empty intents. Do not retry unconfirmed restores automatically. Resolve stale transaction conflicts and recovery after forced shutdown.
+1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Resolve stale transaction conflicts and recovery after forced shutdown.
 2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and coverage. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Validate quick-check timing on a live game and improve clock alignment. Identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Validate priority trials on an isolated Windows machine, measure helper overhead and verify GUI cancellation with a controlled workload. Compare frame pacing before and during a priority trial under repeatable load. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.

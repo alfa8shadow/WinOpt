@@ -2560,14 +2560,15 @@ impl WinOptApp {
                             transaction.intent.transaction_id, transaction.state
                         ));
                         ui.label(&transaction.intent.description);
-                        if transaction.operations.is_empty(){
-                        if transaction.state==winopt_rollback::TransactionState::Intent && transaction.snapshots.is_empty(){
-                        ui.label(if ru{"Нет записанного плана или снимка. Закрытие меняет только журнал."}else{"No recorded plan or snapshot. Closing updates history only."});
-                        if ui.button(if ru{"Закрыть пустую заявку"}else{"Close empty intent"}).clicked(){close_intent=Some(transaction.intent.transaction_id.clone());}
-                        }else{
-                        ui.label(if ru{"Журнал неполный. Для отката недостаточно данных."}else{"Incomplete history. Insufficient data for restore."});
-                        }
-                        }else if let [op] = transaction.operations.as_slice() {
+                        let id = &transaction.intent.transaction_id;
+                        if report.closable_intents.contains(id) {
+                            ui.label(if ru {"Нет записанного плана или снимка. Закрытие меняет только журнал."} else {"No recorded plan or snapshot. Closing updates history only."});
+                            if ui.button(if ru {"Закрыть пустую заявку"} else {"Close empty intent"}).clicked() {
+                                close_intent = Some(id.clone());
+                            }
+                        } else if !report.reviewable_restores.contains(id) {
+                            ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
+                        } else if let [op] = transaction.operations.as_slice() {
                             ui.label(format!("{} → {}", op.original_value, op.proposed_value));
                             if ui
                                 .button(if ru {
@@ -2583,6 +2584,7 @@ impl WinOptApp {
                                     self.power_transaction_id =
                                         Some(transaction.intent.transaction_id.clone());
                                     self.power_approved = false;
+                                    self.profile_approved = false;
                                     self.selected_section = Section::Optimizer;
                                 } else if op.setting_id.starts_with("registry:") {
                                     self.registry_database =
@@ -2971,7 +2973,7 @@ fn rollback_power_plan_gui(
 
 fn restore_record(database: &str, id: &str, power: bool) -> Result<(), String> {
     let _writer = winopt_recovery::writer::acquire().map_err(|e| e.to_string())?;
-    let mut storage = Storage::open(database).map_err(|e| e.to_string())?;
+    let mut storage = Storage::open_for_restore(database).map_err(|e| e.to_string())?;
     winopt_recovery::restore::restore_saved(&mut storage, id, power, unix_ms()?)
         .map(|_| ())
         .map_err(|e| e.to_string())

@@ -155,6 +155,29 @@ pub fn apply_registry(
     })
 }
 
+/// Shared by the read-only preview and the final check under the writer lock.
+pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
+    let ([op], [snapshot]) = (record.operations.as_slice(), record.snapshots.as_slice()) else {
+        return false;
+    };
+    if matches!(
+        record.state,
+        TransactionState::Intent | TransactionState::Cancelled | TransactionState::RolledBack
+    ) || snapshot.setting_id != op.setting_id
+        || snapshot.original_value != op.original_value
+    {
+        return false;
+    }
+    if op.setting_id == "power.active_scheme" {
+        return [&op.original_value, &op.proposed_value]
+            .into_iter()
+            .all(|v| v.as_str().is_some_and(winopt_power::is_scheme_guid));
+    }
+    serde_json::from_value::<RegistryState>(op.original_value.clone())
+        .is_ok_and(|old| op.setting_id.eq_ignore_ascii_case(&old.setting_id()))
+        && serde_json::from_value::<RegistryData>(op.proposed_value.clone()).is_ok()
+}
+
 /// A user-selected operation must match its immutable snapshot.
 pub fn restore_saved(
     db: &mut Storage,
@@ -166,13 +189,7 @@ pub fn restore_saved(
     let [op] = record.operations.as_slice() else {
         return Err(RestoreError::Invalid);
     };
-    if record.state == TransactionState::RolledBack
-        || (op.setting_id == "power.active_scheme") != power
-        || !record
-            .snapshots
-            .iter()
-            .any(|s| s.setting_id == op.setting_id && s.original_value == op.original_value)
-    {
+    if !reviewable(&record) || (op.setting_id == "power.active_scheme") != power {
         return Err(RestoreError::Invalid);
     }
     db.require_rollback(id, now)?;
