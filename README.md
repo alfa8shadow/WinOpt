@@ -137,6 +137,9 @@ measurement input requirements, and verified dependency versions.
   the adjacent winopt-diag executable. Pick a running process in Benchmark,
   use a repeatable scene and explicitly approve the trial. A session requires
   a compatible PresentMon build, adequate AC and capture permissions.
+- Use `--compare-activity idle.json game.json` with two UTF-8 reports from
+  this version's `--activity` on the same PC. The GUI can retain the first
+  observation in memory. Only matching process instances get individual deltas.
 - Use `--activity 15` for a bounded local process report, `--counters` for Windows
   counters and `--link-test 127.0.0.1 5` for a loopback-only ICMP smoke test.
   Results may contain process names. Keep them private.

@@ -107,6 +107,16 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some("--compare-activity") if args.len() == 3 => {
+            let read = |path: &str| -> Result<winopt_telemetry::activity::Activity> {
+                let data = std::fs::read(path)?;
+                serde_json::from_slice(data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data))
+                    .context("expected a current UTF-8 WinOpt --activity report")
+            };
+            let report = winopt_telemetry::activity::compare(&read(&args[1])?, &read(&args[2])?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Some("--activity") if args.len() == 2 => {
             let report = winopt_telemetry::activity::observe(args[1].parse()?)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1585,6 +1595,7 @@ fn usage() -> &'static str {
   winopt-diag --profiles             List built-in optimization profile definitions
   winopt-diag --profile-load <file>  Import and inspect a JSON profile
   winopt-diag --counters             Windows DPC, paging, disk queues and per-process GPU memory
+  winopt-diag --compare-activity <idle.json> <game.json>  Compare activity windows on one PC
   winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
   winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
   winopt-diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--approved]

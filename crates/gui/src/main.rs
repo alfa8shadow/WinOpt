@@ -1,3 +1,4 @@
+mod comparison;
 mod preferences;
 #[cfg(windows)]
 mod startup;
@@ -97,6 +98,8 @@ struct Diagnostics {
     link: Option<winopt_network::link::LinkReport>,
     activity: Option<winopt_telemetry::activity::Activity>,
     by_memory: bool,
+    baseline: Option<winopt_telemetry::activity::Activity>,
+    comparison: Option<winopt_telemetry::activity::Comparison>,
 }
 enum Measurement {
     Counters(winopt_telemetry::counters::Counters),
@@ -113,6 +116,12 @@ impl Diagnostics {
                 Ok(Ok(Measurement::Link(r))) => self.link = Some(r),
                 Ok(Ok(Measurement::Activity(r))) => {
                     self.by_memory = false;
+                    if let Some(first) = &self.baseline {
+                        match winopt_telemetry::activity::compare(first, &r) {
+                            Ok(report) => self.comparison = Some(report),
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    }
                     self.activity = Some(r)
                 }
                 Ok(Err(e)) => self.error = Some(e.to_string()),
@@ -141,19 +150,22 @@ impl Diagnostics {
             }
 
             if ui
-                .button(if ru {
-                    "Измерить нагрузку за 15 секунд"
-                } else {
-                    "Measure activity for 15 seconds"
+                .button(match (ru, self.baseline.is_some()) {
+                    (true, false) => "Измерить нагрузку за 15 секунд",
+                    (false, false) => "Measure activity for 15 seconds",
+                    (true, true) => "Сравнить с исходной нагрузкой · 15 с",
+                    (false, true) => "Compare against baseline · 15 s",
                 })
                 .clicked()
             {
                 self.error = None;
                 self.activity = None;
+                self.comparison = None;
                 self.job = Some(thread::spawn(|| {
                     winopt_telemetry::activity::observe(15).map(Measurement::Activity)
                 }));
             }
+            self.baseline_controls(ui, ru);
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.target)
@@ -196,6 +208,9 @@ impl Diagnostics {
         }
         if let Some(e) = &self.error {
             ui.label(e);
+        }
+        if let Some(report) = &self.comparison {
+            comparison::show(ui, report, ru);
         }
         if let Some(c) = &self.counters {
             let value = |v: Option<u64>| v.map_or_else(|| "—".to_owned(), |x| x.to_string());

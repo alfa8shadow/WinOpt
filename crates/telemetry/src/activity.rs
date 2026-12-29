@@ -1,4 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+mod comparison;
+pub use comparison::{Comparison, compare};
 use std::{
     collections::BTreeMap,
     thread,
@@ -6,17 +8,19 @@ use std::{
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Debug, Deserialize, Serialize, Default)]
 pub struct ProcessLoad {
     pub pid: u32,
     pub name: String,
     pub started_unix_s: u64,
     pub peak_cpu_percent: f32,
+    /// CPU contribution divided by the entire window, including time absent.
+    pub window_cpu_percent: f64,
     pub peak_ram_bytes: u64,
     pub io_bytes: u64,
     pub samples: usize,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Window {
     pub elapsed_s: f64,
     pub cpu_percent: f32,
@@ -25,8 +29,9 @@ pub struct Window {
     pub total_bytes: u64,
     pub top_cpu_pid: Option<u32>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Activity {
+    pub logical_cpus: usize,
     pub system: Vec<Window>,
     pub processes: Vec<ProcessLoad>,
 }
@@ -58,9 +63,13 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
     let start = Instant::now();
     let mut rows = BTreeMap::new();
     let mut history = Vec::new();
+    let mut previous = 0.;
     for _ in 0..seconds {
         thread::sleep(Duration::from_secs(1));
         refresh(&mut system);
+        let elapsed_s = start.elapsed().as_secs_f64();
+        let delta = elapsed_s - previous;
+        previous = elapsed_s;
         let mut top = None;
         let mut peak = 0.;
         let cores = system.cpus().len().max(1) as f32;
@@ -81,6 +90,7 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
                 peak = cpu;
                 top = Some(pid);
             }
+            row.window_cpu_percent += f64::from(cpu) * delta;
             row.peak_cpu_percent = row.peak_cpu_percent.max(cpu);
             row.peak_ram_bytes = row.peak_ram_bytes.max(p.memory());
             let io = p.disk_usage();
@@ -93,7 +103,7 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
             row.samples += 1;
         }
         history.push(Window {
-            elapsed_s: start.elapsed().as_secs_f64(),
+            elapsed_s,
             cpu_percent: system.global_cpu_usage(),
             busiest_core_percent: system.cpus().iter().map(|c| c.usage()).fold(0., f32::max),
             available_bytes: system.available_memory(),
@@ -102,12 +112,16 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
         });
     }
     let mut processes: Vec<_> = rows.into_values().collect();
+    for p in &mut processes {
+        p.window_cpu_percent = (p.window_cpu_percent / previous).clamp(0., 100.);
+    }
     processes.sort_by(|a, b| {
         b.peak_cpu_percent
             .total_cmp(&a.peak_cpu_percent)
             .then(b.peak_ram_bytes.cmp(&a.peak_ram_bytes))
     });
     Ok(Activity {
+        logical_cpus: system.cpus().len(),
         system: history,
         processes,
     })
