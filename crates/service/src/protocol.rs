@@ -48,6 +48,24 @@ pub struct ServiceResponse {
     pub result: ServiceResult,
 }
 
+impl ServiceResponse {
+    /// Rejects stale, mismatched, or unsupported responses before a client
+    /// can associate them with a pending request.
+    pub fn validate_for(&self, request: &ServiceRequest) -> Result<(), ProtocolError> {
+        request.validate()?;
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(self.protocol_version));
+        }
+        if self.request_id != request.request_id {
+            return Err(ProtocolError::MismatchedRequestId {
+                expected: request.request_id,
+                actual: self.request_id,
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum ServiceResult {
@@ -88,6 +106,8 @@ pub enum ProtocolError {
     InvalidRequestId,
     #[error("process ID must be non-zero")]
     InvalidProcessId,
+    #[error("IPC response request ID mismatch: expected {expected}, received {actual}")]
+    MismatchedRequestId { expected: u64, actual: u64 },
 }
 
 #[cfg(test)]
@@ -142,4 +162,39 @@ mod tests {
         assert_eq!(decoded, original);
         assert!(decoded.validate().is_ok());
     }
+    #[test]
+    fn response_must_match_request_version_and_id() {
+        let request = request(ServiceCommand::GetStatus);
+        let mut response = ServiceResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: ServiceResult::Status { state: "ready".into() },
+        };
+        assert_eq!(response.validate_for(&request), Ok(()));
+        response.request_id += 1;
+        assert_eq!(
+            response.validate_for(&request),
+            Err(ProtocolError::MismatchedRequestId { expected: 7, actual: 8 })
+        );
+        response.request_id = request.request_id;
+        response.protocol_version += 1;
+        assert_eq!(
+            response.validate_for(&request),
+            Err(ProtocolError::UnsupportedVersion(PROTOCOL_VERSION + 1))
+        );
+    }
+
+    #[test]
+    fn invalid_request_cannot_be_validated_by_a_response() {
+        let mut request = request(ServiceCommand::ObserveProcess { process_id: 0 });
+        let response = ServiceResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: ServiceResult::Ok,
+        };
+        assert_eq!(response.validate_for(&request), Err(ProtocolError::InvalidProcessId));
+        request.request_id = 0;
+        assert_eq!(response.validate_for(&request), Err(ProtocolError::InvalidRequestId));
+    }
+
 }
