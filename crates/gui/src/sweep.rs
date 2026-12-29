@@ -1,5 +1,6 @@
 use super::*;
 mod background;
+mod epp;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub(super) struct Sweep {
     mode: Run,
     gpu_limits: bool,
     background: background::Picker,
+    epp: epp::Panel,
     report: Option<serde_json::Value>,
     budget: u8,
     candidates: u8,
@@ -30,6 +32,7 @@ impl Default for Sweep {
             mode: Run::Compare,
             gpu_limits: false,
             background: Default::default(),
+            epp: Default::default(),
             report: None,
             budget: 1,
             candidates: 1,
@@ -56,6 +59,13 @@ impl WinOptApp {
         };
         let ru = self.localizer.language() == Language::Russian;
         let result = worker.join();
+        if self.sweep.epp.running() {
+            self.sweep.status =
+                self.sweep
+                    .epp
+                    .finish(result.ok().and_then(Result::ok), cancelled, ru);
+            return;
+        }
         if self.sweep.background.running() {
             self.sweep.status =
                 self.sweep
@@ -166,7 +176,9 @@ impl WinOptApp {
             "Game diagnostics and power"
         });
         if self.busy() {
-            if self.sweep.background.running() {
+            if self.sweep.epp.running() {
+                ui.label(self.sweep.epp.progress(ru, self.sweep.pipe.is_none()));
+            } else if self.sweep.background.running() {
                 ui.label(
                     self.sweep
                         .background
@@ -203,6 +215,17 @@ impl WinOptApp {
         }
         if let Some(report) = &self.sweep.report {
             show_quick(ui, report, ru);
+        }
+        self.sweep.epp_controls(
+            ui,
+            ru,
+            self.power_database_path.trim(),
+            self.capture_running,
+        );
+        if self.busy() {
+            self.power_approved = false;
+            self.profile_approved = false;
+            return;
         }
         let process = self
             .benchmark_selected_process
@@ -707,6 +730,7 @@ impl Sweep {
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        self.epp.clear_review();
         self.pipe = child.stdin.take();
         self.worker = Some(thread::spawn(move || child.wait_with_output()));
         self.status.clear();
