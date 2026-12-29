@@ -10,6 +10,7 @@ pub(super) struct Preferences {
     pub dark: bool,
     pub expert: bool,
     pub live: bool,
+    pub live_gpu: bool,
     pub slow: bool,
     pub pause_unfocused: bool,
 }
@@ -19,6 +20,7 @@ impl Default for Preferences {
             dark: true,
             expert: false,
             live: true,
+            live_gpu: true,
             slow: false,
             pause_unfocused: false,
         }
@@ -57,6 +59,7 @@ impl Preferences {
             dark: v["dark"].as_bool().unwrap_or(default.dark),
             expert: v["expert"].as_bool().unwrap_or(default.expert),
             live: v["live"].as_bool().unwrap_or(default.live),
+            live_gpu: v["live_gpu"].as_bool().unwrap_or(default.live_gpu),
             slow: v["slow"].as_bool().unwrap_or(default.slow),
             pause_unfocused: v["pause_unfocused"]
                 .as_bool()
@@ -64,7 +67,7 @@ impl Preferences {
         })
     }
     fn encode(self) -> Value {
-        json!({"dark":self.dark,"expert":self.expert,"live":self.live,
+        json!({"dark":self.dark,"expert":self.expert,"live":self.live,"live_gpu":self.live_gpu,
             "slow":self.slow,"pause_unfocused":self.pause_unfocused})
     }
     pub fn save(self) -> io::Result<()> {
@@ -99,6 +102,10 @@ mod tests {
             Preferences::decode(br#"{"live":false,"dark":false,"expert":true,"approved":true}"#)
                 .unwrap();
         assert!(!prefs.live && !prefs.dark && prefs.expert);
+        assert!(prefs.live_gpu);
+        let off = Preferences::decode(br#"{"live_gpu":false}"#).unwrap();
+        assert!(off.live && !off.live_gpu);
+        assert_eq!(off.encode()["live_gpu"], false);
         assert!(prefs.encode().get("approved").is_none());
         assert_eq!(
             Preferences::decode(prefs.encode().to_string().as_bytes()).unwrap(),

@@ -37,13 +37,19 @@ reports elevation requirements and does not silently request elevation.
 
 ## Privacy
 
-The desktop app saves theme, expert mode, monitoring, slow sampling and
+The desktop app saves theme, expert mode, monitoring, GPU polling, slow sampling and
 pause-on-focus-loss in `%APPDATA%\WinOpt\desktop.json`. Language stays in
 `locale.json`. Neither file stores approvals or game paths. The tray wakes
 the app on click or menu commands. Dashboard samples trigger repaints instead
 of a permanent one-second polling loop. Manual and automated captures suspend
 dashboard sampling, as do minimized and hidden windows. On-demand recording
 and diagnostic jobs run independently of the dashboard switch.
+
+Live GPU polling can be disabled separately in Settings. It defaults to on
+for compatibility. The monitor releases its NVML session on pause and reuses
+the static adapter inventory. On resume it refreshes CPU, disk and network
+baselines and waits one complete interval before displaying rates. Samples
+from a previous monitoring interval are discarded.
 
 WinOpt has no telemetry upload. Transaction databases and benchmark files stay
 local unless the user exports or publishes them.

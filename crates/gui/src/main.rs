@@ -1,4 +1,5 @@
 mod comparison;
+mod monitoring;
 mod preferences;
 mod profiles;
 #[cfg(windows)]
@@ -13,13 +14,8 @@ use egui_plot::{Line, Plot};
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver},
-    },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{ProcessesToUpdate, System};
 use tracing::info;
@@ -77,7 +73,7 @@ struct TelemetryReading {
     sampled_at: SystemTime,
     elapsed_seconds: f64,
     telemetry: Result<TelemetrySample, String>,
-    gpu: GpuProbeResult,
+    gpu: Option<GpuProbeResult>,
     network: Result<NetworkObservation, String>,
 }
 
@@ -377,13 +373,10 @@ impl Diagnostics {
 struct WinOptApp {
     sweep: sweep::Sweep,
     diagnostics: Diagnostics,
-    telemetry_thread: Option<JoinHandle<()>>,
-    telemetry_shutdown: Arc<AtomicBool>,
-    interval: Arc<AtomicU64>,
+    monitoring: monitoring::Controller,
     hidden: bool,
     prefs: Preferences,
     prefs_error: Option<String>,
-    receiver: Receiver<TelemetryReading>,
     localizer: Localizer,
     readings: VecDeque<TelemetryReading>,
     selected_section: Section,
@@ -451,101 +444,11 @@ impl WinOptApp {
         start_in_background: bool,
         egui_context: &egui::Context,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let (sender, receiver) = mpsc::sync_channel(8);
-        let telemetry_shutdown = Arc::new(AtomicBool::new(false));
         let (prefs, prefs_error) = match Preferences::load() {
             Ok(prefs) => (prefs, None),
             Err(error) => (Preferences::default(), Some(error.to_string())),
         };
-        // Wait for the first frame to establish focus, visibility and user settings.
-        let interval = Arc::new(AtomicU64::new(0));
-        let cadence = Arc::clone(&interval);
-        let repaint = egui_context.clone();
-        let worker_shutdown = Arc::clone(&telemetry_shutdown);
-        let telemetry_thread = thread::Builder::new()
-            .name("winopt-telemetry".to_owned())
-            .spawn(move || {
-                while cadence.load(Ordering::Acquire) == 0 {
-                    if worker_shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    thread::park();
-                }
-                let mut sampler = match TelemetrySampler::new() {
-                    Ok(sampler) => sampler,
-                    Err(error) => {
-                        let _ = sender.try_send(TelemetryReading {
-                            sampled_at: SystemTime::now(),
-                            elapsed_seconds: 0.0,
-                            telemetry: Err(error.to_string()),
-                            gpu: GpuProbeResult::Unavailable {
-                                reason: "CPU and memory telemetry could not be initialized"
-                                    .to_owned(),
-                            },
-                            network: Err("Network telemetry was not initialized".to_owned()),
-                        });
-                        repaint.request_repaint();
-                        return;
-                    }
-                };
-                let mut gpu_sampler = GpuSampler::new();
-                let mut network_sampler = NetworkSampler::new().ok();
-                let started_at = Instant::now();
-                let mut period = Duration::from_secs(cadence.load(Ordering::Acquire));
-                let mut next_sample = Instant::now() + period;
-                loop {
-                    // Respect the cadence even if park_timeout wakes spuriously.
-                    loop {
-                        if worker_shutdown.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let requested = Duration::from_secs(cadence.load(Ordering::Acquire));
-                        if requested.is_zero() {
-                            thread::park();
-                            next_sample = Instant::now();
-                            continue;
-                        }
-                        if requested != period {
-                            period = requested;
-                            next_sample = Instant::now() + period;
-                        }
-                        let now = Instant::now();
-                        if now >= next_sample {
-                            break;
-                        }
-                        thread::park_timeout(next_sample.saturating_duration_since(now));
-                    }
-                    let reading = TelemetryReading {
-                        sampled_at: SystemTime::now(),
-                        elapsed_seconds: started_at.elapsed().as_secs_f64(),
-                        telemetry: sampler.sample().map_err(|error| error.to_string()),
-                        gpu: gpu_sampler.sample(),
-                        network: network_sampler
-                            .as_mut()
-                            .map(|network| network.sample())
-                            .ok_or_else(|| {
-                                "Network telemetry provider could not be initialized".to_owned()
-                            }),
-                    };
-                    if cadence.load(Ordering::Acquire) == 0 {
-                        continue;
-                    }
-                    if matches!(
-                        sender.try_send(reading),
-                        Err(mpsc::TrySendError::Disconnected(_))
-                    ) {
-                        break;
-                    }
-                    repaint.request_repaint();
-                    next_sample += period;
-                    let now = Instant::now();
-                    if next_sample <= now {
-                        // Skip missed samples instead of issuing a burst that could disturb gameplay.
-                        next_sample = now + period;
-                    }
-                }
-            })?;
-
+        let monitoring = monitoring::Controller::start(egui_context.clone())?;
         let localizer = Localizer::new();
 
         #[cfg(windows)]
@@ -577,14 +480,11 @@ impl WinOptApp {
             diagnostics: Diagnostics::default(),
             prefs,
             prefs_error,
-            telemetry_thread: Some(telemetry_thread),
-            telemetry_shutdown,
-            interval,
+            monitoring,
             #[cfg(windows)]
             hidden: start_in_background && tray.is_some(),
             #[cfg(not(windows))]
             hidden: false,
-            receiver,
             localizer,
             readings: VecDeque::with_capacity(HISTORY_LIMIT),
             selected_section: Section::Dashboard,
@@ -643,10 +543,7 @@ impl WinOptApp {
     }
 
     fn refresh_readings(&mut self) {
-        while let Ok(reading) = self.receiver.try_recv() {
-            if self.interval.load(Ordering::Acquire) == 0 {
-                continue;
-            }
+        while let Some(reading) = self.monitoring.next() {
             self.readings.push_back(reading);
             while self.readings.len() > HISTORY_LIMIT {
                 self.readings.pop_front();
@@ -671,7 +568,7 @@ impl WinOptApp {
             self.localizer.text(TextKey::DashboardDescription),
         );
         let ru = self.localizer.language() == Language::Russian;
-        if self.interval.load(Ordering::Acquire) == 0 {
+        if self.monitoring.paused() {
             ui.label(if ru {
                 "Мониторинг приостановлен"
             } else {
@@ -744,7 +641,11 @@ impl WinOptApp {
             });
             columns[2].group(|ui| {
                 ui.strong(self.localizer.text(TextKey::Gpu));
-                match self.latest().map(|reading| &reading.gpu) {
+                if !self.prefs.live_gpu {
+                    ui.label(self.tr("Датчики GPU отключены", "GPU sensors disabled"));
+                    return;
+                }
+                match self.latest().and_then(|reading| reading.gpu.as_ref()) {
                     Some(GpuProbeResult::Available(adapters)) => {
                         if let Some(gpu) = adapters.first() {
                             ui.heading(gpu.name.clone());
@@ -863,9 +764,19 @@ impl WinOptApp {
         self.heading(
             ui,
             self.localizer.text(TextKey::Gpu),
-            "Detected GPU adapters and vendor-supported live metrics. Unsupported values are never estimated.",
+            self.tr(
+                "Видеокарты и доступные показатели драйвера.",
+                "Detected adapters and available driver readings.",
+            ),
         );
-        match self.latest().map(|reading| &reading.gpu) {
+        if !self.prefs.live_gpu {
+            ui.label(self.tr(
+                "Опрос GPU отключён в настройках.",
+                "GPU polling is disabled in Settings.",
+            ));
+            return;
+        }
+        match self.latest().and_then(|reading| reading.gpu.as_ref()) {
             Some(GpuProbeResult::Available(adapters)) => {
                 for gpu in adapters {
                     ui.group(|ui| {
@@ -1770,7 +1681,7 @@ impl WinOptApp {
                 logical_processors: self.hardware.cpu.logical_processors,
                 physical_cores: self.hardware.cpu.physical_cores,
                 memory_gib: self.hardware.memory.total_bytes / (1024 * 1024 * 1024),
-                gpu_vendor: match self.latest().map(|reading| &reading.gpu) {
+                gpu_vendor: match self.latest().and_then(|reading| reading.gpu.as_ref()) {
                     Some(GpuProbeResult::Available(adapters)) => {
                         let mut vendors: Vec<_> = adapters
                             .iter()
@@ -2211,6 +2122,10 @@ impl WinOptApp {
             });
         ui.heading(self.tr("Фоновая нагрузка", "Background load"));
         ui.checkbox(
+            &mut self.prefs.live_gpu,
+            if russian_ui {"Опрос видеокарты в мониторинге"} else {"Poll GPU during live monitoring"},
+        ).on_hover_text(self.tr("На ноутбуке запрос датчиков может разбудить дискретную видеокарту. Ручная диагностика доступна отдельно.", "Reading sensors may wake a laptop's discrete GPU. Manual diagnostics remain available."));
+        ui.checkbox(
             &mut self.prefs.slow,
             if russian_ui {
                 "Обновлять показатели каждые 10 секунд вместо 2"
@@ -2625,16 +2540,6 @@ impl WinOptApp {
     }
 }
 
-impl Drop for WinOptApp {
-    fn drop(&mut self) {
-        self.telemetry_shutdown.store(true, Ordering::Release);
-        if let Some(worker) = self.telemetry_thread.take() {
-            worker.thread().unpark();
-            // Dropping the handle detaches the worker; the shutdown flag makes it exit promptly.
-        }
-    }
-}
-
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_sweep();
@@ -2696,14 +2601,8 @@ impl eframe::App for WinOptApp {
         let cadence = self
             .prefs
             .cadence(hidden, context.input(|i| i.focused), busy);
-        let previous = self.interval.swap(cadence, Ordering::AcqRel);
-        if previous != cadence
-            && let Some(worker) = &self.telemetry_thread
-        {
-            worker.thread().unpark();
-            if previous == 0 || cadence == 0 {
-                self.readings.clear();
-            }
+        if self.monitoring.configure(cadence, self.prefs.live_gpu) {
+            self.readings.clear();
         }
         if hidden {
             if busy {

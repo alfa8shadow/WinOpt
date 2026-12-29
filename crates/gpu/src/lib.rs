@@ -65,7 +65,19 @@ impl GpuSampler {
         }
     }
 
+    /// Release the driver session during pauses. Keep the static WMI inventory.
+    pub fn suspend(&mut self) {
+        self.nvml = None;
+        self.nvml_failure = None;
+    }
+
     pub fn sample(&mut self) -> GpuProbeResult {
+        if self.nvml.is_none() && self.nvml_failure.is_none() {
+            match Nvml::init() {
+                Ok(nvml) => self.nvml = Some(nvml),
+                Err(error) => self.nvml_failure = Some(error.to_string()),
+            }
+        }
         let mut adapters = self.wmi_inventory.clone().unwrap_or_default();
 
         if let Some(nvml) = &self.nvml
@@ -237,7 +249,13 @@ fn unavailable(error: NvmlError) -> GpuProbeResult {
 
 fn probe_wmi() -> Option<Vec<GpuSample>> {
     let script = "Get-CimInstance -ClassName Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion,Status,ConfigManagerErrorCode,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate | ConvertTo-Json -Compress -Depth 3";
-    let output = std::process::Command::new("powershell.exe")
+    let mut command = std::process::Command::new("powershell.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .ok()?;

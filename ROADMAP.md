@@ -24,6 +24,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Create application profiles from installed power plans and selected executables. Preserve existing files and require a matching preview for manual application.
 - [x] Desktop controls for read-only detection, single temporary sessions and repeated watching. Verify reviewed profile data and signal stop when the desktop pipe closes.
 - [x] Block saved restores superseded by later changes to the same setting within one journal. Check immutable planned values and snapshot order before rollback.
+- [x] Independent GPU monitoring switch, suspended NVML session and fresh CPU, disk and network baselines after pause. Ignore samples queued before a monitoring change.
 - [x] Desktop preferences, optional ten-second sampling, pause on focus loss or capture, event-driven tray and dashboard updates.
 - [x] Opt-in CLI trial to temporarily lower one background encoder or archiver from Normal to BelowNormal. Preview by default, bounded lifetime and guarded readback.
 - [x] Opt-in paired 30-second PresentMon captures before and during a background priority trial in GUI and CLI. Require verified restoration before reporting deltas.
