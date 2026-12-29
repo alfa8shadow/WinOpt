@@ -42,7 +42,16 @@ pub fn observe(seconds: u32) -> std::io::Result<Activity> {
 
 pub fn observe_cancellable(
     seconds: u32,
+    cancelled: impl FnMut() -> bool,
+) -> std::io::Result<Activity> {
+    observe_with_samples(seconds, cancelled, |_, _| {})
+}
+
+/// Reuse the refreshed process table without polling Windows a second time.
+pub fn observe_with_samples(
+    seconds: u32,
     mut cancelled: impl FnMut() -> bool,
+    mut sample: impl FnMut(&System, f64),
 ) -> std::io::Result<Activity> {
     let check = |stop: bool| {
         if stop {
@@ -88,6 +97,7 @@ pub fn observe_cancellable(
         check(cancelled())?;
         refresh(&mut system);
         let elapsed_s = start.elapsed().as_secs_f64();
+        sample(&system, elapsed_s);
         let delta = elapsed_s - previous;
         previous = elapsed_s;
         let mut top = None;

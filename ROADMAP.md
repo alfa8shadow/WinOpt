@@ -16,6 +16,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Pin one process by PID, name and start time for complete power experiments and automatic sweeps.
 - [x] Repeat the leading power plan against a fresh baseline and require a shared gain. Restore each temporary trial before applying the confirmed plan.
 - [x] Cancellable process load checks without elevation or PresentMon. Verify the selected process and show CPU, memory, I/O and background jobs in GUI and CLI.
+- [x] Record working sets at minimum available RAM, duration of low-memory observations and top process I/O. Show commit and physical disk counters on demand.
 - [x] Single-capture quick check with approximate one-second core, RAM and background CPU observations for up to ten slow frames, GUI and CLI.
 - [x] Show game and top background process I/O beside long frames. Match consecutive samples by PID and start time and reject counter resets.
 - [x] Shared registry write and recovery path with timestamp-independent value checks, verified compensation and conflict tests.

@@ -231,6 +231,27 @@ impl Diagnostics {
             } else {
                 "CPU time shares do not measure individual interrupt latency."
             });
+            let gib = |v: Option<u64>| {
+                v.map_or_else(
+                    || "—".to_owned(),
+                    |x| format!("{:.2}", x as f64 / 1073741824.),
+                )
+            };
+            let committed = gib(c.commit_bytes);
+            let limit = gib(c.commit_limit_bytes.filter(|v| *v > 0));
+            let pages = value(c.pages_input_per_second);
+            ui.label(if ru {
+                format!(
+                    "Выделено / лимит · {committed} / {limit} ГиБ · загружено страниц/с {pages}"
+                )
+            } else {
+                format!("Committed / limit · {committed} / {limit} GiB · pages input/s {pages}")
+            });
+            ui.small(if ru {
+                "Разовый снимок. Загрузка страниц также возможна при чтении файлов программ."
+            } else {
+                "Single snapshot. Page reads can also come from application files."
+            });
             for a in &c.adapters {
                 ui.label(format!(
                     "{} · {} · {} Hz",
@@ -240,16 +261,23 @@ impl Diagnostics {
                 ));
             }
             for d in &c.disks {
-                ui.label(format!(
-                    "{} · {} {}",
-                    d.name,
-                    if ru {
-                        "Очередь диска"
-                    } else {
-                        "Disk queue"
-                    },
-                    value(d.queue)
-                ));
+                let rate = |v: Option<u64>| {
+                    v.map_or_else(|| "—".to_owned(), |x| format!("{:.2}", x as f64 / 1048576.))
+                };
+                let queue = value(d.queue);
+                let read = rate(d.read_bps);
+                let write = rate(d.write_bps);
+                ui.label(if ru {
+                    format!(
+                        "{} · очередь {queue} · чтение / запись {read} / {write} МиБ/с",
+                        d.name
+                    )
+                } else {
+                    format!(
+                        "{} · queue {queue} · read / write {read} / {write} MiB/s",
+                        d.name
+                    )
+                });
             }
             if !c.missing.is_empty() {
                 ui.label(format!(

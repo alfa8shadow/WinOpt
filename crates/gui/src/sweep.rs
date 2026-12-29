@@ -341,6 +341,18 @@ impl WinOptApp {
     }
 }
 
+fn show_process_bytes(ui: &mut egui::Ui, rows: &serde_json::Value, field: &str, unit: &str) {
+    for row in rows.as_array().into_iter().flatten() {
+        if let (Some(name), Some(bytes)) = (row["name"].as_str(), row[field].as_f64()) {
+            ui.label(format!(
+                "{name} · PID {} · {:.1} {unit}",
+                row["pid"],
+                bytes / 1048576.
+            ));
+        }
+    }
+}
+
 fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     let game = &r["game"];
     let Some(name) = game["name"].as_str() else {
@@ -363,6 +375,61 @@ fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     } else {
         format!("At least one logical CPU at 90% or more · ≈{busy:.1} of {duration:.1} s")
     });
+    if let Some(low) = r["available_at_most_10_percent_s"]
+        .as_f64()
+        .filter(|v| *v > 0.)
+    {
+        let longest = r["longest_low_memory_s"].as_f64().unwrap_or_default();
+        ui.label(if ru {
+            format!("Доступно не более 10% памяти · ≈{low:.1} с суммарно, до {longest:.1} с подряд")
+        } else {
+            format!(
+                "At most 10% RAM available · ≈{low:.1} s total, up to {longest:.1} s continuously"
+            )
+        });
+        ui.small(if ru {"Повторите замер в той же сцене. Проверьте чтение страниц памяти и лимит выделения в разделе задержек."}else{"Repeat in the same scene. Check page reads and the commit limit in Latency."});
+    }
+    let point = &r["memory_low_point"];
+    if let Some(time) = point["elapsed_s"].as_f64() {
+        let title = if ru {
+            format!("Память в момент минимума · {time:.1} с")
+        } else {
+            format!("RAM at lowest availability · {time:.1} s")
+        };
+        egui::CollapsingHeader::new(title).id_salt("game_load_memory").show(ui,|ui|{
+            let unit=if ru {"МиБ"}else{"MiB"};
+            if let Some(bytes)=point["game_working_set_bytes"].as_f64(){
+                ui.strong(format!("{name} · {:.1} {unit}",bytes/1048576.));
+            }
+            show_process_bytes(ui,&point["top_other_ram"],"working_set_bytes",unit);
+            ui.small(if ru {"Рабочие наборы могут включать общие страницы. Не складывайте их для оценки занятой памяти."}else{"Working sets may include shared pages. Adding them can overstate physical RAM usage."});
+        });
+    }
+    if r["top_other_io"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        ui.collapsing(
+            if ru {
+                "Другие процессы по объёму ввода-вывода"
+            } else {
+                "Other processes by I/O volume"
+            },
+            |ui| {
+                show_process_bytes(
+                    ui,
+                    &r["top_other_io"],
+                    "io_bytes",
+                    if ru { "МиБ" } else { "MiB" },
+                );
+                ui.small(if ru {
+                    "Сумма чтения и записи за весь замер включает кэш и другие устройства."
+                } else {
+                    "Total reads and writes over the observation include cache and other devices."
+                });
+            },
+        );
+    }
     if let Some(rows) = r["top_other_cpu"].as_array().filter(|v| !v.is_empty()) {
         ui.small(if ru {
             "Другие процессы по средней загрузке CPU"
