@@ -1,4 +1,5 @@
 //! Explicit, bounded CPU scheduling trial for a single background job.
+mod measurement;
 use super::{cancelled, target::GameProcess};
 use anyhow::{Context, Result, bail};
 use std::{
@@ -17,6 +18,7 @@ struct Trial {
     seconds: u32,
     approved: bool,
     expected: Option<(u64, u64)>,
+    presentmon: Option<PathBuf>,
 }
 impl Trial {
     fn parse(args: &[String]) -> Result<Self> {
@@ -41,6 +43,7 @@ impl Trial {
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
+        let mut presentmon = None;
         let mut it = flags.iter();
         while let Some(flag) = it.next() {
             match flag.as_str() {
@@ -54,6 +57,13 @@ impl Trial {
                     }
                     expected = Some((a, b));
                 }
+                "--measure-presentmon" if presentmon.is_none() => {
+                    let path = it
+                        .next()
+                        .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+                        .context("missing PresentMon executable")?;
+                    presentmon = Some(PathBuf::from(path));
+                }
                 "--seconds" if seconds.is_none() => {
                     seconds = Some(it.next().context("missing duration")?.parse::<u32>()?)
                 }
@@ -64,7 +74,11 @@ impl Trial {
         if !(10..=600).contains(&seconds) {
             bail!("trial duration must be 10..600 seconds");
         }
+        if presentmon.is_some() && seconds < 50 {
+            bail!("measured trials require a priority timeout of at least 50 seconds");
+        }
         Ok(Self {
+            presentmon,
             game,
             job,
             name,
@@ -110,7 +124,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if cancelled() {
         bail!("trial cancelled");
     }
-    let mut child = command
+    command
         .arg(SCRIPT)
         .env("WINOPT_GAME_ID", game.pid.to_string())
         .env("WINOPT_GAME_START", game.started.to_string())
@@ -121,8 +135,14 @@ pub fn run(args: &[String]) -> Result<()> {
         .env("WINOPT_APPROVED", if trial.approved { "yes" } else { "no" })
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()?;
+        .stderr(Stdio::inherit());
+    if let Some(exe) = &trial.presentmon {
+        measurement::preflight(exe)?;
+        if trial.approved {
+            return measurement::run(command, &game, &job, exe, trial.seconds);
+        }
+    }
+    let mut child = command.spawn()?;
     loop {
         if cancelled() {
             drop(child.stdin.take());
@@ -166,7 +186,13 @@ mod tests {
                 .expected,
             Some((5, 6))
         );
+        let measured = parse("101 102 7z.exe --measure-presentmon pm.exe").unwrap();
+        assert!(!measured.approved);
+        assert!(measured.presentmon.is_some());
         for invalid in [
+            "101 102 7z.exe --measure-presentmon pm.exe --seconds 49",
+            "101 102 7z.exe --measure-presentmon --approved",
+            "101 102 7z.exe --measure-presentmon a --measure-presentmon b",
             "101 102 7z.exe --expect-starts 5 0",
             "101 102 7z.exe --expect-starts 5",
             "101 101 ffmpeg.exe",

@@ -33,6 +33,8 @@ impl Selection {
 
 pub(super) struct Picker {
     index: Option<usize>,
+    measured: bool,
+    recorder: String,
     expand: bool,
     seconds: u32,
     reviewed: Option<Selection>,
@@ -42,6 +44,8 @@ impl Default for Picker {
     fn default() -> Self {
         Self {
             index: None,
+            measured: false,
+            recorder: String::new(),
             expand: false,
             seconds: 60,
             reviewed: None,
@@ -49,7 +53,41 @@ impl Default for Picker {
         }
     }
 }
+fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> {
+    if r["event"] != "priority_comparison"
+        || r["game_pid"] != selection.game
+        || r["job_pid"] != selection.job
+        || r["restore"]["event"] != "restored_verified"
+        || r["restore"]["reason"] != "cancelled"
+    {
+        return None;
+    }
+    let d = &r["delta_during_minus_before"];
+    let fps = d["average_fps"].as_f64()?;
+    let low = d["one_percent_low_fps"].as_f64()?;
+    let p99 = d["p99_frametime_ms"].as_f64()?;
+    let stalls = d["frames_at_least_50_ms"].as_i64()?;
+    Some(if ru {
+        format!(
+            "Приоритет восстановлен. Изменение за одну пару замеров · FPS {fps:+.1} · 1% Low {low:+.1} · P99 {p99:+.2} мс · кадров ≥50 мс {stalls:+}. Для времени кадра меньше значит лучше. Повторите в той же сцене."
+        )
+    } else {
+        format!(
+            "Priority restored. Change in one pair · FPS {fps:+.1} · 1% low {low:+.1} · P99 {p99:+.2} ms · frames ≥50 ms {stalls:+}. Lower frame time is better. Repeat in the same scene."
+        )
+    })
+}
+
 impl Picker {
+    pub(super) fn set_recorder(&mut self, path: &str) {
+        if self.recorder != path {
+            path.clone_into(&mut self.recorder);
+            if self.measured {
+                self.reviewed = None;
+            }
+        }
+    }
+
     pub(super) fn running(&self) -> bool {
         self.pending.is_some()
     }
@@ -57,6 +95,14 @@ impl Picker {
         let Some((selection, apply)) = self.pending else {
             return String::new();
         };
+        if self.measured && apply && !cancel {
+            return if ru {
+                "Два замера по 30 с. Дождитесь проверки отката."
+            } else {
+                "Two 30 s captures. Wait for restore verification."
+            }
+            .into();
+        }
         match (ru, apply, cancel) {
             (true, false, _) => "Проверяем процессы без изменения приоритета…".into(),
             (false, false, _) => "Checking processes without changing priority…".into(),
@@ -101,6 +147,14 @@ impl Picker {
         else {
             return failure.into();
         };
+        if self.measured && apply {
+            if let [report] = events.as_slice()
+                && let Some(message) = comparison_text(report, selected, ru)
+            {
+                return message;
+            }
+            return failure.into();
+        }
         match events.as_slice() {
             [preview] if !apply && !cancelled && selected.matches_preview(preview, false) => {
                 self.reviewed = Some(selected);
@@ -392,11 +446,24 @@ impl Sweep {
                 self.background.reviewed=None;
                 self.status.clear();
             }
+            if ui.checkbox(&mut self.background.measured, if ru {"Сравнить кадры до и во время пробы"} else {"Compare frames before and during trial"}).changed() {
+                self.background.reviewed=None;
+                self.status.clear();
+            }
+            if self.background.measured {
+                ui.label(if ru {"Два замера по 30 с в одной сцене. CSV сохранятся в winopt-captures. Откат сразу после второго замера."} else {"Two 30 s captures in the same scene. CSV files stay in winopt-captures. Restores after the second capture."});
+                if self.background.seconds < 50 || !std::path::Path::new(&self.background.recorder).is_file() {
+                    ui.label(if ru {"Укажите PresentMon и установите таймер от 50 с."} else {"Select PresentMon and set the timeout to at least 50 s."});
+                    return;
+                }
+            }
             let selection=Selection::new(game,job,self.background.seconds);
             let apply=self.background.reviewed==Some(selection);
             let button=match (ru,apply){
                 (true,false)=>"Проверить без изменений",
                 (false,false)=>"Preview without changes",
+                (true,true) if self.background.measured => "Измерить с временным снижением приоритета",
+                (false,true) if self.background.measured => "Measure with temporary priority change",
                 (true,true)=>"Временно снизить приоритет",
                 (false,true)=>"Temporarily lower priority",
             };
@@ -411,6 +478,7 @@ impl Sweep {
                     cmd.arg("--background-trial").arg(selection.game.to_string()).arg(selection.job.to_string()).arg(&job.name)
                         .arg("--seconds").arg(selection.seconds.to_string()).arg("--expect-starts")
                         .arg(selection.game_start.to_string()).arg(selection.job_start.to_string());
+                    if self.background.measured {cmd.arg("--measure-presentmon").arg(&self.background.recorder);}
                     if apply{cmd.arg("--approved");}
                     self.start(cmd)
                 })();
@@ -450,6 +518,33 @@ mod tests {
         assert!(quick_jobs(&report, &row(10, 56, "game.exe"), &jobs).is_empty());
         report["alignment_slack_s"] = Value::Null;
         assert!(quick_jobs(&report, &game, &jobs).is_empty());
+    }
+    #[test]
+    fn measured_results_require_a_matching_verified_restore() {
+        let selection = Selection {
+            game: 10,
+            job: 11,
+            game_start: 5,
+            job_start: 6,
+            seconds: 60,
+        };
+        let mut picker = Picker {
+            measured: true,
+            reviewed: Some(selection),
+            ..Default::default()
+        };
+        picker.set_recorder("changed.exe");
+        assert!(picker.reviewed.is_none());
+        let mut r = serde_json::json!({"event":"priority_comparison","game_pid":10,"job_pid":11,
+            "restore":{"event":"restored_verified","reason":"cancelled"},
+            "delta_during_minus_before":{"average_fps":1.0,"one_percent_low_fps":2.0,"p99_frametime_ms":-3.0,"frames_at_least_50_ms":-1}});
+        assert!(
+            comparison_text(&r, selection, true)
+                .unwrap()
+                .contains("-3.00")
+        );
+        r["restore"]["event"] = "job_exited".into();
+        assert!(comparison_text(&r, selection, false).is_none());
     }
     #[test]
     fn approval_is_scoped_to_the_reviewed_processes_and_duration() {

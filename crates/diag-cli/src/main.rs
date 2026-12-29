@@ -1608,7 +1608,7 @@ fn usage() -> &'static str {
   winopt-diag --compare-activity <idle.json> <game.json>  Compare activity windows on one PC
   winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
   winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
-  winopt-diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--approved]
+  winopt-diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--measure-presentmon <exe>] [--approved]
                                     Preview or temporarily lower a supported background job to BelowNormal
   winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
   winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)

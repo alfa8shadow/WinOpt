@@ -221,3 +221,19 @@ Quick reports include game_name and game_started_unix_s alongside pid.
 The top_other_cpu observation includes started_unix_s. These fields help
 match the same instances in the desktop picker. Start times have one-second
 resolution. A matching report never authorizes a priority change.
+
+## Measured background priority trial
+
+With --background-trial, --measure-presentmon <exe> opts into two sequential
+30-second captures. A preview checks prerequisites only. An approved run
+requires a timeout of 50–600 seconds. The helper is asked to restore as
+soon as recording ends. Its internal reason cancelled indicates that the
+controller closed the input pipe, including normal early release after
+the second capture. An actual user cancellation suppresses the comparison.
+
+On success the measured mode emits one priority_comparison JSON object
+with normal and below_normal records, raw CSV paths, timing summaries,
+coverage, verified restore and delta_during_minus_before. Positive frame
+time deltas indicate slower frames. Each record requires 1000 frames.
+This exploratory pair does not establish a causal improvement. Test the
+complete helper and recorder lifecycle on an isolated Windows machine.

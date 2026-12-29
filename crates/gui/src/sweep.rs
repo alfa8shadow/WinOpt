@@ -201,6 +201,11 @@ impl WinOptApp {
             }
             self.sweep
                 .quick_job_links(ui, ru, &p, &self.benchmark_processes, self.capture_running);
+            ui.label("PresentMon");
+            ui.text_edit_singleline(&mut self.presentmon_executable);
+            self.sweep
+                .background
+                .set_recorder(self.presentmon_executable.trim());
             self.sweep.background_controls(
                 ui,
                 ru,
@@ -212,8 +217,6 @@ impl WinOptApp {
             if self.busy() {
                 return;
             }
-            ui.label("PresentMon");
-            ui.text_edit_singleline(&mut self.presentmon_executable);
             let can_record =
                 !self.capture_running && Path::new(self.presentmon_executable.trim()).is_file();
             ui.label(if ru{"Один замер без изменения настроек. CSV сохраняется в winopt-captures. Имена фоновых процессов видны в отчёте."}else{"One read-only check. CSV is stored in winopt-captures. Background process names appear in the report."});
