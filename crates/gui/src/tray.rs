@@ -1,6 +1,6 @@
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, TrayIconId,
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,13 +12,11 @@ pub enum TrayAction {
 pub struct TrayIntegration {
     // Keeping the native handle alive keeps the icon visible in the system tray.
     _icon: TrayIcon,
-    icon_id: TrayIconId,
-    show_item_id: MenuId,
-    exit_item_id: MenuId,
+    actions: std::sync::mpsc::Receiver<TrayAction>,
 }
 
 impl TrayIntegration {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(context: &eframe::egui::Context) -> Result<Self, String> {
         let menu = Menu::new();
         let show_item =
             MenuItem::with_id("winopt-show", "Открыть WinOpt / Open WinOpt", true, None);
@@ -32,38 +30,50 @@ impl TrayIntegration {
             .map_err(|error| format!("could not add the Exit menu item: {error}"))?;
 
         let icon = create_icon()?;
+        let icon_id = TrayIconId::new("winopt-main");
+        let (send, actions) = std::sync::mpsc::channel();
+        // Install handlers before Windows can send the first tray event.
+        let clicks = send.clone();
+        let wake = context.clone();
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if is_open_click(&event, &icon_id) && clicks.send(TrayAction::ShowWindow).is_ok() {
+                wake.request_repaint();
+            }
+        }));
+        let wake = context.clone();
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let action = if event.id == show_item_id {
+                TrayAction::ShowWindow
+            } else if event.id == exit_item_id {
+                TrayAction::ExitApplication
+            } else {
+                return;
+            };
+            if send.send(action).is_ok() {
+                wake.request_repaint();
+            }
+        }));
         let tray_icon = TrayIconBuilder::new()
+            .with_id("winopt-main")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip("WinOpt — работает в фоне / running in the background")
             .with_icon(icon)
             .build()
             .map_err(|error| format!("could not create the WinOpt tray icon: {error}"))?;
-        let icon_id = tray_icon.id().clone();
-
         Ok(Self {
             _icon: tray_icon,
-            icon_id,
-            show_item_id,
-            exit_item_id,
+            actions,
         })
     }
 
-    /// Menu events are polled from the GUI update loop, so no additional
-    /// worker thread or permanent event handler is required.
     pub fn poll_action(&self) -> Option<TrayAction> {
         let mut action = None;
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if is_open_click(&event, &self.icon_id) {
-                action = Some(TrayAction::ShowWindow);
+        for event in self.actions.try_iter() {
+            if event == TrayAction::ExitApplication {
+                return Some(event);
             }
-        }
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_item_id {
-                action = Some(TrayAction::ShowWindow);
-            } else if event.id == self.exit_item_id {
-                action = Some(TrayAction::ExitApplication);
-            }
+            action = Some(event);
         }
         action
     }

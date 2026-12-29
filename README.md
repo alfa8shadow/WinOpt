@@ -37,6 +37,14 @@ reports elevation requirements and does not silently request elevation.
 
 ## Privacy
 
+The desktop app saves theme, expert mode, monitoring, slow sampling and
+pause-on-focus-loss in `%APPDATA%\WinOpt\desktop.json`. Language stays in
+`locale.json`. Neither file stores approvals or game paths. The tray wakes
+the app on click or menu commands. Dashboard samples trigger repaints instead
+of a permanent one-second polling loop. Manual and automated captures suspend
+dashboard sampling, as do minimized and hidden windows. On-demand recording
+and diagnostic jobs run independently of the dashboard switch.
+
 WinOpt has no telemetry upload. Transaction databases and benchmark files stay
 local unless the user exports or publishes them.
 

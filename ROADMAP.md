@@ -16,6 +16,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Repeat the leading power plan against a fresh baseline and require a shared gain. Restore each temporary trial before applying the confirmed plan.
 - [x] Single-capture quick check with approximate one-second core, RAM and background CPU observations for up to ten slow frames, GUI and CLI.
 - [x] Shared registry write and recovery path with timestamp-independent value checks, verified compensation and conflict tests.
+- [x] Desktop preferences, optional ten-second sampling, pause on focus loss or capture, event-driven tray and dashboard updates.
 
 ## Next milestones in priority order
 
@@ -23,7 +24,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and coverage. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Validate quick-check timing on a live game and improve clock alignment. Compare idle and game sessions, identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Start with per-process scheduling trials and background resource contention. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.
-5. **Application experience.** Finish Russian and English messages including failure paths. Persist preferences, add onboarding, ensure keyboard and scaling support. Visual review on real Windows, including small screens. Bring profile creation and watcher controls into GUI. Enable advanced options on demand.
+5. **Application experience.** Finish Russian and English messages including failure paths. Test tray wake, focus loss and preference persistence on a live desktop. Add onboarding, keyboard and scaling support. Visual review on real Windows, including small screens. Bring profile creation and watcher controls into GUI. Enable advanced options on demand.
 6. **Compatibility and delivery.** Measure idle memory and CPU in release builds. Test Windows 10 separately, laptops on battery, AMD and Intel graphics, multi-GPU and low-memory machines. Validate recovery on isolated Windows test machines. Review dependency licensing, build a signed installer and portable package. Release only after testing.
 7. **Later.** Opt-in batched startup update check, signed manifests, local learning keyed to hardware and software versions, driver comparisons, network load diagnostics. Pricing and paid profiles remain undecided.
 

@@ -1,6 +1,8 @@
+mod preferences;
 #[cfg(windows)]
 mod startup;
 mod sweep;
+use preferences::Preferences;
 #[cfg(windows)]
 mod tray;
 
@@ -11,7 +13,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
     thread::{self, JoinHandle},
@@ -38,7 +40,6 @@ use winopt_storage::Storage;
 use winopt_telemetry::{TelemetrySample, TelemetrySampler};
 
 const HISTORY_LIMIT: usize = 60;
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() -> eframe::Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -334,11 +335,10 @@ struct WinOptApp {
     diagnostics: Diagnostics,
     telemetry_thread: Option<JoinHandle<()>>,
     telemetry_shutdown: Arc<AtomicBool>,
-    paused: Arc<AtomicBool>,
+    interval: Arc<AtomicU64>,
     hidden: bool,
-    dark: bool,
-    expert: bool,
-    live: bool,
+    prefs: Preferences,
+    prefs_error: Option<String>,
     receiver: Receiver<TelemetryReading>,
     localizer: Localizer,
     readings: VecDeque<TelemetryReading>,
@@ -409,13 +409,19 @@ impl WinOptApp {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (sender, receiver) = mpsc::sync_channel(8);
         let telemetry_shutdown = Arc::new(AtomicBool::new(false));
-        let paused = Arc::new(AtomicBool::new(start_in_background));
-        let worker_paused = Arc::clone(&paused);
+        let (prefs, prefs_error) = match Preferences::load() {
+            Ok(prefs) => (prefs, None),
+            Err(error) => (Preferences::default(), Some(error.to_string())),
+        };
+        // Wait for the first frame to establish focus, visibility and user settings.
+        let interval = Arc::new(AtomicU64::new(0));
+        let cadence = Arc::clone(&interval);
+        let repaint = egui_context.clone();
         let worker_shutdown = Arc::clone(&telemetry_shutdown);
         let telemetry_thread = thread::Builder::new()
             .name("winopt-telemetry".to_owned())
             .spawn(move || {
-                while worker_paused.load(Ordering::Acquire) {
+                while cadence.load(Ordering::Acquire) == 0 {
                     if worker_shutdown.load(Ordering::Acquire) {
                         return;
                     }
@@ -434,23 +440,30 @@ impl WinOptApp {
                             },
                             network: Err("Network telemetry was not initialized".to_owned()),
                         });
+                        repaint.request_repaint();
                         return;
                     }
                 };
                 let mut gpu_sampler = GpuSampler::new();
                 let mut network_sampler = NetworkSampler::new().ok();
                 let started_at = Instant::now();
-                let mut next_sample = Instant::now() + SAMPLE_INTERVAL;
+                let mut period = Duration::from_secs(cadence.load(Ordering::Acquire));
+                let mut next_sample = Instant::now() + period;
                 loop {
                     // Respect the cadence even if park_timeout wakes spuriously.
                     loop {
                         if worker_shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        if worker_paused.load(Ordering::Acquire) {
+                        let requested = Duration::from_secs(cadence.load(Ordering::Acquire));
+                        if requested.is_zero() {
                             thread::park();
                             next_sample = Instant::now();
                             continue;
+                        }
+                        if requested != period {
+                            period = requested;
+                            next_sample = Instant::now() + period;
                         }
                         let now = Instant::now();
                         if now >= next_sample {
@@ -470,17 +483,21 @@ impl WinOptApp {
                                 "Network telemetry provider could not be initialized".to_owned()
                             }),
                     };
+                    if cadence.load(Ordering::Acquire) == 0 {
+                        continue;
+                    }
                     if matches!(
                         sender.try_send(reading),
                         Err(mpsc::TrySendError::Disconnected(_))
                     ) {
                         break;
                     }
-                    next_sample += SAMPLE_INTERVAL;
+                    repaint.request_repaint();
+                    next_sample += period;
                     let now = Instant::now();
                     if next_sample <= now {
                         // Skip missed samples instead of issuing a burst that could disturb gameplay.
-                        next_sample = now + SAMPLE_INTERVAL;
+                        next_sample = now + period;
                     }
                 }
             })?;
@@ -488,7 +505,7 @@ impl WinOptApp {
         let localizer = Localizer::new();
 
         #[cfg(windows)]
-        let (tray, tray_status_text) = match tray::TrayIntegration::new() {
+        let (tray, tray_status_text) = match tray::TrayIntegration::new(egui_context) {
             Ok(tray) => (Some(tray), None),
             Err(error) => (None, Some(error)),
         };
@@ -514,12 +531,11 @@ impl WinOptApp {
         Ok(Self {
             sweep: Default::default(),
             diagnostics: Diagnostics::default(),
-            dark: true,
-            expert: false,
-            live: true,
+            prefs,
+            prefs_error,
             telemetry_thread: Some(telemetry_thread),
             telemetry_shutdown,
-            paused,
+            interval,
             #[cfg(windows)]
             hidden: start_in_background && tray.is_some(),
             #[cfg(not(windows))]
@@ -584,6 +600,9 @@ impl WinOptApp {
 
     fn refresh_readings(&mut self) {
         while let Ok(reading) = self.receiver.try_recv() {
+            if self.interval.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             self.readings.push_back(reading);
             while self.readings.len() > HISTORY_LIMIT {
                 self.readings.pop_front();
@@ -608,7 +627,7 @@ impl WinOptApp {
             self.localizer.text(TextKey::DashboardDescription),
         );
         let ru = self.localizer.language() == Language::Russian;
-        if !self.live {
+        if self.interval.load(Ordering::Acquire) == 0 {
             ui.label(if ru {
                 "Мониторинг приостановлен"
             } else {
@@ -1296,14 +1315,6 @@ impl WinOptApp {
         if let Some(status) = &self.capture_status {
             ui.label(status);
         }
-        if self.capture_running
-            && let Some(capture) = &mut self.active_capture
-            && !capture.is_running()
-        {
-            self.capture_running = false;
-            self.capture_status =
-                Some("Capture process completed; validate and import the output CSV.".to_owned());
-        }
         ui.horizontal(|ui| {
             ui.label(self.tr("Файл PresentMon", "PresentMon file:"));
             ui.text_edit_singleline(&mut self.benchmark_path);
@@ -1609,7 +1620,7 @@ impl WinOptApp {
             ui.colored_label(egui::Color32::YELLOW, error);
         }
         ui.separator();
-        if !self.expert {
+        if !self.prefs.expert {
             return;
         }
         ui.heading(self.tr(
@@ -2208,6 +2219,25 @@ impl WinOptApp {
             .show(ui, |ui| {
                 ui.label(self.localizer.text(TextKey::HelpRegistryText));
             });
+        ui.heading(self.tr("Фоновая нагрузка", "Background load"));
+        ui.checkbox(
+            &mut self.prefs.slow,
+            if russian_ui {
+                "Обновлять показатели каждые 10 секунд вместо 2"
+            } else {
+                "Sample every 10 seconds instead of 2"
+            },
+        );
+        ui.checkbox(
+            &mut self.prefs.pause_unfocused,
+            if russian_ui {
+                "Приостанавливать мониторинг при переходе в игру или другое окно"
+            } else {
+                "Pause monitoring when another app has focus"
+            },
+        );
+        ui.label(self.tr("Во время записи кадров и при сворачивании окна мониторинг приостанавливается автоматически.","Monitoring pauses during frame capture and while minimized."));
+        ui.separator();
         ui.label(format!("{}:", self.localizer.text(TextKey::Language)));
         ui.horizontal(|ui| {
             if ui
@@ -2230,7 +2260,7 @@ impl WinOptApp {
             }
         });
         ui.separator();
-        if self.expert {
+        if self.prefs.expert {
             ui.heading(self.tr("Параметр реестра", "Registry setting"));
             ui.horizontal(|ui| {
                 ui.label(self.tr("Раздел", "Hive:"));
@@ -2473,7 +2503,7 @@ impl WinOptApp {
                                     self.registry_transaction_id =
                                         Some(transaction.intent.transaction_id.clone());
                                     self.registry_approved = false;
-                                    self.expert = true;
+                                    self.prefs.expert = true;
                                     self.selected_section = Section::Settings;
                                 }
                             }
@@ -2614,6 +2644,20 @@ impl Drop for WinOptApp {
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_sweep();
+        if self.capture_running
+            && let Some(capture) = &mut self.active_capture
+            && !capture.is_running()
+        {
+            self.capture_running = false;
+            self.active_capture = None;
+            self.capture_status = Some(
+                self.tr(
+                    "Запись завершена. Проверьте полученный CSV.",
+                    "Recording finished. Check the output CSV.",
+                )
+                .into(),
+            );
+        }
         self.refresh_readings();
 
         #[cfg(windows)]
@@ -2645,41 +2689,47 @@ impl eframe::App for WinOptApp {
             }
         }
 
-        let pause = self.busy()
-            || !self.live
-            || self.hidden
-            || context.input(|i| i.viewport().minimized.unwrap_or(false));
-        if self.paused.swap(pause, Ordering::AcqRel) != pause
+        let hidden = self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false));
+        let busy = self.busy() || self.capture_running;
+        let cadence = self
+            .prefs
+            .cadence(hidden, context.input(|i| i.focused), busy);
+        let previous = self.interval.swap(cadence, Ordering::AcqRel);
+        if previous != cadence
             && let Some(worker) = &self.telemetry_thread
         {
             worker.thread().unpark();
-            self.readings.clear();
+            if previous == 0 || cadence == 0 {
+                self.readings.clear();
+            }
         }
-        // Keep polling the native tray, but skip charts, layout and probes when hidden.
-        context.request_repaint_after(Duration::from_secs(1));
-        if self.hidden || context.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        if hidden {
+            if busy {
+                context.request_repaint_after(Duration::from_secs(1));
+            }
             return;
         }
+        let before = self.prefs;
         let ru = self.localizer.language() == Language::Russian;
-        let mut visuals = if self.dark {
+        let mut visuals = if self.prefs.dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
         let accent = egui::Color32::from_rgb(255, 87, 42);
-        let ink = if self.dark {
+        let ink = if self.prefs.dark {
             egui::Color32::from_rgb(243, 241, 234)
         } else {
             egui::Color32::from_rgb(27, 25, 24)
         };
-        let paper = if self.dark {
+        let paper = if self.prefs.dark {
             egui::Color32::from_rgb(22, 22, 23)
         } else {
             egui::Color32::from_rgb(247, 245, 238)
         };
         visuals.panel_fill = paper;
         visuals.override_text_color = Some(ink);
-        visuals.selection.bg_fill = if self.dark {
+        visuals.selection.bg_fill = if self.prefs.dark {
             egui::Color32::from_rgb(126, 46, 24)
         } else {
             egui::Color32::from_rgb(255, 192, 163)
@@ -2700,16 +2750,19 @@ impl eframe::App for WinOptApp {
                 ui.label(egui::RichText::new("WINOPT").size(21.).strong());
                 ui.colored_label(accent, "◼");
                 ui.toggle_value(
-                    &mut self.live,
+                    &mut self.prefs.live,
                     if ru {
                         "Мониторинг"
                     } else {
                         "Monitoring"
                     },
                 );
-                ui.toggle_value(&mut self.expert, if ru { "Эксперт" } else { "Expert" });
+                ui.toggle_value(
+                    &mut self.prefs.expert,
+                    if ru { "Эксперт" } else { "Expert" },
+                );
                 if ui
-                    .button(match (ru, self.dark) {
+                    .button(match (ru, self.prefs.dark) {
                         (true, true) => "Светлая тема",
                         (true, false) => "Тёмная тема",
                         (false, true) => "Light theme",
@@ -2717,7 +2770,7 @@ impl eframe::App for WinOptApp {
                     })
                     .clicked()
                 {
-                    self.dark = !self.dark;
+                    self.prefs.dark = !self.prefs.dark;
                 }
                 if ui.button(if ru { "EN" } else { "RU" }).clicked() {
                     let _ = self.localizer.set_language(if ru {
@@ -2728,13 +2781,22 @@ impl eframe::App for WinOptApp {
                 }
             });
         });
+        if let Some(error) = &self.prefs_error {
+            egui::TopBottomPanel::top("preferences-error").show(context, |ui| {
+                ui.label(if ru {
+                    format!("Ошибка настроек приложения · {error}")
+                } else {
+                    format!("Desktop preferences error · {error}")
+                });
+            });
+        }
         egui::SidePanel::left("navigation")
             .resizable(false)
             .exact_width(199.)
             .show(context, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (i, section) in Section::ALL.into_iter().enumerate() {
-                        if !self.expert
+                        if !self.prefs.expert
                             && matches!(
                                 section,
                                 Section::Cpu
@@ -2785,6 +2847,20 @@ impl eframe::App for WinOptApp {
                 Section::RestoreCenter => self.restore_center(ui),
             });
         });
+        if before != self.prefs {
+            self.prefs_error = self.prefs.save().err().map(|e| e.to_string());
+            context.request_repaint();
+        }
+        if !busy && (self.capture_running || self.busy()) {
+            // Activate the capture pause immediately, even when live monitoring is off.
+            context.request_repaint();
+        }
+        if self.capture_running
+            || self.busy()
+            || (self.selected_section == Section::Latency && self.diagnostics.job.is_some())
+        {
+            context.request_repaint_after(Duration::from_secs(1));
+        }
     }
 }
 
