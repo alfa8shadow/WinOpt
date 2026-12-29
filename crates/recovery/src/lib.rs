@@ -4,6 +4,7 @@ use winopt_storage::{Storage, StorageError, TransactionRecord};
 pub struct RecoveryReport {
     pub pending_transactions: Vec<TransactionRecord>,
     pub closable_intents: std::collections::BTreeSet<String>,
+    pub blocked_by_newer: std::collections::BTreeMap<String, String>,
     pub reviewable_restores: std::collections::BTreeSet<String>,
 }
 
@@ -18,6 +19,7 @@ pub fn detect_pending(storage: &Storage) -> Result<RecoveryReport, RecoveryError
         pending_transactions: storage.pending_transactions()?,
         closable_intents: Default::default(),
         reviewable_restores: Default::default(),
+        blocked_by_newer: Default::default(),
     };
     if storage.has_recovery_tables()? {
         for record in &report.pending_transactions {
@@ -27,7 +29,16 @@ pub fn detect_pending(storage: &Storage) -> Result<RecoveryReport, RecoveryError
                     report.closable_intents.insert(id.clone());
                 }
             } else if restore::reviewable(record) {
-                report.reviewable_restores.insert(id.clone());
+                match storage.check_restore_order(record) {
+                    Ok(()) => {
+                        report.reviewable_restores.insert(id.clone());
+                    }
+                    Err(StorageError::NewerChange(other)) => {
+                        report.blocked_by_newer.insert(id.clone(), other);
+                    }
+                    Err(StorageError::IncompleteHistory) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
@@ -78,6 +89,32 @@ mod tests {
         record.snapshots.pop();
         record.snapshots[0].original_value = serde_json::Value::Null;
         assert!(!restore::reviewable(&record));
+        storage
+            .create_intent(&TransactionIntent {
+                transaction_id: "later".into(),
+                description: "same setting".into(),
+                created_at_unix_ms: 3,
+            })
+            .unwrap();
+        let op = &record.operations[0];
+        storage
+            .prepare_change(
+                "later",
+                &op.setting_id,
+                &op.original_value,
+                &op.proposed_value,
+                4,
+            )
+            .unwrap();
+        let report = detect_pending(&storage).unwrap();
+        assert!(report.reviewable_restores.contains("later"));
+        assert!(!report.reviewable_restores.contains("unfinished"));
+        assert_eq!(report.blocked_by_newer["unfinished"], "later");
+        let unchanged = storage.get_transaction("unfinished").unwrap().unwrap();
+        assert!(matches!(
+            storage.begin_saved_restore(&unchanged, 5),
+            Err(StorageError::NewerChange(_))
+        ));
     }
 }
 

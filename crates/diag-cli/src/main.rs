@@ -415,6 +415,7 @@ fn restore_report(args: &[String]) -> Result<()> {
             "pending_transactions": recovery.pending_transactions,
             "closable_intents": recovery.closable_intents,
             "reviewable_restores": recovery.reviewable_restores,
+            "blocked_by_newer": recovery.blocked_by_newer,
             "history": history,
         }))?
     );

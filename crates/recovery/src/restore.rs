@@ -192,7 +192,7 @@ pub fn restore_saved(
     if !reviewable(&record) || (op.setting_id == "power.active_scheme") != power {
         return Err(RestoreError::Invalid);
     }
-    db.require_rollback(id, now)?;
+    db.begin_saved_restore(&record, now)?;
     finish(
         db,
         id,

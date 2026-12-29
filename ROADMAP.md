@@ -23,6 +23,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Shared registry write and recovery path with timestamp-independent value checks, verified compensation and conflict tests.
 - [x] Create application profiles from installed power plans and selected executables. Preserve existing files and require a matching preview for manual application.
 - [x] Desktop controls for read-only detection, single temporary sessions and repeated watching. Verify reviewed profile data and signal stop when the desktop pipe closes.
+- [x] Block saved restores superseded by later changes to the same setting within one journal. Check immutable planned values and snapshot order before rollback.
 - [x] Desktop preferences, optional ten-second sampling, pause on focus loss or capture, event-driven tray and dashboard updates.
 - [x] Opt-in CLI trial to temporarily lower one background encoder or archiver from Normal to BelowNormal. Preview by default, bounded lifetime and guarded readback.
 - [x] Opt-in paired 30-second PresentMon captures before and during a background priority trial in GUI and CLI. Require verified restoration before reporting deltas.
@@ -35,7 +36,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Next milestones in priority order
 
-1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Resolve stale transaction conflicts and recovery after forced shutdown.
+1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Check conflicts across databases and recovery after forced shutdown.
 2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and calibrate clock drift limits with real captures. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Validate quick-check timing on a live game and improve clock alignment. Identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Validate priority trials on an isolated Windows machine, measure helper overhead and verify GUI cancellation with a controlled workload. Validate measured priority comparisons under repeatable load on an isolated machine. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.

@@ -358,6 +358,74 @@ impl Storage {
         )
     }
 
+    /// Order saved restores by the first persisted snapshot, independent of
+    /// timestamps and later retries. A completed rollback releases the older entry.
+    pub fn check_restore_order(&self, record: &TransactionRecord) -> Result<(), StorageError> {
+        let [op] = record.operations.as_slice() else {
+            return Err(StorageError::IncompleteHistory);
+        };
+        let id = &record.intent.transaction_id;
+        let events = self.setting_operation_events(id)?;
+        let Some(last) = events.last() else {
+            return Err(StorageError::IncompleteHistory);
+        };
+        if events[0].status != "planned"
+            || events.iter().any(|e| {
+                e.operation_id != op.operation_id
+                    || e.setting_id != op.setting_id
+                    || e.original_value != op.original_value
+                    || e.proposed_value != op.proposed_value
+            })
+            || last.status != op.status
+            || last.applied_value != op.applied_value
+        {
+            return Err(StorageError::IncompleteHistory);
+        }
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MIN(sequence) FROM state_history WHERE transaction_id=?1 AND current_state='snapshotted'",
+            [id], |r| r.get(0))?;
+        let sequence = sequence.ok_or(StorageError::IncompleteHistory)?;
+        let blocker: Option<(String,Option<i64>)> = self.connection.query_row(
+            "SELECT s.transaction_id, MIN(h.sequence) AS first_snapshot
+             FROM snapshots s JOIN transactions t ON t.transaction_id=s.transaction_id
+             LEFT JOIN state_history h ON h.transaction_id=s.transaction_id AND h.current_state='snapshotted'
+             WHERE s.setting_id=?1 COLLATE NOCASE AND s.transaction_id<>?2
+               AND t.state NOT IN ('cancelled','rolled_back')
+             GROUP BY s.transaction_id
+             HAVING first_snapshot IS NULL OR first_snapshot>?3
+             ORDER BY first_snapshot DESC LIMIT 1",
+             params![op.setting_id,id,sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match blocker {
+            Some((other, Some(_))) => Err(StorageError::NewerChange(other)),
+            Some((_, None)) => Err(StorageError::IncompleteHistory),
+            None => Ok(()),
+        }
+    }
+
+    /// Re-read the approved record and reserve rollback in the same SQLite
+    /// write transaction. In-flight compensation uses a separate path.
+    pub fn begin_saved_restore(
+        &mut self,
+        record: &TransactionRecord,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let tx =
+            Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
+        let id = &record.intent.transaction_id;
+        if self.get_transaction(id)?.as_ref() != Some(record) {
+            return Err(StorageError::RestoreChanged);
+        }
+        self.check_restore_order(record)?;
+        if record.state != TransactionState::RollbackRequired {
+            let next = record
+                .state
+                .transition_to(TransactionState::RollbackRequired)?;
+            update_state(&tx, id, record.state, next, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn require_rollback(
         &mut self,
         transaction_id: &str,
@@ -427,7 +495,7 @@ impl Storage {
         let proposed_json = serde_json::to_string(operation.proposed_value)?;
         let operation_id = format!("{transaction_id}:{}", operation.setting_id);
         let recorded_at = to_i64(operation.recorded_at_unix_ms)?;
-        transaction.execute(
+        let written = transaction.execute(
             "INSERT INTO setting_operations
              (operation_id, transaction_id, setting_id, original_value_json,
               proposed_value_json, applied_value_json, status, recorded_at_unix_ms)
@@ -435,7 +503,11 @@ impl Storage {
              ON CONFLICT(operation_id) DO UPDATE SET
                applied_value_json = excluded.applied_value_json,
                status = excluded.status,
-               recorded_at_unix_ms = excluded.recorded_at_unix_ms",
+               recorded_at_unix_ms = excluded.recorded_at_unix_ms
+             WHERE setting_operations.transaction_id = excluded.transaction_id
+               AND setting_operations.setting_id = excluded.setting_id
+               AND setting_operations.original_value_json = excluded.original_value_json
+               AND setting_operations.proposed_value_json = excluded.proposed_value_json",
             params![
                 &operation_id,
                 transaction_id,
@@ -447,6 +519,9 @@ impl Storage {
                 recorded_at,
             ],
         )?;
+        if written != 1 {
+            return Err(StorageError::RestoreChanged);
+        }
         transaction.execute(
             "INSERT INTO setting_operation_history
              (operation_id, transaction_id, setting_id, original_value_json,
@@ -1338,6 +1413,10 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("transaction serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("A newer change to this setting must be reviewed first: {0}")]
+    NewerChange(String),
+    #[error("The saved operation changed. Review the history again.")]
+    RestoreChanged,
     #[error("Recovery history is incomplete. Inspect the database read-only.")]
     IncompleteHistory,
     #[error("invalid transaction transition: {0}")]
@@ -1655,6 +1734,73 @@ mod tests {
         db.mark_rolled_back("retry", 5).unwrap();
         assert!(db.pending_transactions().unwrap().is_empty());
     }
+    #[test]
+    fn saved_restore_uses_snapshot_order_and_ignores_cancelled_or_restored_changes() {
+        let mut db = store();
+        let old = serde_json::json!("old");
+        let new = serde_json::json!("new");
+        for (id, key, time) in [
+            ("older", "registry:HKCU:key:value", 300),
+            ("unrelated", "registry:HKCU:key:other", 301),
+            ("newer", "registry:hkcu:KEY:VALUE", 200),
+            ("cancelled", "registry:HKCU:key:value", 100),
+        ] {
+            db.create_intent(&intent(id)).unwrap();
+            db.prepare_change(id, key, &old, &new, time).unwrap();
+        }
+        db.cancel_before_write("cancelled", 500).unwrap();
+        db.mark_verified("newer", 501).unwrap();
+        db.commit("newer", 502).unwrap();
+        let older = db.get_transaction("older").unwrap().unwrap();
+        assert!(
+            matches!(db.begin_saved_restore(&older,503),Err(StorageError::NewerChange(id)) if id=="newer")
+        );
+        assert_eq!(db.get_transaction("older").unwrap().as_ref(), Some(&older));
+        let newer = db.get_transaction("newer").unwrap().unwrap();
+        db.begin_saved_restore(&newer, 504).unwrap();
+        assert!(matches!(
+            db.begin_saved_restore(&newer, 505),
+            Err(StorageError::RestoreChanged)
+        ));
+        let interrupted = db.get_transaction("newer").unwrap().unwrap();
+        db.begin_saved_restore(&interrupted, 506).unwrap();
+        db.mark_rolled_back("newer", 507).unwrap();
+        db.begin_saved_restore(&older, 508).unwrap();
+    }
+
+    #[test]
+    fn cannot_replace_planned_values_or_restore_without_the_initial_event() {
+        let mut db = store();
+        db.create_intent(&intent("test")).unwrap();
+        let old = serde_json::json!("old");
+        let new = serde_json::json!("new");
+        db.prepare_change("test", "key", &old, &new, 120).unwrap();
+        assert!(matches!(
+            db.record_setting_operation(
+                "test",
+                SettingOperationInput {
+                    setting_id: "key",
+                    original_value: &old,
+                    proposed_value: &old,
+                    applied_value: None,
+                    status: "changed",
+                    recorded_at_unix_ms: 121
+                }
+            ),
+            Err(StorageError::RestoreChanged)
+        ));
+        assert_eq!(db.setting_operation_events("test").unwrap().len(), 1);
+        let record = db.get_transaction("test").unwrap().unwrap();
+        db.connection
+            .execute("DELETE FROM setting_operation_history", [])
+            .unwrap();
+        assert!(matches!(
+            db.begin_saved_restore(&record, 122),
+            Err(StorageError::IncompleteHistory)
+        ));
+        assert_eq!(db.get_transaction("test").unwrap().as_ref(), Some(&record));
+    }
+
     #[test]
     fn setting_operation_updates_keep_an_append_only_event_history() {
         let mut storage = store();

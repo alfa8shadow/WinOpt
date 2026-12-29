@@ -248,3 +248,18 @@ mixed_origin and insufficient. Display timing requires matching origins and
 90% frame coverage in each capture. Input and click estimates each need at
 least 40 valid events per capture. This reporting threshold does not imply
 statistical confidence. These estimates never affect automatic selection.
+
+### Ordering saved restores
+
+The read-only --restore-db report includes blocked_by_newer, mapping a
+pending transaction ID to a later unresolved or committed transaction
+for the same setting. Snapshot event sequence determines order within
+one database. Cancelled and rolled-back entries release earlier changes.
+Registry setting IDs are compared using SQLite NOCASE (ASCII).
+
+Before restoring a saved operation, an immediate SQLite transaction
+checks the reviewed record, the planned and latest operation events and
+the order of snapshots. A stale record cannot enter rollback_required.
+Immediate compensation after a failed write still uses the original
+in-memory snapshot, including when journal writes fail. This check
+cannot detect changes in other databases or all external edits.

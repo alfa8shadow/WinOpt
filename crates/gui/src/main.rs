@@ -2469,6 +2469,8 @@ impl WinOptApp {
                             if ui.button(if ru {"Закрыть пустую заявку"} else {"Close empty intent"}).clicked() {
                                 close_intent = Some(id.clone());
                             }
+                        } else if let Some(newer) = report.blocked_by_newer.get(id) {
+                            ui.label(if ru {format!("Сначала проверьте более позднее изменение этого параметра · {newer}")} else {format!("Review the newer change to this setting first · {newer}")});
                         } else if !report.reviewable_restores.contains(id) {
                             ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
                         } else if let [op] = transaction.operations.as_slice() {
