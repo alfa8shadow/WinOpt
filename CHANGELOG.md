@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added display-time confidence bounds, guarded FPS tradeoffs, long-frame episodes, and a per-stream validation path for measured trials.
+- Added user-initiated network checks, Windows performance counters and bounded process activity reports.
+- Added a cancellable desktop power comparison, process search, light and dark themes, basic and expert navigation and Russian control labels.
+- Added game session monitoring, temporary plans and explicit opt-in for changes. Suspended GUI probes when hidden.
+- Added write-ahead operation records, conflict-aware recovery, per-user writer exclusion and a terminal cancelled state for abandoned pre-write operations.
+- Restored missing CSV and JSON adapters and corrected CPU brand reporting.
+
+
 - Persistent low-overhead CPU and memory telemetry with per-logical-processor utilization.
 - Added a read-only sysinfo CPU inventory provider for the CLI, including logical-processor frequency while leaving unavailable core/NUMA/hybrid/microcode details unknown.
 - Added read-only physical-memory and Windows commit-charge inventory; unsupported counters stay unknown and are never inferred from swap size.

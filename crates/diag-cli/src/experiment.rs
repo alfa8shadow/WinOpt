@@ -6,9 +6,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use winopt_benchmark::{
-    FpsRecord, PresentMonCapture, diagnose_presentmon_elevation, parse_presentmon_metrics_csv,
-};
+use winopt_benchmark::{FpsRecord, PresentMonCapture, diagnose_presentmon_elevation, parse_trial};
 use winopt_optimizer::{
     ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
     evaluate_with_fps_budget,
@@ -324,7 +322,7 @@ pub fn run_report(args: &[String]) -> Result<Value> {
         || !current_active_plan()?.eq_ignore_ascii_case(&original_guid)
         || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
     {
-        storage.mark_failed(&transaction_id, unix_ms()?)?;
+        storage.cancel_before_write(&transaction_id, unix_ms()?)?;
         bail!("power source or plan changed during preparation");
     }
     if let Err(error) = set_active(&candidate_guid) {
@@ -990,7 +988,7 @@ fn capture_sample(
     if context.require_ac && super::detect_ac_power_status() != Some(true) {
         bail!("AC power unavailable after capture");
     }
-    let metrics = parse_presentmon_metrics_csv(fs::File::open(&output)?)
+    let metrics = parse_trial(fs::File::open(&output)?, context.process_id)
         .context("failed to parse measured PresentMon CSV")?;
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
     if frames.len() < 1000

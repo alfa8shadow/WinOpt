@@ -289,6 +289,10 @@ impl Storage {
         )
     }
 
+    /// Only call when the OS write has not been attempted.
+    pub fn cancel_before_write(&mut self, id: &str, now: u64) -> Result<(), StorageError> {
+        self.transition(id, TransactionState::Cancelled, now)
+    }
     pub fn mark_rolled_back(
         &mut self,
         transaction_id: &str,
@@ -1010,14 +1014,15 @@ impl Storage {
     pub fn pending_transactions(&self) -> Result<Vec<TransactionRecord>, StorageError> {
         let mut statement = self.connection.prepare(
             "SELECT transaction_id FROM transactions
-             WHERE state NOT IN (?1, ?2)
+             WHERE state NOT IN (?1, ?2, ?3)
              ORDER BY updated_at_unix_ms, transaction_id",
         )?;
         let ids = statement
             .query_map(
                 params![
                     TransactionState::Committed.as_db_value(),
-                    TransactionState::RolledBack.as_db_value()
+                    TransactionState::RolledBack.as_db_value(),
+                    TransactionState::Cancelled.as_db_value()
                 ],
                 |row| row.get::<_, String>(0),
             )?
@@ -1442,6 +1447,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cancelled_before_write_is_terminal() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("cancel")).unwrap();
+        db.prepare_change(
+            "cancel",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        db.cancel_before_write("cancel", 3).unwrap();
+        assert!(db.pending_transactions().unwrap().is_empty());
+        assert!(db.require_rollback("cancel", 4).is_err());
+    }
     #[test]
     fn interrupted_write_keeps_restore_target_and_can_resume() {
         let mut db = Storage::open_in_memory().unwrap();

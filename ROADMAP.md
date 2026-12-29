@@ -1,0 +1,26 @@
+# WinOpt roadmap
+
+Windows 11 x64 is the primary target. Keep the offline path usable on HDD systems and 4 GiB RAM. Performance targets need measurements on real machines. See [product requirements](docs/REQUIREMENTS.ru.md).
+
+## Implemented in dev
+
+- [x] CPU and RAM sampling, GPU telemetry where supported, network interface rates and per-volume counters.
+- [x] On-demand Windows counters, per-process GPU memory, process activity windows and single-target network measurements.
+- [x] CSV/JSON timing summaries, long-frame episodes, GPU timing assessment, display percentiles and paired experiments.
+- [x] Shared verified recovery for power trials and explicit power/registry restores. Persist original and proposed values before system writes.
+- [x] Temporary game sessions, optional watcher, interruption handling and AC checks.
+- [x] Desktop controls for theme, experience level, monitoring, process selection and cancellable power trials.
+
+## Next milestones in priority order
+
+1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Detect orphan intents separately from missing operations. Do not retry unconfirmed restores automatically. Resolve stale transaction conflicts and recovery after forced shutdown.
+2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check process identity across trials, scene changes and coverage. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Add a repeatable comparison of the selected winner on independent measurements. Preserve raw observations and confidence bounds.
+3. **Game diagnostics.** Align optional telemetry with frame spikes. Compare idle and game sessions, identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
+4. **Practical optimization.** Add documented reversible candidates one at a time. Start with per-process scheduling trials and background resource contention. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.
+5. **Application experience.** Finish Russian and English messages including failure paths. Persist preferences, add onboarding, ensure keyboard and scaling support. Visual review on real Windows, including small screens. Bring profile creation and watcher controls into GUI. Enable advanced options on demand.
+6. **Compatibility and delivery.** Measure idle memory and CPU in release builds. Test Windows 10 separately, laptops on battery, AMD and Intel graphics, multi-GPU and low-memory machines. Validate recovery on isolated Windows test machines. Review dependency licensing, build a signed installer and portable package. Release only after testing.
+7. **Later.** Opt-in batched startup update check, signed manifests, local learning keyed to hardware and software versions, driver comparisons, network load diagnostics. Pricing and paid profiles remain undecided.
+
+## Test discipline
+
+Run cargo fmt --all -- --check, cargo check --workspace, cargo clippy --workspace --all-targets -- -D warnings, cargo test --workspace and cargo build --release --workspace. Registry integration tests use disposable HKCU fixtures. Use generated fixtures only in tests. Keep captures, databases and machine-specific diagnostics out of git.

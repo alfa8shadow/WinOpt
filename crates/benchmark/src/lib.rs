@@ -388,8 +388,26 @@ impl PresentMonFrameMetrics {
 pub fn parse_presentmon_metrics_csv(
     reader: impl Read,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    parse_csv(reader, None)
+}
+/// Experiments require an identifiable single stream over the full capture.
+pub fn parse_trial(
+    reader: impl Read,
+    pid: Option<u32>,
+) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    parse_csv(reader, Some(pid))
+}
+fn parse_csv(
+    reader: impl Read,
+    trial: Option<Option<u32>>,
+) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
     let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers = reader.headers()?.clone();
+    let pid_index = find_header(&headers, &["ProcessID", "ProcessId", "PID"]);
+    let chain_index = find_header(&headers, &["SwapChainAddress", "SwapChain"]);
+    let mut observed_pid = trial.flatten();
+    let mut chain: Option<String> = None;
+    let mut previous: Option<f64> = None;
     let timestamp_index = find_header(
         &headers,
         &["TimeInSeconds", "timestamp_seconds", "timestamp"],
@@ -460,6 +478,33 @@ pub fn parse_presentmon_metrics_csv(
                 until_displayed_ms: optional_number(displayed_index, "MsUntilDisplayed")?,
             };
             metrics.validate()?;
+            if trial.is_some() {
+                let pid = pid_index
+                    .and_then(|i| row.get(i))
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|p| *p > 0)
+                    .ok_or(BenchmarkError::MissingField("ProcessID"))?;
+                if *observed_pid.get_or_insert(pid) != pid {
+                    return Err(BenchmarkError::InvalidFrame(
+                        "process changed within capture".into(),
+                    ));
+                }
+                if let Some(i) = chain_index {
+                    let address = row.get(i).unwrap_or_default().trim();
+                    if address.is_empty()
+                        || chain.get_or_insert_with(|| address.to_owned()) != address
+                    {
+                        return Err(BenchmarkError::InvalidFrame("ambiguous swap chain".into()));
+                    }
+                }
+                let ts = metrics.frame.timestamp_seconds;
+                if previous.is_some_and(|t| t >= ts) {
+                    return Err(BenchmarkError::InvalidFrame(
+                        "timestamps must increase".into(),
+                    ));
+                }
+                previous = Some(ts);
+            }
             Ok(metrics)
         })
         .collect()
@@ -1050,3 +1095,19 @@ mod tests {
 }
 
 pub mod pacing;
+
+#[test]
+fn rejects_mixed_trial_streams() {
+    for (last, valid) in [
+        ("7,x,2,10", true),
+        ("7,y,2,10", false),
+        ("8,x,2,10", false),
+        ("7,x,0,10", false),
+    ] {
+        let csv = format!(
+            "ProcessID,SwapChainAddress,TimeInSeconds,MsBetweenPresents\n7,x,1,10\n{last}\n"
+        );
+        assert_eq!(parse_trial(csv.as_bytes(), Some(7)).is_ok(), valid);
+        assert!(parse_trial(csv.as_bytes(), Some(8)).is_err());
+    }
+}

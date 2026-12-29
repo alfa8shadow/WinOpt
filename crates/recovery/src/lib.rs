@@ -45,3 +45,4 @@ mod tests {
 }
 
 pub mod restore;
+pub mod writer;

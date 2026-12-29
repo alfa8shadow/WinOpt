@@ -271,3 +271,5 @@ mod tests {
 }
 
 pub mod activity;
+
+pub mod counters;

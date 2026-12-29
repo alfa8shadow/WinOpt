@@ -115,9 +115,17 @@ measurement input requirements, and verified dependency versions.
   installed Windows power plans only. It runs baseline/A/A plus paired A/B
   captures, restores the original plan between candidates and applies only a
   measured winner that passes the FPS, 1% low and frame-pacing guardrails.
-- The GUI Optimizer page currently performs read-only candidate assessment
-  and explicit reversible power-plan operations; the measured automatic sweep
-  is run through the diagnostic CLI rather than background GUI automation.
+- The Optimizer page can start a cancellable measured power-plan sweep using
+  the adjacent winopt-diag executable. Pick a running process in Benchmark,
+  use a repeatable scene and explicitly approve the trial. A session requires
+  a compatible PresentMon build, adequate AC and capture permissions.
+- Use `--activity 15` for a bounded local process report, `--counters` for Windows
+  counters and `--link-test 127.0.0.1 5` for a loopback-only ICMP smoke test.
+  Results may contain process names. Keep them private.
+- A per-user file lock serializes power and registry writers. Unfinished
+  operations appear in Restore Center. Verify the database and settings
+  before confirming a restore. Older builds cannot read the new cancelled state.
+- See [roadmap](ROADMAP.md) and [Russian requirements](docs/REQUIREMENTS.ru.md).
 
 - Native GUI and CLI are compiled and launchable.
 - One reversible Windows power-plan operation has been applied and rolled back

@@ -135,7 +135,7 @@ pub fn run(args: &[String]) -> Result<()> {
     })?;
     let mut session = Session::default();
     let mut transaction = None;
-    let mut lock: Option<File> = None;
+    let mut lock: Option<(File, File)> = None;
     let db = opts.database.as_deref().unwrap_or_default();
     let result = (|| -> Result<()> {
         loop {
@@ -152,6 +152,7 @@ pub fn run(args: &[String]) -> Result<()> {
             match session.tick(playing, powered) {
                 Action::Start => {
                     if opts.database.is_some() {
+                        let writer = winopt_recovery::writer::acquire()?;
                         let file = File::options()
                             .create(true)
                             .truncate(false)
@@ -159,7 +160,7 @@ pub fn run(args: &[String]) -> Result<()> {
                             .open(format!("{db}.session.lock"))?;
                         file.try_lock()
                             .context("another session owns this database")?;
-                        lock = Some(file);
+                        lock = Some((writer, file));
                         if !Storage::open(db)?.pending_transactions()?.is_empty() {
                             bail!("inspect pending transactions with --restore-db before starting");
                         }

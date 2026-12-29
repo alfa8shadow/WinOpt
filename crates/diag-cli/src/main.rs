@@ -49,6 +49,23 @@ fn main() -> Result<()> {
             });
         }
     }
+    let _writer = if args.iter().any(|a| a == "--approved")
+        && matches!(
+            args.first().map(String::as_str),
+            Some(
+                "--automatic-run"
+                    | "--experiment-run"
+                    | "--power-set"
+                    | "--power-restore"
+                    | "--registry-set"
+                    | "--registry-restore"
+                    | "--profile-apply"
+            )
+        ) {
+        Some(winopt_recovery::writer::acquire()?)
+    } else {
+        None
+    };
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
         Some("--benchmark") => benchmark_report(&args[1..]),
@@ -68,6 +85,13 @@ fn main() -> Result<()> {
         Some("--registry-status") => registry_status(&args[1..]),
         Some("--registry-set") => registry_set(&args[1..]),
         Some("--registry-restore") => registry_restore(&args[1..]),
+        Some("--counters") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&winopt_telemetry::counters::snapshot()?)?
+            );
+            Ok(())
+        }
         Some("--activity") if args.len() == 2 => {
             let report = winopt_telemetry::activity::observe(args[1].parse()?)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1087,6 +1111,10 @@ fn registry_set(args: &[String]) -> Result<()> {
         now,
     )?;
 
+    if registry.inspect(hive, key, value_name)? != original {
+        storage.cancel_before_write(&transaction_id, now)?;
+        bail!("registry changed independently before write. No change made");
+    }
     if let Err(error) = registry.set(hive, key, value_name, &proposed) {
         storage.require_rollback(&transaction_id, unix_ms()?)?;
         storage.record_setting_operation(
@@ -1401,7 +1429,7 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     // Re-check immediately before the OS write, after the transaction snapshot.
     let before_apply = current_active_plan()?;
     if !before_apply.eq_ignore_ascii_case(&original) {
-        storage.mark_failed(&transaction_id, unix_ms()?)?;
+        storage.cancel_before_write(&transaction_id, unix_ms()?)?;
         bail!(
             "active power plan changed while preparing the transaction; expected {}, observed {}. WinOpt did not overwrite the new choice.",
             original,
@@ -1601,6 +1629,7 @@ fn usage() -> &'static str {
                                     Restore the original power plan from a transaction
   winopt-diag --profiles             List built-in optimization profile definitions
   winopt-diag --profile-load <file>  Import and inspect a JSON profile
+  winopt-diag --counters             Windows DPC, paging, disk queues and per-process GPU memory
   winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
   winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
   winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]

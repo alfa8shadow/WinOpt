@@ -8,7 +8,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-cargo build --workspace --release
+cargo build --workspace --release --locked
+if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
 $releaseDir = Join-Path $root "release"
 $packageDir = Join-Path $releaseDir "WinOpt-$Version"
@@ -20,7 +21,8 @@ Copy-Item "target\release\winopt-diag.exe" $packageDir
 Copy-Item "README.md" $packageDir
 Copy-Item "LICENSE" $packageDir
 Copy-Item "CHANGELOG.md" $packageDir
-Copy-Item "docs\USER_GUIDE.md" $packageDir
+Copy-Item "docs" $packageDir -Recurse -Force
+Copy-Item "ROADMAP.md" $packageDir
 
 if (Test-Path $zipPath) {
     Remove-Item $zipPath -Force
