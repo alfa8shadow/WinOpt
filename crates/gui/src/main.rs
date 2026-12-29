@@ -32,7 +32,7 @@ use winopt_power::{PowerPlanState, get_state, set_active};
 use winopt_profiles::{built_in_profiles, load_profile, save_profile};
 use winopt_recovery::{RecoveryReport, detect_pending};
 use winopt_registry::{RegistryData, WindowsRegistry};
-use winopt_rollback::{SettingSnapshot, TransactionIntent};
+use winopt_rollback::TransactionIntent;
 use winopt_storage::Storage;
 use winopt_telemetry::{TelemetrySample, TelemetrySampler};
 
@@ -1210,12 +1210,11 @@ impl WinOptApp {
         }
         let original_value = serde_json::json!(original);
         let proposed_value = serde_json::json!(target);
-        if let Err(error) = storage.record_snapshots(
+        if let Err(error) = storage.prepare_change(
             &transaction_id,
-            &[SettingSnapshot {
-                setting_id: "power.active_scheme".to_owned(),
-                original_value: original_value.clone(),
-            }],
+            "power.active_scheme",
+            &original_value,
+            &proposed_value,
             now,
         ) {
             self.power_error = Some(error.to_string());
@@ -1834,12 +1833,11 @@ impl WinOptApp {
             "registry:{}:{}:{}",
             original.hive, original.key, original.value_name
         );
-        if let Err(error) = storage.record_snapshots(
+        if let Err(error) = storage.prepare_change(
             &transaction_id,
-            &[SettingSnapshot {
-                setting_id: setting_id.clone(),
-                original_value: original_json.clone(),
-            }],
+            &setting_id,
+            &original_json,
+            &proposed_json,
             now,
         ) {
             self.registry_status_text = Some(format!("Snapshot persistence failed: {error}"));

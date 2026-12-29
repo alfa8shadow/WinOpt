@@ -179,6 +179,35 @@ impl Storage {
         Ok(())
     }
 
+    /// Persist both sides of a reversible operation before calling the OS.
+    pub fn prepare_change(
+        &mut self,
+        id: &str,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        self.record_snapshots(
+            id,
+            &[SettingSnapshot {
+                setting_id: key.into(),
+                original_value: before.clone(),
+            }],
+            now,
+        )?;
+        self.record_setting_operation(
+            id,
+            SettingOperationInput {
+                setting_id: key,
+                original_value: before,
+                proposed_value: after,
+                applied_value: None,
+                status: "planned",
+                recorded_at_unix_ms: now,
+            },
+        )
+    }
     pub fn record_snapshots(
         &mut self,
         transaction_id: &str,
@@ -918,6 +947,9 @@ impl Storage {
         let transaction = self.connection.transaction()?;
         let current = load_state(&transaction, transaction_id)?
             .ok_or_else(|| StorageError::NotFound(transaction_id.to_owned()))?;
+        if next == TransactionState::RollbackRequired && current == next {
+            return Ok(());
+        }
         let next = current.transition_to(next)?;
         update_state(
             &transaction,
@@ -1410,6 +1442,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_write_keeps_restore_target_and_can_resume() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("retry")).unwrap();
+        db.prepare_change(
+            "retry",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        let pending = db.pending_transactions().unwrap();
+        assert_eq!(pending[0].operations[0].proposed_value, "new");
+        assert_eq!(pending[0].snapshots[0].original_value, "old");
+        db.require_rollback("retry", 3).unwrap();
+        db.require_rollback("retry", 4).unwrap();
+        db.mark_rolled_back("retry", 5).unwrap();
+        assert!(db.pending_transactions().unwrap().is_empty());
+    }
     #[test]
     fn setting_operation_updates_keep_an_append_only_event_history() {
         let mut storage = store();

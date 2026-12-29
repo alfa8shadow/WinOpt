@@ -23,7 +23,7 @@ use winopt_profiles::{
 };
 use winopt_recovery::detect_pending;
 use winopt_registry::{RegistryData, RegistryProbeError, WindowsRegistry};
-use winopt_rollback::{SettingSnapshot, TransactionIntent};
+use winopt_rollback::TransactionIntent;
 use winopt_storage::{BenchmarkSession, Storage};
 use winopt_telemetry::sample;
 
@@ -1012,12 +1012,11 @@ fn registry_set(args: &[String]) -> Result<()> {
     })?;
     let original_json = serde_json::to_value(&original)?;
     let proposed_json = serde_json::to_value(&proposed)?;
-    storage.record_snapshots(
+    storage.prepare_change(
         &transaction_id,
-        &[SettingSnapshot {
-            setting_id: format!("registry:{hive}:{key}:{value_name}"),
-            original_value: original_json.clone(),
-        }],
+        &format!("registry:{hive}:{key}:{value_name}"),
+        &original_json,
+        &proposed_json,
         now,
     )?;
 
@@ -1120,9 +1119,12 @@ fn registry_restore(args: &[String]) -> Result<()> {
     let original: winopt_registry::RegistryState =
         serde_json::from_value(operation.original_value.clone())?;
     let proposed: RegistryData = serde_json::from_value(operation.proposed_value.clone())?;
-    WindowsRegistry
-        .restore_if_unchanged(&original, &proposed)
-        .map_err(|error| anyhow::anyhow!("failed to restore registry value: {error}"))?;
+    storage.require_rollback(transaction_id, unix_ms()?)?;
+    if WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name)? != original {
+        WindowsRegistry
+            .restore_if_unchanged(&original, &proposed)
+            .map_err(|error| anyhow::anyhow!("failed to restore registry value: {error}"))?;
+    }
     let restored = WindowsRegistry.inspect(&original.hive, &original.key, &original.value_name)?;
     let exact = restored.existed == original.existed
         && restored.kind == original.kind
@@ -1145,7 +1147,6 @@ fn registry_restore(args: &[String]) -> Result<()> {
             recorded_at_unix_ms: now,
         },
     )?;
-    storage.require_rollback(transaction_id, now)?;
     storage.mark_rolled_back(transaction_id, unix_ms()?)?;
     println!(
         "{}",
@@ -1359,12 +1360,11 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     })?;
     let original_value = serde_json::json!(original);
     let proposed_value = serde_json::json!(target);
-    storage.record_snapshots(
+    storage.prepare_change(
         &transaction_id,
-        &[SettingSnapshot {
-            setting_id: "power.active_scheme".to_owned(),
-            original_value: original_value.clone(),
-        }],
+        "power.active_scheme",
+        &original_value,
+        &proposed_value,
         now,
     )?;
 

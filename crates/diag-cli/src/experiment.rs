@@ -310,6 +310,12 @@ pub fn run_report(args: &[String]) -> Result<Value> {
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(&experiment)?;
 
+    if !current_active_plan()?.eq_ignore_ascii_case(&original_guid)
+        || (capture_context.require_ac && super::detect_ac_power_status() != Some(true))
+    {
+        storage.mark_failed(&transaction_id, unix_ms()?)?;
+        bail!("power source or plan changed during preparation");
+    }
     if let Err(error) = set_active(&candidate_guid) {
         let rollback = rollback_power_plan(
             &mut storage,
