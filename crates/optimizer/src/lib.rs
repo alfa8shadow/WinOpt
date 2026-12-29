@@ -644,6 +644,8 @@ pub fn score(
 pub struct RepetitionResult {
     #[serde(default)]
     pub display_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub display_from_cpu: bool,
     pub average_fps: f64,
     pub one_percent_low_fps: f64,
     pub point_one_percent_low_fps: f64,
@@ -798,6 +800,8 @@ pub struct PairedStatisticalExperimentDecision {
     #[serde(default)]
     pub allowed_fps_loss_percent: f64,
     #[serde(default)]
+    pub display_from_cpu: bool,
+    #[serde(default)]
     pub display_p95_delta: Option<BootstrapEstimate>,
     #[serde(default)]
     pub display_aa_noise_percent: Option<f64>,
@@ -936,6 +940,13 @@ pub fn evaluate_with_fps_budget(
         .iter()
         .chain(aa)
         .chain(pairs.iter().flat_map(|p| [&p.original, &p.candidate]));
+    let display_from_cpu = baseline[0].display_from_cpu;
+    if samples
+        .clone()
+        .any(|r| r.display_from_cpu != display_from_cpu)
+    {
+        return Err(AnalysisError::InvalidComparison);
+    }
     let (display_p95_delta, display_aa_noise_percent) =
         if samples.clone().any(|r| r.display_p95_ms.is_some()) {
             let read = |r: &RepetitionResult| {
@@ -1006,6 +1017,7 @@ pub fn evaluate_with_fps_budget(
 
     Ok(PairedStatisticalExperimentDecision {
         allowed_fps_loss_percent,
+        display_from_cpu,
         display_p95_delta,
         display_aa_noise_percent,
         extreme_low_delta: Some(extreme_ci),
@@ -1299,6 +1311,7 @@ mod tests {
     ) {
         let sample = |average_fps, low_fps, p95, p99, variance| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps,
             one_percent_low_fps: low_fps,
             point_one_percent_low_fps: low_fps * 0.85,
@@ -1368,6 +1381,9 @@ mod tests {
             ExperimentDecision::Keep
         );
         assert!(evaluate_with_fps_budget(&baseline, &aa, &pairs, 2000, 7, 11.).is_err());
+        pairs[0].candidate.display_from_cpu = true;
+        assert!(decide(&pairs).is_err());
+        pairs[0].candidate.display_from_cpu = false;
         pairs[0].candidate.display_p95_ms = None;
         assert!(decide(&pairs).is_err());
     }
@@ -1425,6 +1441,7 @@ mod tests {
     fn statistical_experiment_requires_aa_and_three_repetitions() {
         let sample = |average| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps: average,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,
@@ -1447,6 +1464,7 @@ mod tests {
     fn aa_noise_uses_absolute_pair_deltas_for_each_metric() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps,
             one_percent_low_fps,
             point_one_percent_low_fps: 60.0,
@@ -1481,6 +1499,7 @@ mod tests {
     fn excessive_aa_frametime_noise_never_authorizes_a_candidate() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps,
             one_percent_low_fps,
             point_one_percent_low_fps: 60.0,
@@ -1516,6 +1535,7 @@ mod tests {
     fn statistical_experiment_rejects_invalid_aa_measurements() {
         let sample = |average_fps| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,
@@ -1541,6 +1561,7 @@ mod tests {
     fn repeated_experiment_requires_three_samples_and_handles_inconclusive_results() {
         let sample = |average_fps| RepetitionResult {
             display_p95_ms: None,
+            display_from_cpu: false,
             average_fps,
             one_percent_low_fps: 70.0,
             point_one_percent_low_fps: 60.0,

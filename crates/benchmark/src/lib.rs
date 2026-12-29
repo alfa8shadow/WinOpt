@@ -299,6 +299,12 @@ pub struct PresentMonFrameMetrics {
     pub until_render_complete_ms: Option<f64>,
     /// Time from present to display, when exported by the provider.
     pub until_displayed_ms: Option<f64>,
+    #[serde(default)]
+    pub cpu_to_display_ms: Option<f64>,
+    #[serde(default)]
+    pub click_ms: Option<f64>,
+    #[serde(default)]
+    pub input_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +381,9 @@ impl PresentMonFrameMetrics {
             ("MsInGPU", self.gpu_time_ms),
             ("MsUntilRenderComplete", self.until_render_complete_ms),
             ("MsUntilDisplayed", self.until_displayed_ms),
+            ("DisplayLatency", self.cpu_to_display_ms),
+            ("ClickToPhotonLatency", self.click_ms),
+            ("AllInputToPhotonLatency", self.input_ms),
         ] {
             if value.is_some_and(|number| !number.is_finite() || number < 0.0) {
                 return Err(BenchmarkError::InvalidOptionalMetric(name));
@@ -408,15 +417,27 @@ fn parse_csv(
     let mut observed_pid = trial.flatten();
     let mut chain: Option<String> = None;
     let mut previous: Option<f64> = None;
+    let modern = find_header(&headers, &["CPUStartTime"]).is_some()
+        && find_header(
+            &headers,
+            &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+        )
+        .is_none();
     let timestamp_index = find_header(
         &headers,
-        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+        &[
+            "TimeInSeconds",
+            "timestamp_seconds",
+            "timestamp",
+            "CPUStartTime",
+        ],
     )
     .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
     let frame_time_index = find_header(
         &headers,
         &[
             "MsBetweenPresents",
+            "FrameTime",
             "frame_time_ms",
             "MsBetweenDisplayChange",
         ],
@@ -425,9 +446,13 @@ fn parse_csv(
     let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
     let optional_index = |aliases: &[&str]| find_header(&headers, aliases);
     let present_api_index = optional_index(&["MsInPresentAPI", "present_api_ms"]);
-    let gpu_time_index = optional_index(&["MsInGPU", "gpu_time_ms"]);
+    let gpu_time_index = optional_index(&["MsInGPU", "gpu_time_ms", "GPUTime"]);
     let render_complete_index =
         optional_index(&["MsUntilRenderComplete", "until_render_complete_ms"]);
+    let latency = optional_index(&["DisplayLatency"]);
+    let shown = optional_index(&["DisplayedTime"]);
+    let click = optional_index(&["ClickToPhotonLatency"]);
+    let input = optional_index(&["AllInputToPhotonLatency"]);
     let displayed_index = optional_index(&["MsUntilDisplayed", "until_displayed_ms"]);
 
     reader
@@ -456,7 +481,7 @@ fn parse_csv(
                 timestamp_seconds: parse_number_text(
                     row.get(timestamp_index)
                         .ok_or(BenchmarkError::InvalidFrameRow)?,
-                )?,
+                )? / if modern { 1000. } else { 1. },
                 frame_time_ms: parse_number_text(
                     row.get(frame_time_index)
                         .ok_or(BenchmarkError::InvalidFrameRow)?,
@@ -465,7 +490,11 @@ fn parse_csv(
                     .and_then(|index| row.get(index))
                     .map(parse_bool_text)
                     .transpose()?
-                    .unwrap_or(false),
+                    .unwrap_or_else(|| {
+                        shown
+                            .and_then(|i| row.get(i))
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("NA"))
+                    }),
             };
             let metrics = PresentMonFrameMetrics {
                 frame,
@@ -475,6 +504,9 @@ fn parse_csv(
                     render_complete_index,
                     "MsUntilRenderComplete",
                 )?,
+                cpu_to_display_ms: optional_number(latency, "DisplayLatency")?,
+                click_ms: optional_number(click, "ClickToPhotonLatency")?,
+                input_ms: optional_number(input, "AllInputToPhotonLatency")?,
                 until_displayed_ms: optional_number(displayed_index, "MsUntilDisplayed")?,
             };
             metrics.validate()?;
@@ -536,7 +568,12 @@ pub fn parse_presentmon_metrics_json(
             };
             let optional = |aliases: &[&str], name: &'static str| {
                 find_json_value(object, aliases)
-                    .filter(|value| !value.is_null())
+                    .filter(|value| {
+                        !value.is_null()
+                            && !value
+                                .as_str()
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("NA"))
+                    })
                     .map(parse_number_value)
                     .transpose()
                     .map_err(|error| match error {
@@ -546,19 +583,32 @@ pub fn parse_presentmon_metrics_json(
                         other => other,
                     })
             };
+            let modern = find_json_value(object, &["CPUStartTime"]).is_some()
+                && find_json_value(object, &["TimeInSeconds", "timestamp_seconds", "timestamp"])
+                    .is_none();
             let dropped = find_json_value(object, &["Dropped", "dropped"])
                 .map(parse_bool_value)
                 .transpose()?
-                .unwrap_or(false);
+                .unwrap_or_else(|| {
+                    find_json_value(object, &["DisplayedTime"])
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("NA"))
+                });
             let metrics = PresentMonFrameMetrics {
                 frame: FrameRecord {
                     timestamp_seconds: parse_number_value(required(
-                        &["TimeInSeconds", "timestamp_seconds", "timestamp"],
+                        &[
+                            "TimeInSeconds",
+                            "timestamp_seconds",
+                            "timestamp",
+                            "CPUStartTime",
+                        ],
                         "TimeInSeconds",
-                    )?)?,
+                    )?)? / if modern { 1000. } else { 1. },
                     frame_time_ms: parse_number_value(required(
                         &[
                             "MsBetweenPresents",
+                            "FrameTime",
                             "frame_time_ms",
                             "MsBetweenDisplayChange",
                         ],
@@ -567,11 +617,14 @@ pub fn parse_presentmon_metrics_json(
                     dropped,
                 },
                 present_api_ms: optional(&["MsInPresentAPI", "present_api_ms"], "MsInPresentAPI")?,
-                gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms"], "MsInGPU")?,
+                gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms", "GPUTime"], "MsInGPU")?,
                 until_render_complete_ms: optional(
                     &["MsUntilRenderComplete", "until_render_complete_ms"],
                     "MsUntilRenderComplete",
                 )?,
+                cpu_to_display_ms: optional(&["DisplayLatency"], "DisplayLatency")?,
+                click_ms: optional(&["ClickToPhotonLatency"], "ClickToPhotonLatency")?,
+                input_ms: optional(&["AllInputToPhotonLatency"], "AllInputToPhotonLatency")?,
                 until_displayed_ms: optional(
                     &["MsUntilDisplayed", "until_displayed_ms"],
                     "MsUntilDisplayed",
@@ -584,10 +637,10 @@ pub fn parse_presentmon_metrics_json(
 }
 
 fn find_header(headers: &csv::StringRecord, aliases: &[&str]) -> Option<usize> {
-    headers.iter().position(|header| {
-        aliases
+    aliases.iter().find_map(|alias| {
+        headers
             .iter()
-            .any(|alias| header.eq_ignore_ascii_case(alias))
+            .position(|header| header.eq_ignore_ascii_case(alias))
     })
 }
 
@@ -595,11 +648,10 @@ fn find_json_value<'a>(
     object: &'a serde_json::Map<String, serde_json::Value>,
     aliases: &[&str],
 ) -> Option<&'a serde_json::Value> {
-    object.iter().find_map(|(key, value)| {
-        aliases
+    aliases.iter().find_map(|alias| {
+        object
             .iter()
-            .any(|alias| key.eq_ignore_ascii_case(alias))
-            .then_some(value)
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(alias).then_some(value))
     })
 }
 
@@ -749,6 +801,9 @@ pub struct TimingReport {
     pub frames: usize,
     pub dropped: usize,
     pub present_to_display: Option<TimingDistribution>,
+    pub cpu_to_display: Option<TimingDistribution>,
+    pub click_to_photon: Option<TimingDistribution>,
+    pub input_to_photon: Option<TimingDistribution>,
     pub present_to_render_complete: Option<TimingDistribution>,
     pub gpu: Option<TimingDistribution>,
     pub present_api: Option<TimingDistribution>,
@@ -779,6 +834,11 @@ impl TimingReport {
             gpu_assessment: assess_gpu_bottleneck(metrics),
             frames: metrics.len(),
             dropped: metrics.iter().filter(|m| m.frame.dropped).count(),
+            cpu_to_display: distribution(|m| {
+                m.cpu_to_display_ms.filter(|x| !m.frame.dropped && *x > 0.)
+            }),
+            click_to_photon: distribution(|m| m.click_ms.filter(|x| !m.frame.dropped && *x > 0.)),
+            input_to_photon: distribution(|m| m.input_ms.filter(|x| !m.frame.dropped && *x > 0.)),
             present_to_display: distribution(|m| {
                 m.until_displayed_ms
                     .filter(|x| !m.frame.dropped && *x > 0.0)
@@ -874,6 +934,9 @@ mod tests {
             gpu_time_ms: Some(9.5),
             until_render_complete_ms: None,
             until_displayed_ms: None,
+            cpu_to_display_ms: None,
+            click_ms: None,
+            input_ms: None,
         }];
         let assessment = assess_gpu_bottleneck(&samples);
         assert_eq!(assessment.classification, GpuBottleneck::InsufficientData);
@@ -895,6 +958,9 @@ mod tests {
                     gpu_time_ms: Some(gpu_time_ms),
                     until_render_complete_ms: None,
                     until_displayed_ms: None,
+                    cpu_to_display_ms: None,
+                    click_ms: None,
+                    input_ms: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -1109,5 +1175,36 @@ fn rejects_mixed_trial_streams() {
         );
         assert_eq!(parse_trial(csv.as_bytes(), Some(7)).is_ok(), valid);
         assert!(parse_trial(csv.as_bytes(), Some(8)).is_err());
+    }
+}
+
+#[test]
+fn modern_times_use_ms_and_skip_missing_clicks() {
+    let csv=b"ProcessID,CPUStartTime,FrameTime,DisplayLatency,GPUTime,DisplayedTime,ClickToPhotonLatency,AllInputToPhotonLatency\n7,1500,10,16,6,10,22,25\n7,1510,10,NA,5,NA,NA,NA\n";
+    let metrics = parse_trial(&csv[..], Some(7)).unwrap();
+    assert_eq!(metrics[0].frame.timestamp_seconds, 1.5);
+    let r = TimingReport::from_metrics(&metrics);
+    assert_eq!(r.dropped, 1);
+    assert!(r.present_to_display.is_none());
+    assert_eq!(r.cpu_to_display.unwrap().p95_ms, 16.);
+    assert_eq!(r.click_to_photon.unwrap().count, 1);
+    assert_eq!(r.input_to_photon.unwrap().p95_ms, 25.);
+    let json=br#"[{"CPUStartTime":1500,"FrameTime":10,"DisplayLatency":16,"ClickToPhotonLatency":"NA"}]"#;
+    let frames = parse_presentmon_metrics_json(&json[..]).unwrap();
+    assert_eq!(frames[0].frame.timestamp_seconds, 1.5);
+    assert_eq!(frames[0].cpu_to_display_ms, Some(16.));
+}
+
+#[test]
+fn explicit_seconds_take_precedence_regardless_of_header_order() {
+    let csv =
+        b"CPUStartTime,TimeInSeconds,MsBetweenDisplayChange,MsBetweenPresents\n1000,1.1,20,10\n";
+    let json=br#"[{"CPUStartTime":1000,"TimeInSeconds":1.1,"MsBetweenDisplayChange":20,"MsBetweenPresents":10}]"#;
+    for frames in [
+        parse_presentmon_metrics_csv(&csv[..]).unwrap(),
+        parse_presentmon_metrics_json(&json[..]).unwrap(),
+    ] {
+        assert_eq!(frames[0].frame.timestamp_seconds, 1.1);
+        assert_eq!(frames[0].frame.frame_time_ms, 10.);
     }
 }

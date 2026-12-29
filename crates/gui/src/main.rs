@@ -1017,7 +1017,7 @@ impl WinOptApp {
         } else {
             "Frame pacing and latency"
         });
-        ui.label(if ru{"Загрузите запись одной игры и одной сцены. Время до показа отсчитывается от Present и не включает весь путь от нажатия кнопки."}else{"Load a single game and scene. Present-to-display covers only part of input latency."});
+        ui.label(if ru{"Загрузите запись одной игры и одной сцены. Начало измерения зависит от формата записи. Подробности — в бенчмарке."}else{"Load a single game and scene. Present-to-display covers only part of input latency."});
         if ui
             .button(if ru {
                 "Открыть бенчмарк →"
@@ -1414,7 +1414,7 @@ impl WinOptApp {
                         for (label, data) in [
                             (
                                 if ru {
-                                    "До показа"
+                                    "Present → показ"
                                 } else {
                                     "Present to display"
                                 },
@@ -1427,6 +1427,30 @@ impl WinOptApp {
                                     "Present to render complete"
                                 },
                                 &t.present_to_render_complete,
+                            ),
+                            (
+                                if ru {
+                                    "CPU → показ"
+                                } else {
+                                    "CPU to display"
+                                },
+                                &t.cpu_to_display,
+                            ),
+                            (
+                                if ru {
+                                    "Клик → показ"
+                                } else {
+                                    "Click to photon"
+                                },
+                                &t.click_to_photon,
+                            ),
+                            (
+                                if ru {
+                                    "Ввод → показ"
+                                } else {
+                                    "Input to photon"
+                                },
+                                &t.input_to_photon,
                             ),
                             ("GPU", &t.gpu),
                             ("Present API", &t.present_api),
@@ -1444,9 +1468,9 @@ impl WinOptApp {
                         }
                     });
                 ui.small(if ru {
-                    "Отсчёт до показа начинается с Present. Задержка ввода не измеряется."
+                    "Данные о вводе доступны только для зарегистрированных событий. Программные измерения не включают весь аппаратный путь."
                 } else {
-                    "Display timing starts at Present. Input latency is not measured."
+                    "Input samples cover recorded events only. Software timing excludes part of the hardware path."
                 });
             }
             self.frametime_plot(ui);

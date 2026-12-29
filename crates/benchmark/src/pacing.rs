@@ -45,7 +45,10 @@ impl Pacing {
                         timestamp_seconds: m.frame.timestamp_seconds,
                         frametime_ms: m.frame.frame_time_ms,
                         gpu_ms: m.gpu_time_ms,
-                        display_ms: m.until_displayed_ms.filter(|v| !m.frame.dropped && *v > 0.),
+                        display_ms: m
+                            .until_displayed_ms
+                            .or(m.cpu_to_display_ms)
+                            .filter(|v| !m.frame.dropped && *v > 0.),
                     });
                     result
                         .worst

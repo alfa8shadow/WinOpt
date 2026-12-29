@@ -1005,19 +1005,26 @@ fn capture_sample(
         );
     }
     let timings = winopt_benchmark::TimingReport::from_metrics(&metrics);
-    let display_p95_ms = timings.present_to_display.as_ref().map(|d| d.p95_ms);
-    if metrics.iter().any(|m| m.until_displayed_ms.is_some())
-        && timings
-            .present_to_display
-            .as_ref()
-            .is_none_or(|d| d.count * 10 < metrics.len() * 9)
+    if timings.present_to_display.is_some() && timings.cpu_to_display.is_some() {
+        bail!("ambiguous display timing origin");
+    }
+    let display = timings
+        .present_to_display
+        .as_ref()
+        .or(timings.cpu_to_display.as_ref());
+    let display_p95_ms = display.map(|d| d.p95_ms);
+    if metrics
+        .iter()
+        .any(|m| m.until_displayed_ms.is_some() || m.cpu_to_display_ms.is_some())
+        && display.is_none_or(|d| d.count * 10 < metrics.len() * 9)
     {
-        bail!("insufficient MsUntilDisplayed coverage");
+        bail!("insufficient display timing coverage");
     }
     let summary = FpsRecord::from_frames(&frames)
         .context("PresentMon capture contains no valid frame measurements")?;
     let repetition = RepetitionResult {
         display_p95_ms,
+        display_from_cpu: timings.cpu_to_display.is_some(),
         average_fps: summary.average_fps,
         one_percent_low_fps: summary.one_percent_low_fps,
         point_one_percent_low_fps: summary.point_one_percent_low_fps,
