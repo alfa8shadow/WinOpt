@@ -1,4 +1,5 @@
 use super::{Output, ProcessRow, Sweep, egui, runner};
+use crate::{Diagnostics, Section, WinOptApp};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ impl Selection {
 
 pub(super) struct Picker {
     index: Option<usize>,
+    expand: bool,
     seconds: u32,
     reviewed: Option<Selection>,
     pending: Option<(Selection, bool)>,
@@ -40,6 +42,7 @@ impl Default for Picker {
     fn default() -> Self {
         Self {
             index: None,
+            expand: false,
             seconds: 60,
             reviewed: None,
             pending: None,
@@ -136,7 +139,127 @@ impl Picker {
         .into()
     }
 }
+fn same_instance(row: &ProcessRow, pid: u32, start: u64, name: &str) -> bool {
+    start != 0 && row.pid == pid && row.started == start && row.name.eq_ignore_ascii_case(name)
+}
+
+impl Diagnostics {
+    fn job_label(&self, row: &ProcessRow, ru: bool) -> String {
+        let mut label = format!("{} · PID {}", row.name, row.pid);
+        if let Some(load) = self.activity.as_ref().and_then(|a| {
+            a.processes
+                .iter()
+                .find(|p| same_instance(row, p.pid, p.started_unix_s, &p.name))
+        }) {
+            let title = if ru {
+                "CPU за замер"
+            } else {
+                "Measured CPU"
+            };
+            label.push_str(&format!(" · {title} {:.1}%", load.window_cpu_percent));
+            if let Some(delta) = self.comparison.as_ref().and_then(|c| {
+                c.matched
+                    .iter()
+                    .find(|p| same_instance(row, p.pid, p.started_unix_s, &p.name))
+            }) {
+                let unit = if ru { "п.п." } else { "pp" };
+                label.push_str(&format!(" · Δ {:+.1} {unit}", delta.cpu_delta_pp));
+            }
+        }
+        label
+    }
+}
+
+impl WinOptApp {
+    pub(crate) fn measured_background_jobs(&mut self, ui: &mut egui::Ui, ru: bool) {
+        let Some(activity) = self.diagnostics.activity.as_ref() else {
+            return;
+        };
+        let game = self
+            .benchmark_selected_process
+            .and_then(|i| self.benchmark_processes.get(i));
+        let mut jobs: Vec<_> = activity
+            .processes
+            .iter()
+            .filter(|p| {
+                p.started_unix_s > 0
+                    && p.window_cpu_percent >= 0.05
+                    && game.is_none_or(|g| g.pid != p.pid)
+                    && winopt_optimizer::supports_background_trial(&p.name)
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        jobs.sort_by(|a, b| b.window_cpu_percent.total_cmp(&a.window_cpu_percent));
+        ui.strong(if ru {
+            "Фоновые задачи из последнего замера"
+        } else {
+            "Background jobs in the last measurement"
+        });
+        ui.small(if ru {
+            "Изменение CPU указано относительно исходного замера. Просмотр не меняет приоритет."
+        } else {
+            "CPU changes are relative to the baseline. Reviewing a job does not change priority."
+        });
+        let mut needs_refresh = game.is_none_or(|g| g.started == 0);
+        let can_review = !self.capture_running && !self.busy();
+        for job in jobs {
+            let Some((index, row)) = self
+                .benchmark_processes
+                .iter()
+                .enumerate()
+                .find(|(_, row)| same_instance(row, job.pid, job.started_unix_s, &job.name))
+            else {
+                needs_refresh = true;
+                ui.label(format!(
+                    "{} · PID {} · CPU {:.1}%",
+                    job.name, job.pid, job.window_cpu_percent
+                ));
+                continue;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(self.diagnostics.job_label(row, ru));
+                if ui
+                    .add_enabled(
+                        game.is_some_and(|g| g.started > 0) && can_review,
+                        egui::Button::new(if ru {
+                            "К проверке"
+                        } else {
+                            "Review job"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.sweep.choose_measured_job(index);
+                    self.selected_section = Section::Optimizer;
+                }
+            });
+        }
+        if needs_refresh
+            && ui
+                .button(if ru {
+                    "Обновить список и выбрать игру"
+                } else {
+                    "Refresh processes and select game"
+                })
+                .clicked()
+        {
+            self.refresh_benchmark_processes();
+            self.selected_section = Section::Benchmark;
+        }
+        ui.separator();
+    }
+}
+
 impl Sweep {
+    fn choose_measured_job(&mut self, index: usize) {
+        self.reset_background();
+        self.background.index = Some(index);
+        self.background.expand = true;
+        self.approved = false;
+        self.status.clear();
+    }
     pub(crate) fn reset_background(&mut self) {
         if !self.background.running() {
             self.background = Picker::default();
@@ -148,15 +271,25 @@ impl Sweep {
         ru: bool,
         game: &ProcessRow,
         processes: &[ProcessRow],
+        diagnostics: &Diagnostics,
         capturing: bool,
     ) {
-        egui::CollapsingHeader::new(if ru{"Приоритет фоновой задачи"}else{"Background job priority"}).show(ui,|ui|{
+        let expand = std::mem::take(&mut self.background.expand);
+        let header = egui::CollapsingHeader::new(if ru {
+            "Приоритет фоновой задачи"
+        } else {
+            "Background job priority"
+        })
+        .id_salt("background-priority")
+        .open(expand.then_some(true));
+        header.show(ui, |ui| {
             ui.label(if ru{"Только для архиватора или кодировщика, который может работать медленнее. Не выбирайте запись игры или трансляцию. Приоритет игры не изменится."}else{"Only for archiving or encoding jobs that can run slower. Avoid game recording and streaming. Game priority stays unchanged."});
             let mut found=false;
             for (index,row) in processes.iter().enumerate(){
                 if row.pid==game.pid || !winopt_optimizer::supports_background_trial(&row.name){continue;}
                 found=true;
-                if ui.selectable_label(self.background.index==Some(index),format!("{} · PID {}",row.name,row.pid)).on_hover_text(&row.executable).clicked(){
+                let label=diagnostics.job_label(row,ru);
+                if ui.selectable_label(self.background.index==Some(index),label).on_hover_text(&row.executable).clicked(){
                     self.background.index=Some(index);
                     self.background.reviewed=None;
                     self.status.clear();
@@ -267,6 +400,28 @@ mod tests {
             picker
                 .finish(output(full), true, false)
                 .contains("restored and verified")
+        );
+    }
+    #[test]
+    fn measured_job_never_authorizes_a_trial_or_matches_reused_pid() {
+        let row = ProcessRow {
+            pid: 91,
+            started: 55,
+            name: "7z.exe".into(),
+            executable: String::new(),
+        };
+        assert!(same_instance(&row, 91, 55, "7Z.EXE"));
+        assert!(!same_instance(&row, 91, 56, "7z.exe"));
+        assert!(!same_instance(&row, 91, 55, "ffmpeg.exe"));
+        let mut sweep = Sweep {
+            approved: true,
+            ..Sweep::default()
+        };
+        sweep.background.reviewed = Some(Selection::new(&row, &row, 60));
+        sweep.choose_measured_job(3);
+        assert_eq!(sweep.background.index, Some(3));
+        assert!(
+            sweep.background.reviewed.is_none() && !sweep.approved && !sweep.background.running()
         );
     }
 }

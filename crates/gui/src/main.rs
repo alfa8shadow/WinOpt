@@ -1047,6 +1047,7 @@ impl WinOptApp {
     fn latency(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
         self.diagnostics.show(ui, ru);
+        self.measured_background_jobs(ui, ru);
         ui.heading(if ru {
             "Плавность и задержки"
         } else {

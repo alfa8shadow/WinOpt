@@ -193,6 +193,7 @@ impl WinOptApp {
                 ru,
                 &p,
                 &self.benchmark_processes,
+                &self.diagnostics,
                 self.capture_running,
             );
             if self.busy() {
