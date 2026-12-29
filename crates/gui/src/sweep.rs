@@ -99,7 +99,7 @@ impl WinOptApp {
             Err(_) => "Runner stopped. Check recovery history.".into(),
         };
     }
-    fn launch_sweep(&mut self, pid: u32, quick: bool) -> std::io::Result<()> {
+    fn launch_sweep(&mut self, game: &ProcessRow, quick: bool) -> std::io::Result<()> {
         let mut cmd = runner()?;
         let db = Path::new(self.power_database_path.trim());
         let captures = if quick {
@@ -124,7 +124,10 @@ impl WinOptApp {
             .arg("--capture-dir")
             .arg(captures)
             .arg("--process-id")
-            .arg(pid.to_string())
+            .arg(game.pid.to_string())
+            .arg("--expect-game")
+            .arg(game.started.to_string())
+            .arg(&game.name)
             .args(["--timed", "30"]);
         self.sweep.start(cmd)?;
         self.sweep.quick = quick;
@@ -188,6 +191,16 @@ impl WinOptApp {
         }
         if let Some(p) = process {
             ui.strong(format!("{} · PID {}", p.name, p.pid));
+            if p.started == 0 {
+                ui.label(if ru {
+                    "Не удалось проверить время запуска. Обновите список и выберите игру заново."
+                } else {
+                    "Start time unavailable. Refresh the list and reselect the game."
+                });
+                return;
+            }
+            self.sweep
+                .quick_job_links(ui, ru, &p, &self.benchmark_processes, self.capture_running);
             self.sweep.background_controls(
                 ui,
                 ru,
@@ -215,7 +228,7 @@ impl WinOptApp {
                 )
                 .clicked()
             {
-                if let Err(e) = self.launch_sweep(p.pid, true) {
+                if let Err(e) = self.launch_sweep(&p, true) {
                     self.sweep.status = e.to_string();
                 }
                 return;
@@ -271,7 +284,7 @@ impl WinOptApp {
                 .clicked()
             {
                 self.sweep.approved = false;
-                if let Err(e) = self.launch_sweep(p.pid, false) {
+                if let Err(e) = self.launch_sweep(&p, false) {
                     self.sweep.status = e.to_string();
                 }
             }

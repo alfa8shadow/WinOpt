@@ -211,3 +211,13 @@ requires validation on live captures and cannot detect scene changes.
 Unreliable quick checks retain raw measurements and omit load matching.
 Power comparisons reject these captures before scoring. Accepted sessions
 store coverage alongside the active power plan in configuration_snapshot.
+
+## Process selection for timed checks
+
+The GUI supplies --expect-game <start-unix-s> <executable-name> together
+with --process-id for quick checks and automatic power comparisons. The
+runner checks the selection before capture. The CLI flag is optional.
+Quick reports include game_name and game_started_unix_s alongside pid.
+The top_other_cpu observation includes started_unix_s. These fields help
+match the same instances in the desktop picker. Start times have one-second
+resolution. A matching report never authorizes a priority change.

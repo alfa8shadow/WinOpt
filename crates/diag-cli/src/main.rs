@@ -835,6 +835,18 @@ fn automatic_run(args: &[String]) -> Result<()> {
         }
     }
 
+    let mut pinned = if args.iter().any(|arg| arg == "--expect-game") {
+        let pid = process_id
+            .as_deref()
+            .context("--expect-game requires --process-id")?
+            .parse()?;
+        let game = target::GameProcess::resolve(None, Some(pid))?;
+        game.check_selection(args)?;
+        Some(game)
+    } else {
+        None
+    };
+
     let database =
         option_value(args, "--database").context("--automatic-run requires --database <file>")?;
     let capture_dir =
@@ -858,7 +870,6 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let mut results = Vec::with_capacity(selected_candidates.len());
     let mut scores = Vec::new();
 
-    let mut pinned = None;
     let measure = |guid: &str,
                    pinned: &mut Option<target::GameProcess>|
      -> Result<(Option<AutomaticCandidateScore>, serde_json::Value)> {
@@ -1579,7 +1590,7 @@ fn usage() -> &'static str {
     "WinOpt commands:
   winopt-diag                       Print live CPU, memory, hardware and OS information
   winopt-diag --json                Print live diagnostics as JSON
-  winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--capture-dir <dir>] [--timed <10..120>]
+  winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
   winopt-diag --benchmark <file>    Summarize measured PresentMon CSV/JSON input
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
                                     [--process-name <game.exe>|--process-id <pid>] [--timed <seconds>]

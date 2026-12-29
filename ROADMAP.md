@@ -23,6 +23,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Desktop background job picker with a separate preview, explicit one-shot approval, PID/start-time checks and cancellation.
 - [x] Compare idle and game activity windows in GUI and CLI with duration-weighted CPU and per-process memory and I/O deltas.
 - [x] Link measured background jobs to an optional priority preview by name, PID and start time. Show measured CPU and baseline delta when available.
+- [x] Check the selected game before quick and automatic captures. Link aligned background CPU peaks near long frames to a separate job preview.
 - [x] Separate pristine intents from incomplete legacy journals in GUI and CLI. Require a matching snapshot for restore review and open existing journals without migration.
 
 ## Next milestones in priority order

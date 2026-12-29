@@ -98,7 +98,7 @@ struct Load {
     to: f64,
     peak_core: f32,
     available: u64,
-    background: Option<(String, u32, f32)>,
+    background: Option<(String, Identity, f32)>,
 }
 fn refresh(system: &mut System) {
     system.refresh_cpu_usage();
@@ -134,7 +134,7 @@ fn sample(
         .map(|p| {
             (
                 p.name().to_string_lossy().into_owned(),
-                p.pid().as_u32(),
+                (p.pid().as_u32(), p.start_time()),
                 (p.cpu_usage() / cores).min(100.),
             )
         });
@@ -160,8 +160,8 @@ fn nearby(load: &[Load], time: f64, slack: f64) -> Vec<Value> {
             "name":name,"pid":pid,"started_unix_s":started,
             "read_bytes":io.read,"written_bytes":io.written
         })),
-        "available_bytes":w.available,"top_other_cpu":w.background.as_ref().map(|(name,pid,cpu)|
-        json!({"name":name,"pid":pid,"cpu_percent":cpu}))})
+        "available_bytes":w.available,"top_other_cpu":w.background.as_ref().map(|(name,(pid,started),cpu)|
+        json!({"name":name,"pid":pid,"started_unix_s":started,"cpu_percent":cpu}))})
         })
         .collect()
 }
@@ -191,6 +191,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let exe = option_value(args, "--presentmon").context("expected --presentmon")?;
     let target = GameProcess::resolve(None, Some(pid))?;
+    target.check_selection(args)?;
     if !exe.is_file() {
         bail!("PresentMon executable not found");
     }
@@ -288,9 +289,11 @@ pub fn run(args: &[String]) -> Result<()> {
         .collect();
     println!(
         "{}",
-        serde_json::to_string_pretty(&json!({"status":"quick_check","pid":pid,
+        serde_json::to_string_pretty(
+            &json!({"status":"quick_check","pid":pid,"game_name":target.name,"game_started_unix_s":target.started,
         "capture":output,"coverage":coverage,"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,
-        "note":"Approximate one-second sampling. Process I/O counters include cached and non-disk activity. Overlap does not establish cause."}))?
+        "note":"Approximate one-second sampling. Process I/O counters include cached and non-disk activity. Overlap does not establish cause."})
+        )?
     );
     Ok(())
 }

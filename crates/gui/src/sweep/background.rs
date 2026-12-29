@@ -252,7 +252,96 @@ impl WinOptApp {
     }
 }
 
+// A process may appear in multiple overlapping windows around the same stall.
+// Keep its peak once. I/O alone is not evidence for a CPU scheduling trial.
+fn quick_jobs(report: &Value, game: &ProcessRow, rows: &[ProcessRow]) -> Vec<(usize, f64)> {
+    if report["pid"] != game.pid
+        || game.started == 0
+        || report["game_started_unix_s"] != game.started
+        || !report["game_name"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&game.name))
+        || report["alignment_slack_s"].as_f64().is_none()
+        || report["coverage"]["duration_ok"] != true
+        || report["coverage"]["consistent"] != true
+    {
+        return Vec::new();
+    }
+    let mut peaks = std::collections::BTreeMap::<usize, f64>::new();
+    for spike in report["spikes"].as_array().into_iter().flatten() {
+        for window in spike["windows"].as_array().into_iter().flatten() {
+            let job = &window["top_other_cpu"];
+            let (Some(name), Some(pid), Some(start), Some(cpu)) = (
+                job["name"].as_str(),
+                job["pid"].as_u64().and_then(|id| u32::try_from(id).ok()),
+                job["started_unix_s"].as_u64(),
+                job["cpu_percent"].as_f64(),
+            ) else {
+                continue;
+            };
+            if pid <= 4
+                || pid == game.pid
+                || !(0.05..=100.).contains(&cpu)
+                || !winopt_optimizer::supports_background_trial(name)
+            {
+                continue;
+            }
+            if let Some(index) = rows
+                .iter()
+                .position(|row| same_instance(row, pid, start, name))
+            {
+                let peak = peaks.entry(index).or_default();
+                *peak = peak.max(cpu);
+            }
+        }
+    }
+    let mut jobs: Vec<_> = peaks.into_iter().collect();
+    jobs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    jobs
+}
+
 impl Sweep {
+    pub(super) fn quick_job_links(
+        &mut self,
+        ui: &mut egui::Ui,
+        ru: bool,
+        game: &ProcessRow,
+        rows: &[ProcessRow],
+        capturing: bool,
+    ) {
+        let Some(report) = self.report.as_ref() else {
+            return;
+        };
+        let jobs = quick_jobs(report, game, rows);
+        if jobs.is_empty() {
+            return;
+        }
+        ui.small(if ru {
+            "Пик CPU рядом с длинными кадрами. Совпадение не доказывает причину фриза. Выбор только откроет проверку."
+        } else {
+            "Peak CPU near long frames. Overlap does not prove a cause. Selecting a job only opens review."
+        });
+        for (index, peak) in jobs {
+            let job = &rows[index];
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{} · PID {} · CPU {peak:.1}%", job.name, job.pid));
+                if ui
+                    .add_enabled(
+                        !capturing,
+                        egui::Button::new(if ru {
+                            "К проверке"
+                        } else {
+                            "Review job"
+                        }),
+                    )
+                    .clicked()
+                {
+                    self.choose_measured_job(index);
+                }
+            });
+        }
+    }
+
     fn choose_measured_job(&mut self, index: usize) {
         self.reset_background();
         self.background.index = Some(index);
@@ -336,6 +425,32 @@ impl Sweep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_jobs_require_aligned_cpu_observations_and_match_both_processes() {
+        let row = |pid, started, name: &str| ProcessRow {
+            pid,
+            started,
+            name: name.into(),
+            executable: String::new(),
+        };
+        let game = row(10, 55, "game.exe");
+        let jobs = [row(20, 66, "7z.exe"), row(21, 77, "ffmpeg.exe")];
+        let window = |pid, started, name: &str, cpu| {
+            serde_json::json!({"top_other_cpu":{
+            "pid":pid,"started_unix_s":started,"name":name,"cpu_percent":cpu}})
+        };
+        let mut report = serde_json::json!({
+            "pid":10,"game_started_unix_s":55,"game_name":"GAME.EXE","alignment_slack_s":0.1,
+            "coverage":{"consistent":true,"duration_ok":true},
+            "spikes":[{"windows":[window(20,66,"7z.exe",3.),window(20,66,"7z.exe",9.),
+                window(21,78,"ffmpeg.exe",17.),window(21,77,"7z.exe",15.),
+                {"top_other_io":{"pid":21,"name":"ffmpeg.exe","started_unix_s":77}}]}]
+        });
+        assert_eq!(quick_jobs(&report, &game, &jobs), vec![(0, 9.)]);
+        assert!(quick_jobs(&report, &row(10, 56, "game.exe"), &jobs).is_empty());
+        report["alignment_slack_s"] = Value::Null;
+        assert!(quick_jobs(&report, &game, &jobs).is_empty());
+    }
     #[test]
     fn approval_is_scoped_to_the_reviewed_processes_and_duration() {
         let s = Selection {

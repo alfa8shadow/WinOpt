@@ -52,6 +52,27 @@ impl GameProcess {
         }
         Ok(())
     }
+    /// Bind the GUI selection before the first measurement, even when the PID was reused.
+    pub fn check_selection(&self, args: &[String]) -> Result<()> {
+        let mut flags = args
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| *s == "--expect-game");
+        let Some((index, _)) = flags.next() else {
+            return Ok(());
+        };
+        let [start, name, ..] = &args[index + 1..] else {
+            bail!("--expect-game requires start time and executable name");
+        };
+        if flags.next().is_some()
+            || start.parse::<u64>().ok() != Some(self.started)
+            || !self.name.eq_ignore_ascii_case(name)
+        {
+            bail!("selected game changed; refresh the process list and select the game again");
+        }
+        Ok(())
+    }
+
     pub fn verify(&self) -> Result<()> {
         self.check(Self::resolve(None, Some(self.pid))?)
     }
@@ -79,6 +100,29 @@ mod tests {
         assert!(original.check(game(42, 2)).is_err());
         assert!(original.check(game(43, 1)).is_err());
     }
+    #[test]
+    fn selection_is_checked_before_the_first_capture() {
+        let target = game(42, 123);
+        let check = |text: &str| {
+            target.check_selection(
+                &text
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(check("").is_ok());
+        assert!(check("--expect-game 123 GAME.exe").is_ok());
+        for args in [
+            "--expect-game 124 game.exe",
+            "--expect-game 123 other.exe",
+            "--expect-game 123",
+            "--expect-game 123 game.exe --expect-game 123 game.exe",
+        ] {
+            assert!(check(args).is_err());
+        }
+    }
+
     #[test]
     fn current_test_process_is_stable() {
         let pid = std::process::id();

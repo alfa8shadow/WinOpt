@@ -191,6 +191,7 @@ pub(super) fn run_report(
         }
         None => pinned.insert(GameProcess::resolve(process_name.as_deref(), process_id)?),
     };
+    target.check_selection(args)?;
     let process_id = Some(target.pid);
     fs::create_dir_all(&capture_dir)
         .with_context(|| format!("failed to create {}", capture_dir.display()))?;
