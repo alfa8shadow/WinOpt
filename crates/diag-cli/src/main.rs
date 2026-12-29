@@ -1,3 +1,4 @@
+mod epp;
 mod experiment;
 mod game;
 mod game_load;
@@ -48,6 +49,7 @@ fn main() -> Result<()> {
                 | "--quick-check"
                 | "--game-load"
                 | "--background-trial"
+                | "--cpu-epp-trial"
         )
     ) {
         ctrlc::set_handler(cancel)?;
@@ -66,6 +68,7 @@ fn main() -> Result<()> {
                 "--automatic-run"
                     | "--experiment-run"
                     | "--background-trial"
+                    | "--cpu-epp-trial"
                     | "--power-set"
                     | "--power-restore"
                     | "--registry-set"
@@ -80,6 +83,7 @@ fn main() -> Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
+        Some("--cpu-epp-trial") => epp::run(&args[1..]),
         Some("--background-trial") => priority::run(&args[1..]),
         Some("--game-load") => game_load::run(&args[1..]),
         Some("--quick-check") => quick::run(&args[1..]),
@@ -1537,7 +1541,8 @@ fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "restored": true,
         "transaction_id": transaction_id,
-        "active_guid": final_active,
+        "active_guid": final_active.as_str(),
+        "restored_ac_epp":final_active.as_u64(),
     }))
 }
 
@@ -1608,6 +1613,7 @@ fn usage() -> &'static str {
   winopt-diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
+  winopt-diag --cpu-epp-trial <0..100> [--seconds 60] [--expected-ac <0..100> --approved --database <file>]
   winopt-diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction
   winopt-diag --power-restore <transaction-id> --approved --database <file>

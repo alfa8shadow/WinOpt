@@ -1,0 +1,194 @@
+//! A temporary AC-only trial. The caller owns the WinOpt writer lock.
+use super::restore::{RestoreError, finish_log};
+use serde_json::{Value, json};
+use winopt_power::epp::KEY;
+use winopt_storage::{SettingOperationInput, Storage};
+
+pub(super) trait Provider {
+    fn read(&mut self) -> Result<u8, RestoreError>;
+    fn write(&mut self, value: u8) -> Result<(), RestoreError>;
+}
+pub(super) struct Windows;
+impl Provider for Windows {
+    fn read(&mut self) -> Result<u8, RestoreError> {
+        Ok(winopt_power::epp::read()?)
+    }
+    fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+        Ok(winopt_power::epp::write(value)?)
+    }
+}
+
+pub(super) fn values(old: &Value, new: &Value) -> Result<(u8, u8), RestoreError> {
+    match (old.as_u64(), new.as_u64()) {
+        (Some(a), Some(b)) if a <= 100 && b <= 100 && a != b => Ok((a as u8, b as u8)),
+        _ => Err(RestoreError::Invalid),
+    }
+}
+
+pub(super) fn restore(
+    old: &Value,
+    new: &Value,
+    provider: &mut impl Provider,
+) -> Result<Value, RestoreError> {
+    let (a, b) = values(old, new)?;
+    for _ in 0..2 {
+        let current = provider.read()?;
+        if current == a {
+            return Ok(json!(a));
+        }
+        if current != b {
+            return Err(RestoreError::Conflict);
+        }
+    }
+    provider.write(a)?;
+    if provider.read()? != a {
+        return Err(RestoreError::Unverified);
+    }
+    Ok(json!(a))
+}
+
+pub struct Trial<'a> {
+    pub id: &'a str,
+    pub original: u8,
+    pub proposed: u8,
+    pub started_ms: u64,
+}
+
+impl Trial<'_> {
+    pub fn run(
+        &self,
+        db: &mut Storage,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+    ) -> Result<(), RestoreError> {
+        self.execute(db, &mut Windows, allowed, hold, now)
+    }
+    fn execute(
+        &self,
+        db: &mut Storage,
+        provider: &mut impl Provider,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+    ) -> Result<(), RestoreError> {
+        let id = self.id;
+        let old = json!(self.original);
+        let new = json!(self.proposed);
+        values(&old, &new)?;
+        if !allowed() || provider.read()? != self.original {
+            return Err(RestoreError::Conflict);
+        }
+        db.create_intent(&winopt_rollback::TransactionIntent {
+            transaction_id: id.into(),
+            created_at_unix_ms: self.started_ms,
+            description: format!(
+                "Temporary Balanced AC processor EPP {} to {}",
+                self.original, self.proposed
+            ),
+        })?;
+        db.prepare_change(id, KEY, &old, &new, self.started_ms)?;
+        let check = provider.read();
+        if !matches!(check,Ok(n) if n==self.original) || !allowed() {
+            db.cancel_before_write(id, now())?;
+            check?;
+            return Err(RestoreError::Conflict);
+        }
+        let result = (|| -> Result<(), RestoreError> {
+            provider.write(self.proposed)?;
+            if provider.read()? != self.proposed {
+                return Err(RestoreError::Unverified);
+            }
+            db.record_setting_operation(
+                id,
+                SettingOperationInput {
+                    setting_id: KEY,
+                    original_value: &old,
+                    proposed_value: &new,
+                    applied_value: Some(&new),
+                    status: "applied_verified",
+                    recorded_at_unix_ms: now(),
+                },
+            )?;
+            db.mark_verified(id, now())?;
+            if !allowed() {
+                return Err(RestoreError::Conflict);
+            }
+            hold();
+            Ok(())
+        })();
+        // Keep the original in memory even if the operation log failed.
+        let errors = db
+            .require_rollback(id, now())
+            .err()
+            .map(|e| e.to_string())
+            .into_iter()
+            .collect();
+        let recovered = restore(&old, &new, provider);
+        finish_log(db, id, KEY, (&old, &new), now(), errors, recovered)?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winopt_rollback::TransactionState;
+    struct Fake {
+        value: u8,
+        writes: Vec<u8>,
+        fail_first: bool,
+    }
+    impl Provider for Fake {
+        fn read(&mut self) -> Result<u8, RestoreError> {
+            Ok(self.value)
+        }
+        fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+            self.value = value;
+            self.writes.push(value);
+            if self.fail_first && self.writes.len() == 1 {
+                return Err(RestoreError::Unverified);
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn restores_even_if_the_write_reports_failure_after_changing_the_value() {
+        for fail_first in [false, true] {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut fake = Fake {
+                value: 33,
+                writes: vec![],
+                fail_first,
+            };
+            let t = Trial {
+                id: "trial",
+                original: 33,
+                proposed: 10,
+                started_ms: 1,
+            };
+            let r = t.execute(&mut db, &mut fake, || true, || assert!(!fail_first), || 2);
+            assert_eq!(r.is_err(), fail_first);
+            assert_eq!(fake.writes, [10, 33]);
+            assert_eq!(
+                db.get_transaction("trial").unwrap().unwrap().state,
+                TransactionState::RolledBack
+            );
+        }
+    }
+    #[test]
+    fn rejects_invalid_data_and_preserves_a_third_value() {
+        let mut fake = Fake {
+            value: 50,
+            writes: vec![],
+            fail_first: false,
+        };
+        assert!(matches!(
+            restore(&json!(33), &json!(10), &mut fake),
+            Err(RestoreError::Conflict)
+        ));
+        assert!(values(&json!(101), &json!(0)).is_err());
+        assert!(values(&json!(10), &json!(10)).is_err());
+        assert!(fake.writes.is_empty());
+    }
+}

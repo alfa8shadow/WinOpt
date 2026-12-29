@@ -52,6 +52,9 @@ fn guarded_power(
 }
 
 fn restore_value(key: &str, before: &Value, proposed: &Value) -> Result<Value, RestoreError> {
+    if key == winopt_power::epp::KEY {
+        return super::epp::restore(before, proposed, &mut super::epp::Windows);
+    }
     if key == "power.active_scheme" {
         return guarded_power(
             before.as_str().ok_or(RestoreError::Invalid)?,
@@ -168,6 +171,9 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
     {
         return false;
     }
+    if op.setting_id == winopt_power::epp::KEY {
+        return super::epp::values(&op.original_value, &op.proposed_value).is_ok();
+    }
     if op.setting_id == "power.active_scheme" {
         return [&op.original_value, &op.proposed_value]
             .into_iter()
@@ -176,6 +182,10 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
     serde_json::from_value::<RegistryState>(op.original_value.clone())
         .is_ok_and(|old| op.setting_id.eq_ignore_ascii_case(&old.setting_id()))
         && serde_json::from_value::<RegistryData>(op.proposed_value.clone()).is_ok()
+}
+
+pub fn is_power_operation(key: &str) -> bool {
+    matches!(key, "power.active_scheme" | winopt_power::epp::KEY)
 }
 
 /// A user-selected operation must match its immutable snapshot.
@@ -189,7 +199,7 @@ pub fn restore_saved(
     let [op] = record.operations.as_slice() else {
         return Err(RestoreError::Invalid);
     };
-    if !reviewable(&record) || (op.setting_id == "power.active_scheme") != power {
+    if !reviewable(&record) || is_power_operation(&op.setting_id) != power {
         return Err(RestoreError::Invalid);
     }
     db.begin_saved_restore(&record, now)?;
@@ -226,9 +236,22 @@ fn finish(
     before: &Value,
     proposed: &Value,
     now: u64,
-    mut errors: Vec<String>,
+    errors: Vec<String>,
 ) -> Result<Value, RestoreError> {
     let result = restore_value(key, before, proposed);
+    finish_log(db, id, key, (before, proposed), now, errors, result)
+}
+
+pub(super) fn finish_log(
+    db: &mut Storage,
+    id: &str,
+    key: &str,
+    values: (&Value, &Value),
+    now: u64,
+    mut errors: Vec<String>,
+    result: Result<Value, RestoreError>,
+) -> Result<Value, RestoreError> {
+    let (before, proposed) = values;
     let status = match &result {
         Ok(_) => "restored_verified",
         Err(RestoreError::Conflict) => "restore_conflict",

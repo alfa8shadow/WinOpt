@@ -1609,7 +1609,7 @@ impl WinOptApp {
         });
         if ui
             .button(if ru {
-                "Вернуть прежнюю схему"
+                "Восстановить параметр питания"
             } else {
                 "Restore approved transaction"
             })
@@ -2389,6 +2389,9 @@ impl WinOptApp {
                         } else if !report.reviewable_restores.contains(id) {
                             ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
                         } else if let [op] = transaction.operations.as_slice() {
+                            if op.setting_id==winopt_power::epp::KEY {
+                                ui.label(if ru {"Balanced · предпочтение энергосбережения CPU от сети"}else{"Balanced · CPU energy preference on AC"});
+                            }
                             ui.label(format!("{} → {}", op.original_value, op.proposed_value));
                             if ui
                                 .button(if ru {
@@ -2398,7 +2401,7 @@ impl WinOptApp {
                                 })
                                 .clicked()
                             {
-                                if op.setting_id == "power.active_scheme" {
+                                if winopt_recovery::restore::is_power_operation(&op.setting_id) {
                                     self.power_database_path =
                                         self.restore_database_path.trim().to_owned();
                                     self.power_transaction_id =
