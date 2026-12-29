@@ -48,6 +48,19 @@ fn main() -> Result<()> {
         Some("--registry-status") => registry_status(&args[1..]),
         Some("--registry-set") => registry_set(&args[1..]),
         Some("--registry-restore") => registry_restore(&args[1..]),
+        Some("--activity") if args.len() == 2 => {
+            let report = winopt_telemetry::activity::observe(args[1].parse()?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Some("--link-test") if (2..=3).contains(&args.len()) => {
+            let report = winopt_network::link::measure(
+                args[1].parse()?,
+                args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(12),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         Some("--game-session") => game::run(&args[1..]),
         Some("--processes") => process_list(),
         Some("--candidates") => candidate_list(),
@@ -1746,6 +1759,8 @@ fn usage() -> &'static str {
                                     Restore the original power plan from a transaction
   winopt-diag --profiles             List built-in optimization profile definitions
   winopt-diag --profile-load <file>  Import and inspect a JSON profile
+  winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
+  winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
   winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
   winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)
   winopt-diag --profile-apply <file> --approved --database <file>

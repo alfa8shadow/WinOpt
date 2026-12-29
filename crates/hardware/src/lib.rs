@@ -31,7 +31,7 @@ impl HardwareReport {
                 let cpu_name = system
                     .cpus()
                     .first()
-                    .map(|cpu| cpu.name())
+                    .map(|cpu| cpu.brand())
                     .unwrap_or("Unknown")
                     .trim()
                     .to_string();

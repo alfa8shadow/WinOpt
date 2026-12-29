@@ -217,3 +217,5 @@ mod tests {
         assert!(observation.connections.is_empty());
     }
 }
+
+pub mod link;

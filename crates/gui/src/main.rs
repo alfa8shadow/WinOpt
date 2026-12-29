@@ -85,7 +85,156 @@ struct ProcessRow {
     executable: String,
 }
 
+#[derive(Default)]
+struct Diagnostics {
+    target: String,
+    job: Option<JoinHandle<std::io::Result<Measurement>>>,
+    error: Option<String>,
+    link: Option<winopt_network::link::LinkReport>,
+    activity: Option<winopt_telemetry::activity::Activity>,
+    by_memory: bool,
+}
+enum Measurement {
+    Link(winopt_network::link::LinkReport),
+    Activity(winopt_telemetry::activity::Activity),
+}
+impl Diagnostics {
+    fn show(&mut self, ui: &mut egui::Ui, ru: bool) {
+        if self.job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(j) = self.job.take()
+        {
+            match j.join() {
+                Ok(Ok(Measurement::Link(r))) => self.link = Some(r),
+                Ok(Ok(Measurement::Activity(r))) => {
+                    self.by_memory = false;
+                    self.activity = Some(r)
+                }
+                Ok(Err(e)) => self.error = Some(e.to_string()),
+                Err(_) => self.error = Some("Measurement stopped".into()),
+            }
+        }
+        ui.heading(if ru {
+            "Нагрузка и сеть"
+        } else {
+            "Activity and network"
+        });
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            if ui
+                .button(if ru {
+                    "Измерить нагрузку за 15 секунд"
+                } else {
+                    "Measure activity for 15 seconds"
+                })
+                .clicked()
+            {
+                self.error = None;
+                self.activity = None;
+                self.job = Some(thread::spawn(|| {
+                    winopt_telemetry::activity::observe(15).map(Measurement::Activity)
+                }));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.target)
+                        .hint_text("IPv4")
+                        .desired_width(140.),
+                );
+                if ui
+                    .button(if ru {
+                        "Проверить сеть · 12 запросов"
+                    } else {
+                        "Test link · 12 probes"
+                    })
+                    .clicked()
+                {
+                    self.error = None;
+                    self.link = None;
+                    if let Ok(ip) = self.target.trim().parse() {
+                        self.job = Some(thread::spawn(move || {
+                            winopt_network::link::measure(ip, 12).map(Measurement::Link)
+                        }));
+                    } else {
+                        self.error = Some(
+                            if ru {
+                                "Введите IPv4-адрес"
+                            } else {
+                                "Enter an IPv4 address"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+            });
+        });
+        if self.job.is_some() {
+            ui.label(if ru {
+                "Идёт измерение…"
+            } else {
+                "Measuring…"
+            });
+        }
+        if let Some(e) = &self.error {
+            ui.label(e);
+        }
+        if let Some(l) = &self.link {
+            ui.label(format!(
+                "{}    ICMP    {}/{}    P50 {} ms    P95 {} ms    Δ {} ms",
+                l.target,
+                l.received,
+                l.sent,
+                l.median_ms.map_or("—".into(), |x| x.to_string()),
+                l.p95_ms.map_or("—".into(), |x| x.to_string()),
+                l.mean_successive_difference_ms
+                    .map_or("—".into(), |x| format!("{x:.1}"))
+            ));
+            ui.small(if ru{"Узел может блокировать ICMP. Пропущенные ответы не доказывают потерю игровых пакетов."}else{"A host may block ICMP. Missing replies alone do not prove game packet loss."});
+        }
+        if let Some(a) = &mut self.activity {
+            if ui
+                .checkbox(
+                    &mut self.by_memory,
+                    if ru {
+                        "Сортировать по памяти"
+                    } else {
+                        "Order by memory"
+                    },
+                )
+                .changed()
+            {
+                if self.by_memory {
+                    a.processes
+                        .sort_by_key(|r| std::cmp::Reverse(r.peak_ram_bytes));
+                } else {
+                    a.processes
+                        .sort_by(|x, y| y.peak_cpu_percent.total_cmp(&x.peak_cpu_percent));
+                }
+            }
+            egui::Grid::new("activity").striped(true).show(ui, |ui| {
+                for label in [
+                    if ru { "Процесс" } else { "Process" },
+                    "PID",
+                    "CPU max",
+                    "RAM max · MiB",
+                    "I/O · MiB",
+                ] {
+                    ui.strong(label);
+                }
+                ui.end_row();
+                for p in a.processes.iter().take(10) {
+                    ui.label(&p.name);
+                    ui.label(p.pid.to_string());
+                    ui.label(format!("{:.1}%", p.peak_cpu_percent));
+                    ui.label((p.peak_ram_bytes >> 20).to_string());
+                    ui.label((p.io_bytes >> 20).to_string());
+                    ui.end_row();
+                }
+            });
+        }
+        ui.separator();
+    }
+}
 struct WinOptApp {
+    diagnostics: Diagnostics,
     telemetry_thread: Option<JoinHandle<()>>,
     telemetry_shutdown: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -257,6 +406,7 @@ impl WinOptApp {
         let _ = (start_in_background, egui_context);
 
         Ok(Self {
+            diagnostics: Diagnostics::default(),
             dark: true,
             expert: false,
             live: true,
@@ -698,6 +848,7 @@ impl WinOptApp {
 
     fn latency(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
+        self.diagnostics.show(ui, ru);
         ui.heading(if ru {
             "Плавность и задержки"
         } else {
