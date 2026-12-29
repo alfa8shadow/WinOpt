@@ -1,7 +1,8 @@
-use super::target::GameProcess;
 use super::{Storage, cancelled, detect_ac_power_status, unix_ms};
+use super::{pair, target::GameProcess};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::{
     io::Write,
     time::{Duration, Instant},
@@ -10,6 +11,7 @@ use winopt_power::{BALANCED_GUID, active_guid, epp};
 use winopt_recovery::epp::Trial;
 
 struct Options<'a> {
+    recorder: Option<&'a Path>,
     process: Option<GameProcess>,
     proposed: u8,
     seconds: u64,
@@ -26,6 +28,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let mut args = args.iter().map(String::as_str);
     let proposed = percent(args.next().context("missing target EPP")?)?;
     let (mut seconds, mut expected, mut database) = (None, None, None);
+    let mut recorder = None;
     let mut process = None;
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
@@ -44,6 +47,13 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
                         })
                         .context("missing persistent database path")?,
                 )
+            }
+            "--measure-presentmon" if recorder.is_none() => {
+                recorder = Some(Path::new(
+                    args.next()
+                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
+                        .context("missing PresentMon path")?,
+                ));
             }
             "--until-exit" if process.is_none() => {
                 let pid = args.next().context("missing process ID")?.parse::<u32>()?;
@@ -77,7 +87,12 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         (true, Some(old), Some(path)) => Some((old, path)),
         _ => anyhow::bail!("a trial requires --approved, --expected-ac and --database together"),
     };
+    ensure!(
+        recorder.is_none() || (process.is_some() && seconds >= 50),
+        "measurement requires --until-exit and a timeout of at least 50 seconds"
+    );
     Ok(Options {
+        recorder,
         process,
         proposed,
         seconds,
@@ -93,13 +108,75 @@ fn allowed() -> bool {
     !cancelled() && detect_ac_power_status() == Some(true) && balanced()
 }
 
+struct Measurement<'a> {
+    exe: &'a Path,
+    game: &'a GameProcess,
+    before: PathBuf,
+    during: PathBuf,
+    baseline: pair::Sample,
+}
+
+fn capture(exe: &Path, path: &Path, game: &GameProcess, expected: u8) -> Result<()> {
+    let check = || -> Result<()> {
+        game.verify()?;
+        ensure!(
+            allowed() && epp::read()? == expected,
+            "power settings changed during measurement"
+        );
+        Ok(())
+    };
+    check()?;
+    let mut last = Instant::now();
+    pair::record(exe, path, game, || {
+        if last.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        last = Instant::now();
+        game.verify().is_err() || !allowed()
+    })?;
+    check()
+}
+
+impl<'a> Measurement<'a> {
+    fn begin(exe: &'a Path, game: &'a GameProcess, original: u8) -> Result<Self> {
+        let dir =
+            Path::new("winopt-captures").join(format!("epp-{}-{}", unix_ms()?, std::process::id()));
+        std::fs::create_dir_all("winopt-captures")?;
+        std::fs::create_dir(&dir)?;
+        let before = dir.join("original.csv");
+        let during = dir.join("trial.csv");
+        capture(exe, &before, game, original)?;
+        let baseline = pair::read(&before, game.pid)?;
+        Ok(Self {
+            exe,
+            game,
+            before,
+            during,
+            baseline,
+        })
+    }
+    fn finish(self) -> Result<serde_json::Value> {
+        let candidate = pair::read(&self.during, self.game.pid)?;
+        Ok(pair::comparison(
+            &self.before,
+            self.baseline,
+            &self.during,
+            candidate,
+        ))
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        recorder,
         process,
         proposed,
         seconds,
         approval,
     } = parse(args)?;
+    if let Some(exe) = recorder {
+        pair::preflight(exe)?;
+    }
     let original = epp::read()?;
     if let Some(target) = &process {
         target
@@ -113,7 +190,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let Some((expected, path)) = approval else {
         println!(
             "{}",
-            json!({"preview":true,"until_exit":identity,"original_ac":original,"proposed_ac":proposed,
+            json!({"preview":true,"until_exit":identity,"measured":recorder.is_some(),"original_ac":original,"proposed_ac":proposed,
             "seconds":seconds,"balanced_active":balanced(),"ac_power":detect_ac_power_status(),
             "unchanged":original==proposed,"may_increase_heat":proposed<original})
         );
@@ -129,6 +206,20 @@ pub fn run(args: &[String]) -> Result<()> {
         db.pending_transactions()?.is_empty(),
         "resolve pending changes first"
     );
+    let measurement = match (recorder, process.as_ref()) {
+        (Some(exe), Some(game)) => match Measurement::begin(exe, game, original) {
+            Ok(m) => Some(m),
+            Err(error) => {
+                println!(
+                    "{}",
+                    json!({"event":"baseline_rejected","error":error.to_string(),"unchanged":true})
+                );
+                return Ok(());
+            }
+        },
+        _ => None,
+    };
+    let mut capture_error = None;
     let started_ms = unix_ms()?;
     let id = format!("cpu-epp-{started_ms}");
     let mut reason = "completed";
@@ -146,11 +237,18 @@ pub fn run(args: &[String]) -> Result<()> {
             if writeln!(
                 std::io::stdout(),
                 "{}",
-                json!({"trial":id,"until_exit":identity,"applied_ac":proposed,"seconds":seconds})
+                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_ac":proposed,"seconds":seconds})
             )
             .is_err()
             {
                 reason = "output_closed";
+                return;
+            }
+            if let Some(m) = &measurement {
+                if let Err(e) = capture(m.exe, &m.during, m.game, proposed) {
+                    capture_error = Some(e.to_string());
+                    reason = if cancelled() { "cancelled" } else { "capture_failed" };
+                }
                 return;
             }
             let duration = Duration::from_secs(seconds);
@@ -181,9 +279,23 @@ pub fn run(args: &[String]) -> Result<()> {
         || unix_ms().unwrap_or(started_ms),
     )
     .with_context(|| format!("check recovery state for {id}"))?;
+    // Parsing the second CSV can be expensive. Always restore first.
+    let mut comparison = None;
+    if let Some(m) = measurement
+        && reason == "completed"
+        && !cancelled()
+    {
+        match m.finish() {
+            Ok(report) => comparison = Some(report),
+            Err(error) => {
+                capture_error = Some(error.to_string());
+                reason = "capture_failed";
+            }
+        }
+    }
     println!(
         "{}",
-        json!({"trial":id,"reason":reason,"restored_ac_epp":original})
+        json!({"trial":id,"reason":reason,"restored_ac_epp":original,"comparison":comparison,"capture_error":capture_error})
     );
     Ok(())
 }
@@ -198,7 +310,18 @@ fn preview_and_approval_are_distinct() {
             .approval,
         Some((33, "test.db"))
     );
+    assert!(
+        parse(&args(
+            "15 --until-exit 2 3 game.exe --measure-presentmon pm.exe"
+        ))
+        .unwrap()
+        .approval
+        .is_none()
+    );
     for s in [
+        "15 --measure-presentmon pm.exe",
+        "15 --until-exit 2 3 game.exe --measure-presentmon pm.exe --seconds 49",
+        "15 --until-exit 2 3 game.exe --measure-presentmon --approved",
         "15 --until-exit 0 3 test.exe",
         "15 --until-exit 1 0 test.exe",
         "15 --until-exit 1 2 --approved",

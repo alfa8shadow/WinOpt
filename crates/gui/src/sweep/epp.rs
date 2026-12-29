@@ -6,6 +6,7 @@ struct Request {
     target: u8,
     seconds: u64,
     database: String,
+    recorder: Option<String>,
     process: Option<(u32, u64, String)>,
 }
 
@@ -13,6 +14,7 @@ pub(super) struct Panel {
     target: u8,
     seconds: u64,
     until_exit: bool,
+    measured: bool,
     reviewed: Option<(Request, u8)>,
     pending: Option<(Request, Option<u8>)>,
 }
@@ -23,6 +25,7 @@ impl Default for Panel {
             target: 15,
             seconds: 60,
             until_exit: false,
+            measured: false,
             reviewed: None,
             pending: None,
         }
@@ -33,6 +36,7 @@ fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     let old = data["original_ac"].as_u64()?;
     (data["preview"] == true
+        && data["measured"] == request.recorder.is_some()
         && data["until_exit"] == serde_json::json!(request.process)
         && data["balanced_active"] == true
         && data["ac_power"] == true
@@ -43,7 +47,7 @@ fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
     .then_some(old as u8)
 }
 
-fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<String> {
+fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
     let applied: Value = serde_json::from_str(lines.next()?).ok()?;
@@ -52,6 +56,7 @@ fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<String> {
     if id.is_empty()
         || lines.next().is_some()
         || end["trial"] != id
+        || applied["measured"] != request.recorder.is_some()
         || applied["until_exit"] != serde_json::json!(request.process)
         || applied["applied_ac"] != request.target
         || applied["seconds"] != request.seconds
@@ -59,7 +64,8 @@ fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<String> {
     {
         return None;
     }
-    Some(end["reason"].as_str()?.to_owned())
+    end["reason"].as_str()?;
+    Some(end)
 }
 
 impl Panel {
@@ -73,6 +79,7 @@ impl Panel {
         match (&self.pending, ru, stopping) {
             (_, true, true) => "Отмена. Дождитесь проверки восстановления.".into(),
             (_, false, true) => "Stopping. Wait for recovery verification.".into(),
+            (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Сравнение EPP · два замера по 30 с. Повторите одну сцену. После записи дождитесь отката."}else{"EPP comparison · two 30 s captures. Repeat the same scene and wait for rollback."}.into(),
             (Some((r, Some(old))), true, _) => format!(
                 "Проба CPU · EPP {old} → {} · до {} с с последующим откатом",
                 r.target, r.seconds
@@ -96,8 +103,36 @@ impl Panel {
             .map(|o| o.stdout.as_slice())
             .unwrap_or_default();
         if let Some(old) = expected {
-            if let Some(reason) = restored(&request, old, bytes) {
-                let label = match (ru, reason.as_str()) {
+            if request.recorder.is_some()
+                && let Ok(event) = serde_json::from_slice::<Value>(bytes)
+                && event["event"] == "baseline_rejected"
+            {
+                let detail = event["error"].as_str().unwrap_or_default();
+                return if ru {
+                    format!("Первый замер отклонён. EPP не изменялся. {detail}")
+                } else {
+                    format!("Baseline rejected. EPP unchanged. {detail}")
+                };
+            }
+            if let Some(end) = restored(&request, old, bytes) {
+                let reason = end["reason"].as_str().unwrap_or_default();
+                if request.recorder.is_some()
+                    && reason == "completed"
+                    && let Some(message) = super::background::pair_text(&end["comparison"], ru)
+                {
+                    return if ru {
+                        format!("Восстановлен EPP {old}. {message}")
+                    } else {
+                        format!("Restored EPP {old}. {message}")
+                    };
+                }
+                let label = match (ru, reason) {
+                    (true, "capture_failed" | "completed") if request.recorder.is_some() => {
+                        "Нет пригодной пары замеров"
+                    }
+                    (false, "capture_failed" | "completed") if request.recorder.is_some() => {
+                        "No usable capture pair"
+                    }
                     (true, "completed") => "Проба завершена",
                     (false, "completed") => "Trial complete",
                     (true, "process_lost") => "Процесс завершился или стал недоступен",
@@ -137,6 +172,19 @@ impl Panel {
             return String::new();
         }
         let data = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+        if request.recorder.is_some()
+            && data["preview"] != true
+            && let Some(output) = out.as_ref()
+        {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return if ru {
+                format!(
+                    "Проверьте PresentMon, права на запись кадров и выбранный процесс. {detail}"
+                )
+            } else {
+                format!("Check PresentMon, capture permissions and the selected app. {detail}")
+            };
+        }
         let blocked = if request.process.is_some() && data["preview"] != true {
             (
                 "Не удалось проверить процесс или EPP. Обновите список в бенчмарке и выберите приложение заново.",
@@ -180,6 +228,7 @@ impl Sweep {
         db: &str,
         capturing: bool,
         selected: Option<&ProcessRow>,
+        recorder: &str,
     ) {
         egui::CollapsingHeader::new(if ru {
             "Balanced · проба настроек процессора"
@@ -187,7 +236,9 @@ impl Sweep {
             "Balanced · CPU preference trial"
         })
         .id_salt("balanced-epp")
-        .show(ui, |ui| self.epp_form(ui, ru, db, capturing, selected));
+        .show(ui, |ui| {
+            self.epp_form(ui, ru, db, capturing, selected, recorder)
+        });
     }
 
     fn epp_form(
@@ -197,6 +248,7 @@ impl Sweep {
         db: &str,
         capturing: bool,
         selected: Option<&ProcessRow>,
+        recorder: &str,
     ) {
         ui.label(if ru{"Только от сети. Чем ниже EPP, тем сильнее приоритет производительности. Возможны рост нагрева и шума. Проба действует на всю систему."}
                 else{"AC only. Lower EPP favors performance and may increase heat and fan noise. This trial affects the whole system."});
@@ -209,14 +261,36 @@ impl Sweep {
             }),
         );
         ui.checkbox(
-            &mut self.epp.until_exit,
+            &mut self.epp.measured,
             if ru {
-                "Вернуть исходный EPP при выходе из выбранного приложения"
+                "Сравнить кадры и задержки через PresentMon"
             } else {
-                "Restore EPP when the selected app exits"
+                "Compare frames and latency with PresentMon"
             },
         );
-        let process = if self.epp.until_exit {
+        if !self.epp.measured {
+            ui.checkbox(
+                &mut self.epp.until_exit,
+                if ru {
+                    "Вернуть исходный EPP при выходе из выбранного приложения"
+                } else {
+                    "Restore EPP when the selected app exits"
+                },
+            );
+        }
+        if self.epp.measured {
+            ui.label(if ru{"Два замера по 30 с в одной сцене. Откат сразу после записи или при выходе из приложения. CSV сохранятся в winopt-captures."}else{"Two 30 s captures in one scene. Restores after recording or on app exit. CSV files stay in winopt-captures."});
+            if !std::path::Path::new(recorder).is_file() || self.epp.seconds < 50 {
+                self.epp.clear_review();
+                ui.label(if ru {
+                    "Выберите PresentMon в бенчмарке и таймер от 50 с."
+                } else {
+                    "Select PresentMon in Benchmark and set a timeout of at least 50 s."
+                });
+                return;
+            }
+        }
+        let process = if self.epp.until_exit || self.epp.measured {
             let Some(row) = selected.filter(|p| p.pid != 0 && p.started != 0) else {
                 self.epp.clear_review();
                 ui.label(if ru {
@@ -232,6 +306,7 @@ impl Sweep {
             None
         };
         let request = Request {
+            recorder: self.epp.measured.then(|| recorder.to_owned()),
             process,
             target: self.epp.target,
             seconds: self.epp.seconds,
@@ -262,6 +337,8 @@ impl Sweep {
         let label = match (ru, expected.is_some()) {
             (true, false) => "Проверить без изменений",
             (false, false) => "Preview without changes",
+            (true, true) if request.recorder.is_some() => "Измерить с временным изменением EPP",
+            (false, true) if request.recorder.is_some() => "Measure with temporary EPP change",
             (true, true) => "Разрешить временное изменение EPP",
             (false, true) => "Approve temporary EPP change",
         };
@@ -279,6 +356,9 @@ impl Sweep {
                         .arg(pid.to_string())
                         .arg(start.to_string())
                         .arg(name);
+                }
+                if let Some(path) = &request.recorder {
+                    cmd.arg("--measure-presentmon").arg(path);
                 }
                 if let Some(old) = expected {
                     cmd.arg("--expected-ac")
@@ -308,18 +388,23 @@ mod tests {
             target: 15,
             seconds: 60,
             database: "test.db".into(),
+            recorder: None,
             process: None,
         }
     }
     #[test]
     fn requires_matching_preview_on_ac() {
-        let text = r#"{"preview":true,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15}"#;
+        let text = r#"{"preview":true,"measured":false,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15}"#;
         assert_eq!(preview(&request(), text.as_bytes()), Some(33));
         let mut guarded = request();
         guarded.process = Some((21, 80, "game.exe".into()));
         assert_eq!(preview(&guarded, text.as_bytes()), None);
         let mut data: Value = serde_json::from_str(text).unwrap();
         data["until_exit"] = serde_json::json!([21, 80, "game.exe"]);
+        assert_eq!(preview(&guarded, data.to_string().as_bytes()), Some(33));
+        guarded.recorder = Some("pm.exe".into());
+        assert_eq!(preview(&guarded, data.to_string().as_bytes()), None);
+        data["measured"] = true.into();
         assert_eq!(preview(&guarded, data.to_string().as_bytes()), Some(33));
         data["until_exit"][1] = serde_json::json!(81);
         assert_eq!(preview(&guarded, data.to_string().as_bytes()), None);
@@ -335,11 +420,11 @@ mod tests {
     }
     #[test]
     fn verifies_both_runner_messages_before_reporting_restore() {
-        let text = r#"{"trial":"a","applied_ac":15,"seconds":60}
+        let text = r#"{"trial":"a","measured":false,"applied_ac":15,"seconds":60}
 {"trial":"a","restored_ac_epp":33,"reason":"cancelled"}"#;
         assert_eq!(
-            restored(&request(), 33, text.as_bytes()).as_deref(),
-            Some("cancelled")
+            restored(&request(), 33, text.as_bytes()).unwrap()["reason"],
+            "cancelled"
         );
         assert!(restored(&request(), 32, text.as_bytes()).is_none());
         assert!(

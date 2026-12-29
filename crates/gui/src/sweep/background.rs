@@ -62,6 +62,15 @@ fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> 
     {
         return None;
     }
+    let label = if ru {
+        "Приоритет восстановлен."
+    } else {
+        "Priority restored."
+    };
+    Some(format!("{label} {}", pair_text(r, ru)?))
+}
+
+pub(super) fn pair_text(r: &Value, ru: bool) -> Option<String> {
     let d = &r["delta_during_minus_before"];
     let fps = d["average_fps"].as_f64()?;
     let low = d["one_percent_low_fps"].as_f64()?;
@@ -69,11 +78,11 @@ fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> 
     let stalls = d["frames_at_least_50_ms"].as_i64()?;
     let mut message = if ru {
         format!(
-            "Приоритет восстановлен. Изменение за одну пару замеров · FPS {fps:+.1} · 1% Low {low:+.1} · P99 {p99:+.2} мс · кадров ≥50 мс {stalls:+}. Для времени кадра меньше значит лучше. Повторите в той же сцене."
+            "Изменение за одну пару замеров · FPS {fps:+.1} · 1% Low {low:+.1} · P99 {p99:+.2} мс · кадров ≥50 мс {stalls:+}. Для времени кадра меньше значит лучше. Повторите в той же сцене."
         )
     } else {
         format!(
-            "Priority restored. Change in one pair · FPS {fps:+.1} · 1% low {low:+.1} · P99 {p99:+.2} ms · frames ≥50 ms {stalls:+}. Lower frame time is better. Repeat in the same scene."
+            "Change in one pair · FPS {fps:+.1} · 1% low {low:+.1} · P99 {p99:+.2} ms · frames ≥50 ms {stalls:+}. Lower frame time is better. Repeat in the same scene."
         )
     };
     let mut has_input = false;

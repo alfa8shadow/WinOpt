@@ -2,6 +2,7 @@ mod epp;
 mod experiment;
 mod game;
 mod game_load;
+mod pair;
 mod priority;
 mod quick;
 mod target;
@@ -1607,7 +1608,7 @@ fn usage() -> &'static str {
   winopt-diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
-  winopt-diag --cpu-epp-trial <0..100> [--seconds 60] [--until-exit <pid> <start-unix-s> <name>] [--expected-ac <0..100> --approved --database <file>]
+  winopt-diag --cpu-epp-trial <0..100> [--seconds 60] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> --approved --database <file>]
   winopt-diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction
   winopt-diag --power-restore <transaction-id> --approved --database <file>

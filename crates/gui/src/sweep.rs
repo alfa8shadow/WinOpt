@@ -226,6 +226,7 @@ impl WinOptApp {
             self.power_database_path.trim(),
             self.capture_running,
             process.as_ref(),
+            self.presentmon_executable.trim(),
         );
         if self.busy() {
             self.power_approved = false;
