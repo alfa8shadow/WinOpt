@@ -1,4 +1,5 @@
 use super::*;
+mod session;
 use winopt_profiles::{
     PROFILE_SCHEMA_VERSION, PerformanceProfile, ProfileKind, ProfileStoreError, built_in_profiles,
     create_profile, load_profile,
@@ -6,6 +7,9 @@ use winopt_profiles::{
 
 #[derive(Default)]
 pub(super) struct Editor {
+    session: Option<session::Runner>,
+    watch: bool,
+    temporary: bool,
     path: String,
     name: String,
     exe: String,
@@ -93,14 +97,20 @@ impl WinOptApp {
         let tr = |a: &'static str, b: &'static str| if ru { a } else { b };
         let idle = !self.busy();
         let edit = &mut self.profile_editor;
+        if let Some(session) = &mut edit.session {
+            session.controls(ui, ru);
+            return;
+        }
         ui.label(tr("Путь к файлу .json", "Path to .json file"));
         if ui.text_edit_singleline(&mut edit.path).changed() {
             self.profile_approved = false;
+            edit.temporary = false;
             edit.reviewed = None;
             edit.status.clear();
         }
         if ui.button(tr("Открыть профиль", "Open profile")).clicked() {
             self.profile_approved = false;
+            edit.temporary = false;
             edit.preview(load_profile(edit.path.trim()), ru);
         }
         let json_path = Path::new(edit.path.trim())
@@ -122,6 +132,7 @@ impl WinOptApp {
                                 .clicked()
                             {
                                 self.profile_approved = false;
+                                edit.temporary = false;
                                 edit.save(template, ru);
                             }
                         } else {
@@ -155,6 +166,7 @@ impl WinOptApp {
             }
             if changed {
                 self.profile_approved = false;
+                edit.temporary = false;
                 edit.reviewed = None;
                 edit.status.clear();
             }
@@ -167,6 +179,7 @@ impl WinOptApp {
             let save = egui::Button::new(tr("Сохранить новый профиль","Save new profile"));
             if ui.add_enabled(valid, save).clicked() {
                 self.profile_approved = false;
+                edit.temporary = false;
                 match unix_ms() {
                     Ok(stamp) => if let Some(profile)=edit.draft(stamp) {
                         edit.save(profile, ru);
@@ -202,22 +215,94 @@ impl WinOptApp {
             return;
         };
         ui.label(format!("{} · {}", plan.name, plan.guid));
-        ui.label(tr("Ручное применение меняет схему для всей Windows до отката, даже после выхода из игры.","Manual application changes the Windows power plan system-wide until restored, including after the game exits."));
         ui.label(tr("База восстановления", "Recovery database"));
         if ui
             .text_edit_singleline(&mut self.power_database_path)
             .changed()
         {
             self.profile_approved = false;
+            edit.temporary = false;
             self.power_approved = false;
         }
-        ui.checkbox(
-            &mut self.profile_approved,
-            tr(
-                "Разрешаю применить показанную схему",
-                "I approve the displayed power plan",
-            ),
-        );
+        if !profile.executable_paths.is_empty() {
+            ui.separator();
+            ui.strong(tr("Временная сессия", "Temporary session"));
+            ui.small(tr("Приложение не запускается автоматически. Проверка каждые 15 с. Временная схема действует для всей системы при питании от сети. После двух проверок без игры, отключения питания или остановки выполняется откат.", "Start the application yourself. Checks run every 15 s. The temporary system-wide plan requires AC power. Restoration follows two missed checks, loss of AC or stopping the session."));
+            if ui
+                .checkbox(
+                    &mut edit.watch,
+                    tr(
+                        "Ждать запуска и повторять для следующих сессий",
+                        "Wait for launch and repeat for subsequent sessions",
+                    ),
+                )
+                .changed()
+            {
+                edit.temporary = false;
+                self.profile_approved = false;
+            }
+            if ui
+                .checkbox(
+                    &mut edit.temporary,
+                    tr(
+                        "Разрешаю временную смену схемы в этом режиме",
+                        "Allow temporary power changes for this mode",
+                    ),
+                )
+                .changed()
+            {
+                self.profile_approved = false;
+            }
+            let label = match (ru, edit.temporary, edit.watch) {
+                (true, false, false) => "Проверить запуск без изменений",
+                (false, false, false) => "Check running status without changes",
+                (true, false, true) => "Наблюдать без изменений",
+                (false, false, true) => "Watch without changes",
+                (true, true, false) => "Применить до выхода из программы",
+                (false, true, false) => "Apply until application exit",
+                (true, true, true) => "Наблюдать с временным переключением",
+                (false, true, true) => "Watch with temporary switching",
+            };
+            let db = self.power_database_path.trim();
+            if ui
+                .add_enabled(
+                    idle && !self.capture_running && (!edit.temporary || !db.is_empty()),
+                    egui::Button::new(label),
+                )
+                .clicked()
+            {
+                self.profile_approved = false;
+                self.power_approved = false;
+                let approved = std::mem::take(&mut edit.temporary);
+                match session::Runner::start(
+                    edit.path.trim(),
+                    profile,
+                    edit.watch,
+                    approved.then_some(db),
+                ) {
+                    Ok(runner) => {
+                        edit.session = Some(runner);
+                        edit.status.clear();
+                    }
+                    Err(error) => edit.status = error.to_string(),
+                }
+                return;
+            }
+            ui.separator();
+        }
+        ui.label(tr("Ручное применение меняет схему для всей Windows до отката, даже после выхода из игры.","Manual application changes the Windows power plan system-wide until restored, including after the game exits."));
+        if ui
+            .checkbox(
+                &mut self.profile_approved,
+                tr(
+                    "Разрешаю применить показанную схему",
+                    "I approve the displayed power plan",
+                ),
+            )
+            .changed()
+        {
+            edit.temporary = false;
+        }
         if ui
             .add_enabled(
                 self.profile_approved && !self.capture_running && idle,
@@ -226,6 +311,7 @@ impl WinOptApp {
             .clicked()
         {
             self.profile_approved = false;
+            edit.temporary = false;
             let current = load_profile(edit.path.trim());
             let Some(guid) = current.as_ref().ok().and_then(|p| edit.reviewed_plan(p)) else {
                 edit.reviewed = None;

@@ -37,7 +37,7 @@ impl Default for Sweep {
 }
 impl WinOptApp {
     pub(super) fn busy(&self) -> bool {
-        self.sweep.worker.is_some()
+        self.sweep.worker.is_some() || self.profile_editor.running()
     }
     pub(super) fn poll_sweep(&mut self) {
         if !self
@@ -566,7 +566,7 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     });
 }
 
-fn runner() -> std::io::Result<Command> {
+pub(super) fn runner() -> std::io::Result<Command> {
     let exe = std::env::current_exe()?.with_file_name("winopt-diag.exe");
     let mut cmd = Command::new(exe);
     #[cfg(windows)]

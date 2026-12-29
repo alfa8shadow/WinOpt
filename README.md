@@ -115,6 +115,9 @@ measurement input requirements, and verified dependency versions.
   an absolute executable path and an installed power plan. Desktop exports
   only create new JSON files. Manual application is system-wide and checks
   the reviewed contents again. See [game sessions](docs/GAME_SESSION.ru.md).
+- Profiles also supports a single temporary session or repeated watching
+  every 15 seconds. Read-only detection is the default. Temporary switching
+  requires explicit approval and AC power. Stop the watcher before editing.
 - Versioned profiles can be matched against the exact full paths of running
   executables with the read-only `--profile-detect <dir>` command; applying
   a profile remains a separate approved operation.

@@ -7,11 +7,13 @@ use std::{fs::File, io::Write, path::Path, sync::mpsc, time::Duration};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 struct Options {
+    desktop: bool,
     watch: bool,
     interval: Duration,
     database: Option<String>,
 }
 fn options(args: &[String]) -> Result<Options> {
+    let mut desktop = false;
     let mut watch = false;
     let mut approved = false;
     let mut interval = None;
@@ -19,6 +21,7 @@ fn options(args: &[String]) -> Result<Options> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--desktop" if !desktop => desktop = true,
             "--watch" if !watch => watch = true,
             "--approved" if !approved => approved = true,
             "--interval" if interval.is_none() => {
@@ -43,6 +46,7 @@ fn options(args: &[String]) -> Result<Options> {
         bail!("temporary changes require both --approved and --database");
     }
     Ok(Options {
+        desktop,
         watch,
         interval: Duration::from_secs(seconds),
         database,
@@ -113,10 +117,23 @@ fn restore(id: &mut Option<String>, db: &str) -> Result<()> {
     }
     Ok(())
 }
+fn verify_reviewed(profile: &winopt_profiles::PerformanceProfile, line: &str) -> Result<()> {
+    let reviewed: winopt_profiles::PerformanceProfile = serde_json::from_str(line)?;
+    if profile != &reviewed {
+        bail!("profile changed after review; open it again");
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let (path, flags) = args.split_first().context("expected profile.json")?;
     let opts = options(flags)?;
     let profile = load_profile(path)?;
+    if opts.desktop {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        verify_reviewed(&profile, &line)?;
+    }
     let paths = &profile.executable_paths;
     if paths.is_empty()
         || paths
@@ -130,6 +147,15 @@ pub fn run(args: &[String]) -> Result<()> {
         .context("profile requires a power plan GUID")?;
     let mut system = System::new()?;
     let (send, stop) = mpsc::sync_channel(1);
+    if opts.desktop {
+        let disconnect = send.clone();
+        std::thread::spawn(move || {
+            // EOF also arrives if the desktop process exits unexpectedly.
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            let _ = disconnect.try_send(());
+        });
+    }
     ctrlc::set_handler(move || {
         let _ = send.try_send(());
     })?;
@@ -220,7 +246,15 @@ pub fn run(args: &[String]) -> Result<()> {
                     )?;
                     break;
                 }
-                Action::Idle => {}
+                Action::Idle => {
+                    if opts.desktop && playing && !session.active && !powered {
+                        writeln!(
+                            std::io::stdout(),
+                            "{}",
+                            serde_json::json!({"event":"waiting_for_power"})
+                        )?;
+                    }
+                }
             }
             if stop.recv_timeout(opts.interval).is_ok() {
                 break;
@@ -229,12 +263,36 @@ pub fn run(args: &[String]) -> Result<()> {
         Ok(())
     })();
     restore(&mut transaction, db)?;
-    result
+    result?;
+    if opts.desktop {
+        writeln!(
+            std::io::stdout(),
+            "{}",
+            serde_json::json!({"event":"session_closed"})
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_requires_an_exact_preview_and_separate_approval() {
+        let mut profile = winopt_profiles::built_in_profiles().remove(0);
+        let line = serde_json::to_string(&profile).unwrap();
+        assert!(verify_reviewed(&profile, &line).is_ok());
+        profile.executable_paths.push("changed.exe".into());
+        assert!(verify_reviewed(&profile, &line).is_err());
+        assert!(verify_reviewed(&profile, "").is_err());
+        assert!(
+            options(&["--desktop".into(), "--watch".into()])
+                .unwrap()
+                .database
+                .is_none()
+        );
+        assert!(options(&["--desktop".into(), "--desktop".into()]).is_err());
+    }
     #[test]
     fn executable_matching_requires_full_path() {
         let path = std::env::current_exe().unwrap();

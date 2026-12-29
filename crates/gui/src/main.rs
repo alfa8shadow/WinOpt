@@ -2608,6 +2608,14 @@ impl Drop for WinOptApp {
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_sweep();
+        if self
+            .profile_editor
+            .poll(self.localizer.language() == Language::Russian)
+        {
+            self.power_status = get_state().ok();
+            self.power_approved = false;
+            self.profile_approved = false;
+        }
         if self.capture_running
             && let Some(capture) = &mut self.active_capture
             && !capture.is_running()
@@ -2792,7 +2800,9 @@ impl eframe::App for WinOptApp {
                 });
             });
         egui::CentralPanel::default().show(context, |ui| {
-            if self.busy() {
+            if self.profile_editor.running() {
+                self.selected_section = Section::Profiles;
+            } else if self.busy() {
                 self.selected_section = Section::Optimizer;
             }
             egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
