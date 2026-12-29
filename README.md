@@ -111,6 +111,10 @@ measurement input requirements, and verified dependency versions.
   bootstrap. It persists per-session captures and setting-operation events,
   applies smoothness guardrails and uses guarded keep/rollback decisions.
   Candidate power plans are explicit.
+- `--quick-check --presentmon <exe> --process-id <pid>` records one 30-second
+  diagnostic capture with approximate per-second CPU and memory context for
+  long frames. No power plan changes. The GUI offers this separately from
+  in-depth comparison. See [timing and privacy notes](docs/LATENCY.ru.md).
 - --automatic-run performs an approved, AC-powered measurement sweep of
   installed Windows power plans only. It runs baseline/A/A plus paired A/B
   captures and verifies restoration after every trial. The best eligible plan

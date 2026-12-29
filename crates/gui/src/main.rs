@@ -1277,7 +1277,10 @@ impl WinOptApp {
             ui.add(egui::DragValue::new(&mut self.capture_duration).range(1..=3600));
         });
         if ui
-            .button(self.tr("Начать запись", "Start real capture"))
+            .add_enabled(
+                !self.busy() && !self.capture_running,
+                egui::Button::new(self.tr("Начать запись", "Start real capture")),
+            )
             .clicked()
             && !self.capture_running
         {

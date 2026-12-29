@@ -49,8 +49,13 @@ fn is_elevated() -> bool {
     *ELEVATION.get_or_init(query_elevation)
 }
 fn query_elevation() -> bool {
-    let output = Command::new("powershell.exe")
-        .args([
+    let mut command = Command::new("powershell.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
@@ -93,6 +98,11 @@ impl PresentMonCapture {
             ));
         }
         let mut command = Command::new(&executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
         command
             .args(arguments)
             .stdin(std::process::Stdio::null())
@@ -105,6 +115,10 @@ impl PresentMonCapture {
             output,
             child: Some(child),
         })
+    }
+
+    pub fn recorder_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     pub fn executable(&self) -> &Path {
