@@ -567,6 +567,8 @@ fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
 
 #[derive(Debug, Clone)]
 struct AutomaticCandidateScore {
+    experiment_id: String,
+    display_from_cpu: bool,
     benefit: f64,
     display_upper: Option<f64>,
     guid: String,
@@ -576,6 +578,49 @@ struct AutomaticCandidateScore {
     p95_frametime_upper_95: f64,
     p99_frametime_upper_95: f64,
     frametime_variance_upper_95: f64,
+}
+
+impl AutomaticCandidateScore {
+    fn fps_gain(&self) -> bool {
+        self.average_fps_lower_95 > 1.0 && self.one_percent_low_lower_95 > 0.5
+    }
+    fn display_gain(&self) -> bool {
+        self.display_upper.is_some_and(|v| v < -2.0)
+    }
+    fn repeats_gain(&self, other: &Self) -> bool {
+        self.guid.eq_ignore_ascii_case(&other.guid)
+            && self.display_upper.is_some() == other.display_upper.is_some()
+            && self.display_from_cpu == other.display_from_cpu
+            && ((self.fps_gain() && other.fps_gain())
+                || (self.display_gain() && other.display_gain())
+                || (self.p95_frametime_upper_95 < -3.0 && other.p95_frametime_upper_95 < -3.0)
+                || (self.p99_frametime_upper_95 < -3.0 && other.p99_frametime_upper_95 < -3.0))
+    }
+}
+
+fn verify_trial_restore(report: &serde_json::Value, original: &str) -> Result<()> {
+    let rollback = &report["rollback"];
+    if rollback["restored"] != true
+        || rollback["verified"] != true
+        || !rollback["observed_power_plan"]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(original))
+    {
+        bail!("candidate restore was not verified; inspect transaction history");
+    }
+    Ok(())
+}
+
+fn confirmed_score(
+    first: &AutomaticCandidateScore,
+    repeat: Option<AutomaticCandidateScore>,
+) -> Option<AutomaticCandidateScore> {
+    repeat.filter(|second| {
+        !first.experiment_id.is_empty()
+            && !second.experiment_id.is_empty()
+            && first.experiment_id != second.experiment_id
+            && first.repeats_gain(second)
+    })
 }
 
 fn automatic_candidate_score(
@@ -647,6 +692,8 @@ fn automatic_candidate_score(
     }
 
     Some(AutomaticCandidateScore {
+        experiment_id: report["experiment_id"].as_str().unwrap_or_default().into(),
+        display_from_cpu: statistics["display_from_cpu"].as_bool().unwrap_or(false),
         benefit,
         display_upper,
         guid: guid.to_owned(),
@@ -795,9 +842,17 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let mut scores = Vec::new();
 
     let mut pinned = None;
-    for candidate in &selected_candidates {
+    let measure = |guid: &str,
+                   pinned: &mut Option<target::GameProcess>|
+     -> Result<(Option<AutomaticCandidateScore>, serde_json::Value)> {
         if cancelled() {
             bail!("selection cancelled");
+        }
+        if !Storage::open_read_only(&database)?
+            .pending_transactions()?
+            .is_empty()
+        {
+            bail!("unresolved transaction before experiment; inspect --restore-db");
         }
         if !current_active_plan()?.eq_ignore_ascii_case(&original_guid) {
             bail!("active plan changed before candidate test");
@@ -805,7 +860,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
         let plan = state
             .plans
             .iter()
-            .find(|plan| plan.guid.eq_ignore_ascii_case(&candidate.proposed_value))
+            .find(|plan| plan.guid.eq_ignore_ascii_case(guid))
             .context("candidate power plan disappeared from the captured power-plan inventory")?;
         let candidate_capture_dir = capture_dir
             .join("automatic")
@@ -839,7 +894,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             }
         }
 
-        match experiment::run_report(&experiment_args, &mut pinned) {
+        match experiment::run_report(&experiment_args, pinned, experiment::TrialMode::Temporary) {
             Ok(report) => {
                 let decision = report
                     .get("decision")
@@ -848,50 +903,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
                     .unwrap_or("Unknown");
                 let score = automatic_candidate_score(&report, &plan.guid, &plan.name);
 
-                if decision == "Keep" {
-                    let transaction_id = report
-                        .get("transaction_id")
-                        .and_then(serde_json::Value::as_str)
-                        .context("kept experiment did not return its reversible transaction ID")?;
-                    let restore_args = vec![
-                        transaction_id.to_owned(),
-                        "--approved".to_owned(),
-                        "--database".to_owned(),
-                        database.display().to_string(),
-                    ];
-                    match power_restore_report(&restore_args) {
-                        Ok(restore)
-                            if restore.get("restored").and_then(serde_json::Value::as_bool)
-                                == Some(true) => {}
-                        Ok(restore) => {
-                            let active = get_state()
-                                .context(
-                                    "could not inspect active plan after failed candidate restore",
-                                )?
-                                .active_guid
-                                .unwrap_or_default();
-                            bail!(
-                                "restore transaction for '{}' did not confirm restoration (report: {}); observed active plan {}. The automatic sweep has stopped.",
-                                plan.name,
-                                restore,
-                                active
-                            );
-                        }
-                        Err(error) => {
-                            let active = get_state()
-                                .context(
-                                    "could not inspect active plan after candidate restore error",
-                                )?
-                                .active_guid
-                                .unwrap_or_default();
-                            bail!(
-                                "restore transaction for '{}' failed: {error}; observed active plan {}. The automatic sweep has stopped even if the original plan appears active; inspect transaction history before continuing.",
-                                plan.name,
-                                active
-                            );
-                        }
-                    }
-                }
+                verify_trial_restore(&report, &original_guid)?;
 
                 let active = get_state()
                     .context(
@@ -913,10 +925,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
                     );
                 }
 
-                if let Some(score) = &score {
-                    scores.push(score.clone());
-                }
-                results.push(serde_json::json!({
+                let result = serde_json::json!({
                     "candidate": {"name": plan.name, "guid": plan.guid},
                     "decision": decision,
                     "metrics": score.as_ref().map(|score| serde_json::json!({
@@ -928,7 +937,8 @@ fn automatic_run(args: &[String]) -> Result<()> {
                     })),
                     "restored_to_original": true,
                     "experiment": report,
-                }));
+                });
+                Ok((score, result))
             }
             Err(error) => {
                 let active = get_state()
@@ -948,6 +958,13 @@ fn automatic_run(args: &[String]) -> Result<()> {
                 );
             }
         }
+    };
+    for candidate in &selected_candidates {
+        let (score, result) = measure(&candidate.proposed_value, &mut pinned)?;
+        if let Some(score) = score {
+            scores.push(score);
+        }
+        results.push(result);
     }
 
     if detect_ac_power_status() != Some(true) {
@@ -970,7 +987,15 @@ fn automatic_run(args: &[String]) -> Result<()> {
                     .total_cmp(&right.p99_frametime_upper_95)
             })
     });
-    let selected = scores.first().cloned();
+    // A fresh run includes its own baseline, A/A noise calibration and paired captures.
+    // Always restore before deciding whether to persist a confirmed plan.
+    let (selected, confirmation) = if let Some(first) = scores.first() {
+        let (repeat, report) = measure(&first.guid, &mut pinned)?;
+        (confirmed_score(first, repeat), Some(report))
+    } else {
+        (None, None)
+    };
+
     let final_apply = if let Some(best) = &selected {
         if detect_ac_power_status() != Some(true) {
             bail!(
@@ -1026,7 +1051,8 @@ fn automatic_run(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "status": if selected.is_some() { "best_candidate_applied" } else { "no_candidate_passed_guardrails" },
+            "status": if selected.is_some() { "best_candidate_applied" } else if confirmation.is_some() { "winner_not_confirmed" } else { "no_candidate_passed_guardrails" },
+            "confirmation":confirmation,
             "policy": format!("{policy:?}"),
             "ac_power_verified": context.ac_power,
             "original_power_plan": {"guid": original_guid, "name": original_name},
@@ -1044,7 +1070,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             "final_power_plan": {"guid": final_active},
             "apply_transaction": final_apply,
             "assessment": assessment,
-            "selection_rule": "Rank guarded improvements by FPS + low - P95 - P99 - 2 * display P95 using conservative percentage bounds. Missing display timing is unscored."
+            "selection_rule": "Rank guarded improvements by FPS + low - P95 - P99 - 2 * display P95 using conservative percentage bounds. Missing display timing is unscored. Apply only if a fresh experiment reproduces a gain on the same metric. Selected metrics come from confirmation."
         }))?
     );
     Ok(())
@@ -1719,6 +1745,62 @@ mod automatic_tests {
         regression["decision"]["statistics"]["p99_frametime_delta"]["upper_95"] =
             serde_json::json!(2.1);
         assert!(automatic_candidate_score(&regression, "guid", "Balanced").is_none());
+    }
+
+    #[test]
+    fn temporary_trial_requires_verified_restore_to_original() {
+        let mut report = serde_json::json!({"rollback":{"restored":true,"verified":true,"observed_power_plan":"PLAN"}});
+        assert!(verify_trial_restore(&report, "plan").is_ok());
+        assert!(verify_trial_restore(&report, "other").is_err());
+        report["rollback"]["verified"] = false.into();
+        assert!(verify_trial_restore(&report, "plan").is_err());
+        assert!(verify_trial_restore(&serde_json::Value::Null, "plan").is_err());
+    }
+
+    fn latency_result(id: &str) -> AutomaticCandidateScore {
+        AutomaticCandidateScore {
+            experiment_id: id.into(),
+            display_from_cpu: false,
+            display_upper: Some(-4.0),
+            guid: "plan".into(),
+            name: "Candidate".into(),
+            benefit: 8.,
+            average_fps_lower_95: 0.,
+            one_percent_low_lower_95: 0.,
+            p95_frametime_upper_95: 0.,
+            p99_frametime_upper_95: 0.,
+            frametime_variance_upper_95: 0.,
+        }
+    }
+    #[test]
+    fn only_a_new_trial_on_the_same_plan_can_confirm() {
+        let first = latency_result("a");
+        assert!(confirmed_score(&first, None).is_none());
+        assert!(confirmed_score(&first, Some(first.clone())).is_none());
+        assert!(confirmed_score(&first, Some(latency_result(""))).is_none());
+        let mut repeat = latency_result("b");
+        repeat.guid = "other".into();
+        assert!(confirmed_score(&first, Some(repeat)).is_none());
+        let repeat = confirmed_score(&first, Some(latency_result("b"))).unwrap();
+        assert_eq!(repeat.experiment_id, "b");
+    }
+    #[test]
+    fn reject_changed_timing_origin_and_unrelated_gain() {
+        let first = latency_result("a");
+        let mut repeat = latency_result("b");
+        repeat.display_from_cpu = true;
+        assert!(!first.repeats_gain(&repeat));
+        repeat.display_from_cpu = false;
+        repeat.display_upper = Some(0.0);
+        repeat.p99_frametime_upper_95 = -5.;
+        assert!(!first.repeats_gain(&repeat));
+        let mut matching = repeat.clone();
+        matching.experiment_id = "c".into();
+        assert!(matching.repeats_gain(&repeat));
+        matching.display_upper = None;
+        assert!(!matching.repeats_gain(&repeat));
+        repeat.display_upper = None;
+        assert!(matching.repeats_gain(&repeat));
     }
 
     #[test]

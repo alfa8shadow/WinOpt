@@ -49,12 +49,22 @@ struct PairedSampleContext<'a> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let report = run_report(args, &mut None)?;
+    let report = run_report(args, &mut None, TrialMode::Standalone)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
-pub fn run_report(args: &[String], pinned: &mut Option<GameProcess>) -> Result<Value> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrialMode {
+    Standalone,
+    Temporary,
+}
+
+pub(super) fn run_report(
+    args: &[String],
+    pinned: &mut Option<GameProcess>,
+    mode: TrialMode,
+) -> Result<Value> {
     require_approval(args)?;
     let budget = if args.iter().any(|a| a == "--max-fps-loss") {
         option(args, "--max-fps-loss")
@@ -543,6 +553,22 @@ pub fn run_report(args: &[String], pinned: &mut Option<GameProcess>) -> Result<V
                     json!({"final_active_power_plan":current}),
                     Some(rollback),
                     "restore_conflict",
+                )
+            }
+            Ok(_) if mode == TrialMode::Temporary => {
+                // Commit only the final confirmed choice in automatic_run. A crash
+                // before this rollback must leave a pending recovery record.
+                let rollback = rollback_power_plan(
+                    &mut storage,
+                    &transaction_id,
+                    &original_guid,
+                    &candidate_guid,
+                )?;
+                (
+                    json!({"decision":"Keep","statistics":analysis,"bootstrap_resamples":BOOTSTRAP_RESAMPLES}),
+                    json!({"candidate_plan_verified":true,"original_plan_restored":true,"final_active_power_plan":original_guid}),
+                    Some(rollback),
+                    "rolled_back",
                 )
             }
             Ok(current) => {

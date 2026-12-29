@@ -13,11 +13,12 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Atomic preparation of snapshots and proposed values, explicit closure of empty intents in GUI and CLI.
 - [x] PresentMon 2.x CPU timing, click and input percentiles, guard against mixed display timing origins.
 - [x] Pin one process by PID, name and start time for complete power experiments and automatic sweeps.
+- [x] Repeat the leading power plan against a fresh baseline and require a shared gain. Restore each temporary trial before applying the confirmed plan.
 
 ## Next milestones in priority order
 
 1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Test legacy incomplete operations separately from empty intents. Do not retry unconfirmed restores automatically. Resolve stale transaction conflicts and recovery after forced shutdown.
-2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and coverage. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Add a repeatable comparison of the selected winner on independent measurements. Preserve raw observations and confidence bounds.
+2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and coverage. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Align optional telemetry with frame spikes. Compare idle and game sessions, identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Start with per-process scheduling trials and background resource contention. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.
 5. **Application experience.** Finish Russian and English messages including failure paths. Persist preferences, add onboarding, ensure keyboard and scaling support. Visual review on real Windows, including small screens. Bring profile creation and watcher controls into GUI. Enable advanced options on demand.

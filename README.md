@@ -113,8 +113,10 @@ measurement input requirements, and verified dependency versions.
   Candidate power plans are explicit.
 - --automatic-run performs an approved, AC-powered measurement sweep of
   installed Windows power plans only. It runs baseline/A/A plus paired A/B
-  captures, restores the original plan between candidates and applies only a
-  measured winner that passes the FPS, 1% low and frame-pacing guardrails.
+  captures and verifies restoration after every trial. The best eligible plan
+  gets a fresh baseline, A/A and paired A/B comparison. Only a repeated gain
+  on a common metric with consistent display timing and all guardrails passing
+  can be applied. See [measurement details](docs/LATENCY.ru.md).
 - The Optimizer page can start a cancellable measured power-plan sweep using
   the adjacent winopt-diag executable. Pick a running process in Benchmark,
   use a repeatable scene and explicitly approve the trial. A session requires

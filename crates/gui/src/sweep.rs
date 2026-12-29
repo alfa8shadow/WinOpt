@@ -52,6 +52,13 @@ impl WinOptApp {
                             } else {
                                 format!("Kept {name}. Transaction {id}")
                             }
+                        } else if r["status"] == "winner_not_confirmed" {
+                            if ru {
+                                "Повторный тест не подтвердил улучшение. Оставлена исходная схема."
+                                    .into()
+                            } else {
+                                "The gain did not repeat. The original plan remains active.".into()
+                            }
                         } else if ru {
                             "Изменений нет. Подходящая схема не найдена.".into()
                         } else {
@@ -128,7 +135,7 @@ impl WinOptApp {
         if !self.sweep.status.is_empty() {
             ui.label(&self.sweep.status);
         }
-        ui.label(if ru{"Используйте повторяемую сцену вне матча. На каждую схему потребуется около 8 минут. Данные останутся на диске."}else{"Use a repeatable scene outside a match. Allow about 8 minutes per plan. Captures stay on disk."});
+        ui.label(if ru{"Используйте повторяемую сцену вне матча. Около 8 минут на схему и ещё 8 минут на повторную проверку лидера. Данные останутся на диске."}else{"Use a repeatable scene outside a match. Allow about 8 minutes per plan plus 8 minutes to retest the winner. Captures stay on disk."});
         let process = self
             .benchmark_selected_process
             .and_then(|i| self.benchmark_processes.get(i))
