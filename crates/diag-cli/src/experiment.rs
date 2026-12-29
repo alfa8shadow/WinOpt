@@ -100,9 +100,10 @@ pub(super) fn run_report(
     }
 
     let candidate_guid = option(args, "--candidate-power-plan")
-        .context("--experiment-run requires --candidate-power-plan <GUID>")?
+        .context("--experiment-run requires --candidate-power-plan <balanced|GUID>")?
         .trim()
         .to_owned();
+    let candidate_guid = winopt_power::resolve_target(&candidate_guid);
     if candidate_guid.is_empty() {
         bail!("--candidate-power-plan must not be empty");
     }
@@ -175,7 +176,7 @@ pub(super) fn run_report(
     let candidate = state
         .plans
         .iter()
-        .find(|plan| plan.guid.eq_ignore_ascii_case(&candidate_guid))
+        .find(|plan| plan.guid.eq_ignore_ascii_case(candidate_guid))
         .with_context(|| format!("candidate power plan {candidate_guid} is not installed"))?;
     let candidate_guid = candidate.guid.clone();
     let candidate_name = candidate.name.clone();
@@ -1165,10 +1166,7 @@ fn mark_experiment_failed(
 }
 
 fn current_active_plan() -> Result<String> {
-    get_state()
-        .context("failed to inspect Windows power-plan state")?
-        .active_guid
-        .context("powercfg did not report an active power plan")
+    winopt_power::active_guid().context("failed to inspect active Windows power plan")
 }
 
 fn require_approval(args: &[String]) -> Result<()> {

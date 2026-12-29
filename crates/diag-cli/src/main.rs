@@ -289,7 +289,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
             "frame_count": frames.len(),
             "source": "PresentMon","timings":timings,
         });
-        let active_power_plan = get_state().ok().and_then(|state| state.active_guid);
+        let active_power_plan = winopt_power::active_guid().ok();
         let mut storage = Storage::open(database)?;
         storage.record_benchmark_session(&BenchmarkSession {
             session_id,
@@ -561,7 +561,7 @@ fn power_plan_candidates(
     // followed by power-saving and custom schemes.
     candidates.sort_by_key(|candidate| {
         let rank = match candidate.proposed_value.to_ascii_lowercase().as_str() {
-            "381b4222-f694-41f0-9685-ff5bb260df2e" => 0_u8,
+            winopt_power::BALANCED_GUID => 0_u8,
             "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c" => 1,
             "e9a42b02-d5df-448d-aa00-03f14749eb61" => 2,
             "a1841308-3541-4fab-bc81-f71556f20b4a" => 3,
@@ -920,12 +920,9 @@ fn automatic_run(args: &[String]) -> Result<()> {
 
                 verify_trial_restore(&report, &original_guid)?;
 
-                let active = get_state()
-                    .context(
-                        "could not verify the power plan after an automatic candidate experiment",
-                    )?
-                    .active_guid
-                    .context("powercfg did not report an active plan after the experiment")?;
+                let active = winopt_power::active_guid().context(
+                    "could not verify the power plan after an automatic candidate experiment",
+                )?;
                 if !active.eq_ignore_ascii_case(&original_guid) {
                     bail!(
                         "candidate '{}' did not return to the original power plan; observed {}. No further automatic changes will be made.",
@@ -956,10 +953,8 @@ fn automatic_run(args: &[String]) -> Result<()> {
                 Ok((score, result))
             }
             Err(error) => {
-                let active = get_state()
-                    .context("could not inspect the active power plan after an experiment error")?
-                    .active_guid
-                    .unwrap_or_default();
+                let active = winopt_power::active_guid()
+                    .context("could not inspect the active power plan after an experiment error")?;
                 if !active.eq_ignore_ascii_case(&original_guid) {
                     bail!(
                         "candidate experiment for '{}' failed ({error}) and the active plan is now {}; refusing to overwrite an independent or incompletely restored change",
@@ -1044,10 +1039,8 @@ fn automatic_run(args: &[String]) -> Result<()> {
         None
     };
 
-    let final_active = get_state()
-        .context("could not verify final active power plan after automatic selection")?
-        .active_guid
-        .context("powercfg did not report a final active power plan")?;
+    let final_active = winopt_power::active_guid()
+        .context("could not verify final active power plan after automatic selection")?;
     if let Some(best) = &selected {
         if !final_active.eq_ignore_ascii_case(&best.guid) {
             bail!(
@@ -1342,7 +1335,8 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
 fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     let target = args
         .first()
-        .context("usage: winopt-diag --power-set <GUID> --approved --database <file>")?;
+        .context("usage: winopt-diag --power-set <balanced|GUID> --approved --database <file>")?;
+    let target = winopt_power::resolve_target(target);
     let approved = args.iter().any(|argument| argument == "--approved");
     let expected_current = option_text(args, "--expected-current");
     let database = option_value(args, "--database")
@@ -1399,7 +1393,13 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
     )?;
 
     // Re-check immediately before the OS write, after the transaction snapshot.
-    let before_apply = current_active_plan()?;
+    let before_apply = match current_active_plan() {
+        Ok(plan) => plan,
+        Err(error) => {
+            storage.cancel_before_write(&transaction_id, unix_ms()?)?;
+            return Err(error);
+        }
+    };
     if !before_apply.eq_ignore_ascii_case(&original) {
         storage.cancel_before_write(&transaction_id, unix_ms()?)?;
         bail!(
@@ -1411,7 +1411,7 @@ fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
 
     match set_active(target) {
         Ok(()) => {
-            let verified = get_state().ok().and_then(|state| state.active_guid);
+            let verified = winopt_power::active_guid().ok();
             if verified
                 .as_deref()
                 .map(|guid| guid.eq_ignore_ascii_case(target))
@@ -1556,10 +1556,7 @@ fn rollback_power_plan(
 }
 
 fn current_active_plan() -> Result<String> {
-    get_state()
-        .map_err(|error| anyhow::anyhow!("failed to inspect active Windows power plan: {error}"))?
-        .active_guid
-        .context("powercfg did not report an active power plan")
+    winopt_power::active_guid().context("failed to inspect active Windows power plan")
 }
 
 fn unix_ms() -> Result<u64> {
@@ -1588,7 +1585,7 @@ fn usage() -> &'static str {
   winopt-diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
-  winopt-diag --power-set <GUID> --approved --database <file>
+  winopt-diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction
   winopt-diag --power-restore <transaction-id> --approved --database <file>
                                     Restore the original power plan from a transaction
@@ -1615,7 +1612,7 @@ fn usage() -> &'static str {
                                     [--repetitions <3..10>] [--settle-seconds <1..120>]
                                     [--capture-dir <directory>]
   winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
-                                    --candidate-power-plan <GUID> [--timed <seconds>] [--repetitions <3..10>]
+                                    --candidate-power-plan <balanced|GUID> [--timed <seconds>] [--repetitions <3..10>]
                                     [--settle-seconds <1..120>] [--capture-dir <directory>]
                                     --approved [--database <file>]
   winopt-diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>

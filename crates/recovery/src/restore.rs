@@ -56,11 +56,7 @@ fn restore_value(key: &str, before: &Value, proposed: &Value) -> Result<Value, R
         return guarded_power(
             before.as_str().ok_or(RestoreError::Invalid)?,
             proposed.as_str().ok_or(RestoreError::Invalid)?,
-            || {
-                winopt_power::get_state()?
-                    .active_guid
-                    .ok_or(RestoreError::Unverified)
-            },
+            || Ok(winopt_power::active_guid()?),
             |v| Ok(winopt_power::set_active(v)?),
         );
     }

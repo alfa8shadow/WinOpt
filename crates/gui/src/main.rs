@@ -383,6 +383,7 @@ struct WinOptApp {
     power_database_path: String,
     power_target_guid: String,
     power_approved: bool,
+    profile_approved: bool,
     power_transaction_id: Option<String>,
     registry_transaction_id: Option<String>,
     registry_hive: String,
@@ -586,6 +587,7 @@ impl WinOptApp {
             power_database_path: "winopt-transactions.db".into(),
             power_target_guid: String::new(),
             power_approved: false,
+            profile_approved: false,
             power_transaction_id: None,
             registry_transaction_id: None,
             registry_hive: "HKCU".to_owned(),
@@ -1545,6 +1547,7 @@ impl WinOptApp {
             })
             .clicked()
         {
+            self.power_approved = false;
             match get_state() {
                 Ok(state) => {
                     self.power_status = Some(state);
@@ -1555,6 +1558,35 @@ impl WinOptApp {
         }
         match &self.power_status {
             Some(state) => {
+                match state.installed(winopt_power::BALANCED_GUID) {
+                    Some(plan) if plan.active => {
+                        ui.label(if ru {
+                            "Сбалансированная схема уже активна."
+                        } else {
+                            "Balanced is already active."
+                        });
+                    }
+                    Some(plan) => {
+                        if ui
+                            .button(if ru {
+                                "Выбрать сбалансированную схему"
+                            } else {
+                                "Select Balanced"
+                            })
+                            .clicked()
+                        {
+                            self.power_target_guid.clone_from(&plan.guid);
+                            self.power_approved = false;
+                        }
+                    }
+                    None => {
+                        ui.label(if ru {
+                            "Стандартная сбалансированная схема отсутствует."
+                        } else {
+                            "The standard Balanced plan is unavailable."
+                        });
+                    }
+                }
                 for plan in &state.plans {
                     let label = if plan.active {
                         format!("● {}", plan.name)
@@ -1593,7 +1625,12 @@ impl WinOptApp {
             } else {
                 "Target GUID:"
             });
-            ui.text_edit_singleline(&mut self.power_target_guid);
+            if ui
+                .text_edit_singleline(&mut self.power_target_guid)
+                .changed()
+            {
+                self.power_approved = false;
+            }
         });
         ui.horizontal(|ui| {
             ui.label(if ru {
@@ -1601,7 +1638,13 @@ impl WinOptApp {
             } else {
                 "Transaction database:"
             });
-            ui.text_edit_singleline(&mut self.power_database_path);
+            if ui
+                .text_edit_singleline(&mut self.power_database_path)
+                .changed()
+            {
+                self.profile_approved = false;
+                self.power_approved = false;
+            }
         });
         if ui
             .button(if ru {
@@ -1622,6 +1665,7 @@ impl WinOptApp {
             let text = self.power_transaction_id.as_deref().unwrap_or("");
             let mut editable = text.to_owned();
             if ui.text_edit_singleline(&mut editable).changed() {
+                self.power_approved = false;
                 self.power_transaction_id =
                     (!editable.trim().is_empty()).then(|| editable.trim().to_owned());
             }
@@ -1756,7 +1800,7 @@ impl WinOptApp {
                 return;
             }
         };
-        let target = self.power_target_guid.trim().to_owned();
+        let target = winopt_power::resolve_target(&self.power_target_guid).to_owned();
         let database = self.power_database_path.trim().to_owned();
         if target.is_empty() || database.is_empty() {
             self.power_error =
@@ -1770,12 +1814,27 @@ impl WinOptApp {
                 return;
             }
         };
-        let Some(original) = state.active_guid else {
+        if state.installed(&target).is_none() {
+            self.power_status = Some(state);
+            self.power_error = Some(
+                self.tr(
+                    "Выбранная схема недоступна.",
+                    "Selected plan is unavailable.",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+        let Some(original) = state.active_guid.clone() else {
             self.power_error = Some("No active power plan was reported.".to_owned());
             return;
         };
         if original.eq_ignore_ascii_case(&target) {
-            self.power_error = Some("Target plan is already active.".to_owned());
+            self.power_status = Some(state);
+            self.power_error = Some(
+                self.tr("Схема уже активна.", "Target plan is already active.")
+                    .to_owned(),
+            );
             return;
         }
         let now = match unix_ms() {
@@ -1813,9 +1872,8 @@ impl WinOptApp {
             self.power_error = Some(error.to_string());
             return;
         }
-        if !get_state()
+        if !winopt_power::active_guid()
             .ok()
-            .and_then(|v| v.active_guid)
             .is_some_and(|id| id.eq_ignore_ascii_case(&original))
         {
             if let Err(e) = storage.cancel_before_write(&transaction_id, now) {
@@ -1841,8 +1899,8 @@ impl WinOptApp {
             });
             return;
         }
-        let verified = match get_state() {
-            Ok(state) => state.active_guid,
+        let verified = match winopt_power::active_guid() {
+            Ok(guid) => Some(guid),
             Err(error) => {
                 let rollback = rollback_power_plan_gui(
                     &mut storage,
@@ -1985,7 +2043,9 @@ impl WinOptApp {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(self.tr("Профиль JSON", "Profile JSON:"));
-            ui.text_edit_singleline(&mut self.profile_path);
+            if ui.text_edit_singleline(&mut self.profile_path).changed() {
+                self.profile_approved = false;
+            }
         });
         if ui
             .button(self.tr("Посмотреть профиль", "Import profile"))
@@ -2031,7 +2091,7 @@ impl WinOptApp {
             }
         }
         ui.checkbox(
-            &mut self.power_approved,
+            &mut self.profile_approved,
             if russian_ui {
                 "Разрешаю применить профиль"
             } else {
@@ -2040,13 +2100,19 @@ impl WinOptApp {
         );
         ui.horizontal(|ui| {
             ui.label(self.tr("База для восстановления", "Profile transaction database:"));
-            ui.text_edit_singleline(&mut self.power_database_path);
+            if ui
+                .text_edit_singleline(&mut self.power_database_path)
+                .changed()
+            {
+                self.profile_approved = false;
+                self.power_approved = false;
+            }
         });
         if ui
             .button(self.tr("Применить профиль", "Apply imported profile"))
             .clicked()
         {
-            if !self.power_approved {
+            if !std::mem::take(&mut self.profile_approved) {
                 self.profile_status_text =
                     Some("Explicit profile approval is required.".to_owned());
             } else {
@@ -2054,6 +2120,7 @@ impl WinOptApp {
                     Ok(profile) => match profile.power_plan_guid {
                         Some(guid) => {
                             self.power_target_guid = guid;
+                            self.power_approved = true;
                             self.apply_power_plan_from_gui();
                             self.profile_status_text =
                                 Some(self.power_error.clone().unwrap_or_else(|| {

@@ -62,7 +62,7 @@ local unless the user exports or publishes them.
   NVML metrics where available; unsupported vendor metrics remain unavailable.
 - `crates/benchmark`: real external PresentMon capture and CSV/JSON parsing,
   measured A/A or A/B comparison contracts.
-- `crates/power`: supported powercfg discovery, apply and exact active-plan verification.
+- `crates/power`: native Windows power scheme discovery and verification with a powercfg fallback. Changes use powercfg.
 - `crates/optimizer`, `crates/profiles`: evidence-gated investigation and
   explicit executable-path matching contracts.
 - `crates/storage`, `crates/rollback`, `crates/recovery`: SQLite WAL transaction
@@ -180,3 +180,16 @@ measurement input requirements, and verified dependency versions.
 [Сравнение задержек и измерений вне игр](docs/LATENCY.ru.md)
 
 [Игровые сессии и управление фоновой нагрузкой](docs/GAME_SESSION.ru.md)
+
+## Windows Balanced
+
+Open Optimizer and refresh the plans. Select Balanced, review the target,
+approve the change and apply. Keep the transaction database and ID for
+restore. An active or missing Balanced plan requires no write. WinOpt
+identifies the standard scheme by GUID even when renamed. It does not
+recreate missing schemes or reset customized settings.
+
+Use winopt-diag --power-status to inspect installed schemes. Both
+--power-set balanced --approved --database <file> and the experiment
+option --candidate-power-plan balanced accept the alias. Automatic
+comparisons skip the active scheme and try Balanced first when available.
