@@ -59,6 +59,10 @@ mod native {
     pub(super) fn active() -> Option<String> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: Windows returns a LocalAlloc-owned GUID on success.
+        #[expect(
+            unsafe_code,
+            reason = "read and free the Windows-owned power scheme GUID"
+        )]
         unsafe {
             PowerGetActiveScheme(None, &mut ptr).ok().ok()?;
             let guid = ptr.as_ref().copied()?;
@@ -73,6 +77,7 @@ mod native {
             let mut guid = GUID::default();
             let mut size = size_of::<GUID>() as u32;
             // SAFETY: both output buffers are aligned, with capacity supplied in bytes.
+            #[expect(unsafe_code, reason = "enumerate Windows power scheme GUIDs")]
             let status = unsafe {
                 PowerEnumerate(
                     None,
@@ -93,6 +98,10 @@ mod native {
             let mut name = [0u16; 512];
             let mut bytes = size_of_val(&name) as u32;
             // SAFETY: the UTF-16 buffer and scheme GUID live through the synchronous call.
+            #[expect(
+                unsafe_code,
+                reason = "read the Windows power scheme name into a bounded buffer"
+            )]
             unsafe {
                 PowerReadFriendlyName(
                     None,
