@@ -248,18 +248,12 @@ pub fn assess_gpu_bottleneck(frames: &[PresentMonFrameMetrics]) -> GpuBottleneck
     const GPU_BOUND_RATIO: f64 = 0.90;
     const CPU_OR_SUBMISSION_RATIO: f64 = 0.70;
 
-    // Never mix active engine time with total GPU time within one assessment.
-    let has_busy = frames
-        .iter()
-        .any(|m| m.gpu_busy_ms.is_some() || m.gpu_wait_ms.is_some());
+    // GPUTime includes idle time on newer recorders. Only the active
+    // duration can establish the fraction spent executing GPU work.
     let mut ratios: Vec<f64> = frames
         .iter()
         .filter_map(|sample| {
-            let gpu = if has_busy {
-                sample.gpu_busy_ms
-            } else {
-                sample.gpu_time_ms
-            }?;
+            let gpu = sample.gpu_busy_ms?;
             let frame = sample.frame.frame_time_ms;
             (gpu.is_finite() && gpu >= 0.0 && frame.is_finite() && frame > 0.0)
                 .then_some(gpu / frame)
@@ -359,7 +353,6 @@ const INTERVALS: &[&str] = &[
     "FrameTime",
     "frame_time_ms",
     "MsBetweenAppStart",
-    "MsBetweenDisplayChange",
 ];
 fn missing(text: &str) -> bool {
     let v = text.trim();
@@ -380,7 +373,7 @@ fn parse_csv(
     let headers = reader.headers()?.clone();
     let pid_index = find_header(&headers, &["ProcessID", "ProcessId", "PID"]);
     let chain_index = find_header(&headers, &["SwapChainAddress", "SwapChain"]);
-    let mut signature = series.map(|_| series::Signature::new(&headers));
+    let mut signature = trial.map(|_| series::Signature::new(&headers));
     let mut observed_pid = trial.flatten();
     let mut chain: Option<String> = None;
     let mut previous: Option<f64> = None;
@@ -390,11 +383,6 @@ fn parse_csv(
         .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
     let frame_time_index = find_header(&headers, INTERVALS)
         .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
-    if trial.is_some() && headers[frame_time_index].eq_ignore_ascii_case("MsBetweenDisplayChange") {
-        return Err(BenchmarkError::InvalidFrame(
-            "display intervals alone cannot establish application FPS".into(),
-        ));
-    }
     let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
     let optional_index = |aliases: &[&str]| find_header(&headers, aliases);
     let gpu_busy_ms = optional_index(&["MsGPUBusy", "GPUBusy", "MsGPUActive"]);
@@ -520,6 +508,11 @@ fn parse_csv(
             Ok(metrics)
         })
         .collect::<Result<Vec<_>, BenchmarkError>>()?;
+    if trial.is_some()
+        && (displayed_index.is_some() || latency.is_some() || between_display_change_ms.is_some())
+    {
+        series::check_display_continuity(&metrics)?;
+    }
     if let (Some(series), Some(signature)) = (series, signature) {
         series.bind(
             &headers,
@@ -578,12 +571,13 @@ pub fn parse_presentmon_metrics_json(
                 .find_map(|&(name, divisor)| find_json_value(object, &[name]).map(|v| (v, divisor)))
                 .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
             let dropped = find_json_value(object, &["Dropped", "dropped"])
+                .filter(|value| !value.is_null() && !value.as_str().is_some_and(missing))
                 .map(parse_bool_value)
                 .transpose()?
                 .unwrap_or_else(|| {
                     find_json_value(object, &["DisplayedTime"])
                         .and_then(|v| v.as_str())
-                        .is_some_and(|v| v.eq_ignore_ascii_case("NA"))
+                        .is_some_and(|v| !v.trim().is_empty() && missing(v))
                 });
             let metrics = PresentMonFrameMetrics {
                 frame: FrameRecord {
@@ -967,7 +961,7 @@ mod tests {
             cpu_to_display_ms: None,
             click_ms: None,
             input_ms: None,
-            gpu_busy_ms: None,
+            gpu_busy_ms: Some(9.5),
             gpu_wait_ms: None,
             gpu_latency_ms: None,
             cpu_busy_ms: None,
@@ -999,7 +993,7 @@ mod tests {
                     cpu_to_display_ms: None,
                     click_ms: None,
                     input_ms: None,
-                    gpu_busy_ms: None,
+                    gpu_busy_ms: Some(gpu_time_ms),
                     gpu_wait_ms: None,
                     gpu_latency_ms: None,
                     cpu_busy_ms: None,

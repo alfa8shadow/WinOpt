@@ -3,7 +3,13 @@ use super::{BenchmarkError, PresentMonFrameMetrics, find_header, parse_csv};
 use csv::StringRecord;
 use std::{cell::OnceCell, io::Read};
 
-const FIELDS: [&str; 4] = ["PresentMode", "SyncInterval", "Runtime", "AllowsTearing"];
+const FIELDS: [&str; 5] = [
+    "PresentMode",
+    "SyncInterval",
+    "Runtime",
+    "AllowsTearing",
+    "FrameType",
+];
 
 #[derive(Default)]
 pub struct TrialSeries(OnceCell<Stream>);
@@ -47,6 +53,11 @@ impl Signature {
                 .map(str::trim)
                 .filter(|s| !super::missing(s))
                 .ok_or_else(|| mismatch(key))?;
+            if *key == "FrameType" && !text.eq_ignore_ascii_case("Application") {
+                return Err(BenchmarkError::InvalidFrame(
+                    "cannot compare generated or unknown frame types as application frames".into(),
+                ));
+            }
             if !value
                 .get_or_insert_with(|| text.to_owned())
                 .eq_ignore_ascii_case(text)
@@ -57,6 +68,37 @@ impl Signature {
         self.seen = true;
         Ok(())
     }
+}
+
+/// Flag sustained loss of display evidence while presents continue. A single
+/// long frame or a missing optional observation is never a scene classifier.
+pub(super) fn check_display_continuity(
+    metrics: &[PresentMonFrameMetrics],
+) -> Result<(), BenchmarkError> {
+    let mut missing_since = None;
+    let mut previous = None;
+    for m in metrics {
+        let now = m.frame.timestamp_seconds;
+        let observed = !m.frame.dropped
+            && [
+                m.until_displayed_ms,
+                m.cpu_to_display_ms,
+                m.between_display_change_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|v| v > 0.);
+        if observed || previous.is_some_and(|last| now - last > 0.25) {
+            missing_since = None;
+        }
+        if !observed && now - *missing_since.get_or_insert(now) >= 1. {
+            return Err(BenchmarkError::InvalidFrame(
+                "presents continued for at least one second without display timing. Check display tracking and repeat the same scene".into(),
+            ));
+        }
+        previous = Some(now);
+    }
+    Ok(())
 }
 
 impl TrialSeries {

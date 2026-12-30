@@ -219,12 +219,12 @@ impl WinOptApp {
                 });
             } else if self.sweep.mode == Run::Quick {
                 ui.label(if ru {
-                    "Идёт запись игры и нагрузки, 30 секунд."
+                    "Перейдите в игру за 15 с и оставьте её активной на 30 с записи."
                 } else {
-                    "Recording game and system load for 30 seconds."
+                    "Switch to the game within 15 s and keep it active for the 30 s capture."
                 });
             } else {
-                ui.label(if ru{"Идёт сравнение. Сохраняйте одинаковую нагрузку. Дождитесь окончания отката при отмене."}else{"Comparing plans. Keep the workload repeatable. Wait for rollback after cancellation."});
+                ui.label(if ru{"Перейдите в игру за 15 с. Повторяйте одну сцену, не переключая окна. Дождитесь окончания отката при отмене."}else{"Switch to the game within 15 s. Repeat the same scene without switching windows. Wait for rollback after cancellation."});
             }
             if ui
                 .add_enabled(
@@ -671,6 +671,13 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     }
     if let Some(path) = r["capture"].as_str() {
         ui.small(path);
+    }
+    if r["foreground"]["consistent"] == false {
+        ui.label(if ru {
+            "Игра потеряла фокус или активное окно неизвестно. Для сопоставления нагрузки с кадрами повторите запись без переключения окон."
+        } else {
+            "Game focus was lost or unavailable. Repeat without switching windows to correlate load with frames."
+        });
     }
     let Some(spikes) = r["spikes"].as_array().filter(|v| !v.is_empty()) else {
         return;

@@ -161,7 +161,7 @@ pub fn run(args: &[String]) -> Result<()> {
     })?;
     let mut session = Session::default();
     let mut transaction = None;
-    let mut lock: Option<(File, File)> = None;
+    let mut lock = None;
     let db = opts.database.as_deref().unwrap_or_default();
     let result = (|| -> Result<()> {
         loop {

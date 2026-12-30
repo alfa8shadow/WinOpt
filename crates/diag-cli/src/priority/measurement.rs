@@ -82,6 +82,8 @@ pub(super) fn run(
     fs::create_dir(&dir)?;
     let before = dir.join("normal.csv");
     let during = dir.join("below-normal.csv");
+    crate::focus::await_game(game.pid)?;
+    verify()?;
     record(exe, &before, game, || false)?;
     let series = winopt_benchmark::TrialSeries::default();
     let a = read(&before, game.pid, &series).context("baseline rejected before priority change")?;

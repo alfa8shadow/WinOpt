@@ -25,7 +25,7 @@ pub(super) fn record(
     ensure!(!cancelled() && !ended(), "trial stopped before recording");
     game.verify()?;
     let mut capture = PresentMonCapture::timed_pid(exe, path, game.pid, SECONDS)?;
-    capture.wait_until(|| cancelled() || ended())?;
+    crate::focus::watch(&mut capture, game.pid, || cancelled() || ended())?;
     ensure!(!cancelled(), "recording stopped");
     game.verify()?;
     Ok(())

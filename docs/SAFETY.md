@@ -26,3 +26,17 @@ WinOpt must be reversible by default.
 - Candidates are investigation hypotheses, not recommendations to apply
   settings. A/B estimates use only supplied measured blocks and are not
   generated benchmark results.
+
+## Settings writer coordination
+
+On Windows, cooperating GUI and CLI writers acquire the same named auto-reset
+event in the global namespace before opening the per-user file lock. The
+first successful zero-time wait consumes the only signal. Other writers
+fail immediately. An access error also prevents a write. Windows removes
+the reservation once all handles close, including after process termination.
+The guard spans verification and any compensation. A crash can still leave
+a change pending in the journal. Closing the handle does not restore settings.
+
+Older builds share only the per-user lock. External utilities do not
+participate. Always check the current setting before a write or restore.
+The reservation cannot order historical transactions in separate databases.

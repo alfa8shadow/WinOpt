@@ -162,9 +162,9 @@ impl Picker {
         };
         if self.measured && apply && !cancel {
             return if ru {
-                "Два замера по 30 с. Дождитесь проверки отката."
+                "Перейдите в игру за 15 с. Два замера по 30 с без переключения окон. Дождитесь проверки отката."
             } else {
-                "Two 30 s captures. Wait for restore verification."
+                "Switch to the game within 15 s. Keep it active for two 30 s captures. Wait for restore verification."
             }
             .into();
         }

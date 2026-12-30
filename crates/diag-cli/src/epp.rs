@@ -146,6 +146,7 @@ impl<'a> Measurement<'a> {
         std::fs::create_dir(&dir)?;
         let before = dir.join("original.csv");
         let during = dir.join("trial.csv");
+        crate::focus::await_game(game.pid)?;
         capture(exe, &before, game, original)?;
         let series = winopt_benchmark::TrialSeries::default();
         let baseline = pair::read(&before, game.pid, &series)?;

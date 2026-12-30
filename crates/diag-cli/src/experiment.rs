@@ -189,6 +189,8 @@ pub(super) fn run_report(
         None => pinned.insert(GameProcess::resolve(process_name.as_deref(), process_id)?),
     };
     target.check_selection(args)?;
+    crate::focus::await_game(target.pid)?;
+    target.verify()?;
     let process_id = Some(target.pid);
     fs::create_dir_all(&capture_dir)
         .with_context(|| format!("failed to create {}", capture_dir.display()))?;
@@ -990,7 +992,7 @@ fn capture_sample(
         context.target.pid,
         context.capture_seconds,
     )?;
-    capture.wait_until(super::cancelled)?;
+    let focus = crate::focus::watch(&mut capture, context.target.pid, super::cancelled)?;
     let end = unix_ms()?;
     if context.require_ac && super::detect_ac_power_status() != Some(true) {
         bail!("AC power unavailable after capture");
@@ -1060,7 +1062,7 @@ fn capture_sample(
         summary: Some(serde_json::to_value(&summary)?),
         validity: json!({
             "valid":true,
-            "source":"PresentMon CSV","timings":timings,
+            "source":"PresentMon CSV","timings":timings,"foreground":focus.report(),
             "phase":phase,
             "repetition":index,
             "frame_count":summary.frame_count,

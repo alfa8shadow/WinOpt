@@ -4,6 +4,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Reserve the Windows settings writer across login sessions while retaining the per-user file lock for older copies.
+- [x] Reject interrupted foreground trials, known generated frames and continuous loss of display timing during game comparisons.
 - [x] CPU and RAM sampling, GPU telemetry where supported, network interface rates and per-volume counters.
 - [x] On-demand Windows counters, per-process GPU memory, process activity windows and single-target network measurements.
 - [x] CSV/JSON timing summaries, long-frame episodes, GPU timing assessment, display percentiles and paired experiments.
@@ -39,7 +41,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Next milestones in priority order
 
-1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Check conflicts across databases and recovery after forced shutdown.
+1. **Recovery and correctness.** Validate the machine reservation with separate Windows accounts, integrity levels and sessions. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Check conflicts across databases and recovery after forced shutdown.
 2. **Capture validity.** Test simultaneous Intel and FrameView sessions on Windows, including cleanup after interruption. Check scene changes and calibrate clock drift limits with real captures. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Validate quick-check timing on a live game and improve clock alignment. Identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Validate priority trials on an isolated Windows machine, measure helper overhead and verify GUI cancellation with a controlled workload. Validate measured priority comparisons under repeatable load on an isolated machine. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.

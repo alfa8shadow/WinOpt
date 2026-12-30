@@ -100,3 +100,74 @@ fn comparisons_fail_closed_for_ambiguous_clocks_or_changed_runtime() {
         assert!(series.parse(invalid.as_bytes(), 42).is_err());
     }
 }
+
+#[test]
+fn keep_raw_frames_but_reject_generated_and_mixed_trials() {
+    let header = "ProcessID,TimeInMs,MsBetweenPresents,FrameType,PresentMode\n";
+    for row in [
+        "42,20,10,Intel XeSS-FG,Flip",
+        "42,20,10,Application,Copy",
+        "42,20,10,AMD AFMF,Flip",
+    ] {
+        let csv = format!("{header}42,10,10,Application,Flip\n{row}\n");
+        assert_eq!(
+            parse_presentmon_metrics_csv(csv.as_bytes()).unwrap().len(),
+            2
+        );
+        assert!(parse_trial(csv.as_bytes(), Some(42)).is_err());
+    }
+}
+
+#[test]
+fn display_intervals_cannot_supply_application_fps() {
+    let csv = b"TimeInMs,MsBetweenDisplayChange\n100,16\n";
+    let json = br#"[{"TimeInMs":100,"MsBetweenDisplayChange":16}]"#;
+    assert!(parse_presentmon_metrics_csv(&csv[..]).is_err());
+    assert!(parse_presentmon_metrics_json(&json[..]).is_err());
+    let json = br#"[{"TimeInMs":100,"MsBetweenPresents":5,"Dropped":"NA","DisplayedTime":"N/A"}]"#;
+    assert!(
+        parse_presentmon_metrics_json(&json[..]).unwrap()[0]
+            .frame
+            .dropped
+    );
+}
+
+#[test]
+fn distinguish_continued_presents_without_display_data_from_a_real_stall() {
+    let mut csv =
+        "ProcessID,TimeInMs,MsBetweenPresents,MsUntilDisplayed\n42,0,10,5\n42,1500,1500,NA\n"
+            .to_string();
+    for index in 1..100 {
+        csv.push_str(&format!("42,{},10,NA\n", 1500 + index * 10));
+    }
+    let series = TrialSeries::default();
+    let rows = series.parse(csv.as_bytes(), 42).unwrap();
+    assert_eq!(rows[1].frame.frame_time_ms, 1500.);
+    csv.push_str("42,2500,10,NA\n42,2510,10,4\n");
+    assert!(series.parse(csv.as_bytes(), 42).is_err());
+    assert_eq!(
+        parse_presentmon_metrics_csv(csv.as_bytes()).unwrap().len(),
+        103
+    );
+    assert!(
+        series
+            .parse(csv.replace("42,2000,10,NA", "42,2000,10,5").as_bytes(), 42)
+            .is_ok()
+    );
+}
+
+#[test]
+fn gpu_total_with_missing_busy_time_does_not_imply_saturation() {
+    let csv = format!(
+        "TimeInMs,MsBetweenPresents,MsGPUTime,MsGPUBusy,MsGPUWait\n{}",
+        "100,5,5,NA,NA\n".repeat(150)
+    );
+    let rows = parse_presentmon_metrics_csv(csv.as_bytes()).unwrap();
+    let report = TimingReport::from_metrics(&rows);
+    assert_eq!(report.gpu.unwrap().count, 150);
+    assert_eq!(
+        report.gpu_assessment.classification,
+        GpuBottleneck::InsufficientData
+    );
+    assert_eq!(report.gpu_assessment.usable_samples, 0);
+}

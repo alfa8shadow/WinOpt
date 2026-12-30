@@ -79,7 +79,7 @@ impl Panel {
         match (&self.pending, ru, stopping) {
             (_, true, true) => "Отмена. Дождитесь проверки восстановления.".into(),
             (_, false, true) => "Stopping. Wait for recovery verification.".into(),
-            (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Сравнение EPP · два замера по 30 с. Повторите одну сцену. После записи дождитесь отката."}else{"EPP comparison · two 30 s captures. Repeat the same scene and wait for rollback."}.into(),
+            (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Перейдите в игру за 15 с. Повторите одну сцену без переключения окон, два замера по 30 с. После записи дождитесь отката."}else{"Switch to the game within 15 s. Repeat the same scene for two 30 s captures and wait for rollback."}.into(),
             (Some((r, Some(old))), true, _) => format!(
                 "Проба CPU · EPP {old} → {} · до {} с с последующим откатом",
                 r.target, r.seconds

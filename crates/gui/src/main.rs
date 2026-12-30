@@ -1033,8 +1033,8 @@ impl WinOptApp {
         use winopt_benchmark::GpuBottleneck::*;
         let (r, e) = match t.gpu_assessment.classification {
             LikelyGpuBound => (
-                "Время GPU близко к длительности кадра. Сравните ту же сцену с меньшим качеством теней.",
-                "GPU time approaches the frame interval. Compare the same scene with reduced shadows.",
+                "Активное время GPU близко к длительности кадра. Сравните ту же сцену с меньшим качеством теней.",
+                "GPU busy time approaches the frame interval. Compare the same scene with reduced shadows.",
             ),
             LikelyCpuOrSubmissionBound => (
                 "Проверьте ограничитель FPS, загрузку отдельных ядер и фоновые задачи.",
@@ -1045,8 +1045,8 @@ impl WinOptApp {
                 "GPU evidence is mixed.",
             ),
             InsufficientData => (
-                "Недостаточно данных о времени GPU.",
-                "Insufficient GPU timing data.",
+                "Недостаточно данных об активном времени GPU.",
+                "Insufficient GPU busy time samples.",
             ),
         };
         ui.label(if ru { r } else { e });

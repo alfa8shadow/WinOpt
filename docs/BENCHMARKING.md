@@ -81,11 +81,31 @@ from displayed frames. Missing observations stay missing. A sparse click
 distribution cannot establish physical input lag. An absent display timing
 alone cannot confirm that a frame was dropped.
 
-GPU total time includes wait. When active GPU time is exported, the diagnostic
-compares that time with frame intervals. CPU and GPU busy, wait, GPU start
+GPU total time includes wait. The GPU diagnostic requires measured busy
+time and compares it with frame intervals. Total time alone cannot establish
+GPU saturation. CPU and GPU busy, wait, GPU start
 latency, display intervals and signed render completion offsets have separate
 distributions. Compare trials with a consistent runtime, presentation mode,
 clock and swap chain in the same repeatable scene.
 
 See the [2.6.1 console guide](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md)
 and [CSV writer](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp).
+
+
+## Foreground and display continuity
+
+Switch back to the game within 15 seconds when starting a quick check or
+a comparison. During recording, WinOpt samples the visible foreground
+window's owner about twice a second. A different PID, minimized window or
+unavailable observation invalidates a comparison. The quick check withholds
+frame-to-load attribution if foreground evidence is incomplete. Standalone
+CSV import and direct recording do not require a live foreground window.
+
+Trials require a consistent presentation stream and application frames when
+`FrameType` is available. If display timing columns exist, at least one
+second of continued presents without any evidence of display invalidates
+the trial. Gaps over 250 ms restart that check so a single long frame cannot
+trigger it. These are conservative screening thresholds pending calibration.
+A missing observation alone does not establish a dropped frame. The raw CSV
+is retained, including genuine stalls. These checks cannot identify arbitrary
+scene changes, menus or brief focus switches between observations.
