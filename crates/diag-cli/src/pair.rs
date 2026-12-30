@@ -3,7 +3,7 @@ use crate::{cancelled, target::GameProcess};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, path::Path};
-use winopt_benchmark::{CaptureCoverage, FpsRecord, PresentMonCapture, TimingReport, parse_trial};
+use winopt_benchmark::{CaptureCoverage, FpsRecord, PresentMonCapture, TimingReport, TrialSeries};
 
 const SECONDS: u32 = 30;
 
@@ -43,8 +43,8 @@ pub(super) struct Sample {
     coverage: CaptureCoverage,
 }
 
-pub(super) fn read(path: &Path, pid: u32) -> Result<Sample> {
-    let metrics = parse_trial(File::open(path)?, Some(pid))?;
+pub(super) fn read(path: &Path, pid: u32, series: &TrialSeries) -> Result<Sample> {
+    let metrics = series.parse(File::open(path)?, pid)?;
     ensure!(metrics.len() >= 1000, "need 1000 frames per capture");
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
     let coverage = CaptureCoverage::assess(&frames, SECONDS)?;

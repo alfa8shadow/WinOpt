@@ -884,6 +884,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
     let mut results = Vec::with_capacity(selected_candidates.len());
     let mut scores = Vec::new();
 
+    let series = winopt_benchmark::TrialSeries::default();
     let measure = |guid: &str,
                    pinned: &mut Option<target::GameProcess>|
      -> Result<(Option<AutomaticCandidateScore>, serde_json::Value)> {
@@ -936,7 +937,12 @@ fn automatic_run(args: &[String]) -> Result<()> {
             }
         }
 
-        match experiment::run_report(&experiment_args, pinned, experiment::TrialMode::Temporary) {
+        match experiment::run_report(
+            &experiment_args,
+            pinned,
+            experiment::TrialMode::Temporary,
+            &series,
+        ) {
             Ok(report) => {
                 let decision = report
                     .get("decision")

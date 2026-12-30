@@ -114,6 +114,7 @@ struct Measurement<'a> {
     before: PathBuf,
     during: PathBuf,
     baseline: pair::Sample,
+    series: winopt_benchmark::TrialSeries,
 }
 
 fn capture(exe: &Path, path: &Path, game: &GameProcess, expected: u8) -> Result<()> {
@@ -146,17 +147,19 @@ impl<'a> Measurement<'a> {
         let before = dir.join("original.csv");
         let during = dir.join("trial.csv");
         capture(exe, &before, game, original)?;
-        let baseline = pair::read(&before, game.pid)?;
+        let series = winopt_benchmark::TrialSeries::default();
+        let baseline = pair::read(&before, game.pid, &series)?;
         Ok(Self {
             exe,
             game,
             before,
             during,
             baseline,
+            series,
         })
     }
     fn finish(self) -> Result<serde_json::Value> {
-        let candidate = pair::read(&self.during, self.game.pid)?;
+        let candidate = pair::read(&self.during, self.game.pid, &self.series)?;
         Ok(pair::comparison(
             &self.before,
             self.baseline,

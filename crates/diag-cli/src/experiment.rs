@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use winopt_benchmark::{FpsRecord, PresentMonCapture, diagnose_presentmon_elevation, parse_trial};
+use winopt_benchmark::{FpsRecord, PresentMonCapture, TrialSeries, diagnose_presentmon_elevation};
 use winopt_optimizer::{
     ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
     evaluate_with_fps_budget,
@@ -25,6 +25,7 @@ const BOOTSTRAP_RESAMPLES: usize = 5_000;
 const POWER_SETTING_ID: &str = "power.active_scheme";
 
 struct CaptureContext<'a> {
+    series: &'a TrialSeries,
     presentmon: &'a Path,
     capture_dir: &'a Path,
     target: &'a GameProcess,
@@ -49,7 +50,12 @@ struct PairedSampleContext<'a> {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let report = run_report(args, &mut None, TrialMode::Standalone)?;
+    let report = run_report(
+        args,
+        &mut None,
+        TrialMode::Standalone,
+        &TrialSeries::default(),
+    )?;
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -64,6 +70,7 @@ pub(super) fn run_report(
     args: &[String],
     pinned: &mut Option<GameProcess>,
     mode: TrialMode,
+    series: &TrialSeries,
 ) -> Result<Value> {
     require_approval(args)?;
     let budget = if args.iter().any(|a| a == "--max-fps-loss") {
@@ -239,6 +246,7 @@ pub(super) fn run_report(
 
     let mut sessions = Vec::with_capacity(repetitions * 3 + aa_repetitions);
     let capture_context = CaptureContext {
+        series,
         require_ac: args.iter().any(|s| s == "--require-ac"),
         presentmon: &presentmon,
         capture_dir: &capture_dir,
@@ -1009,7 +1017,9 @@ fn capture_sample(
         bail!("AC power unavailable after capture");
     }
     context.target.verify()?;
-    let metrics = parse_trial(fs::File::open(&output)?, Some(context.target.pid))
+    let metrics = context
+        .series
+        .parse(fs::File::open(&output)?, context.target.pid)
         .context("failed to parse measured PresentMon CSV")?;
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
     if frames.len() < 1000 {

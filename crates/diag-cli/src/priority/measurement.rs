@@ -83,7 +83,8 @@ pub(super) fn run(
     let before = dir.join("normal.csv");
     let during = dir.join("below-normal.csv");
     record(exe, &before, game, || false)?;
-    let a = read(&before, game.pid).context("baseline rejected before priority change")?;
+    let series = winopt_benchmark::TrialSeries::default();
+    let a = read(&before, game.pid, &series).context("baseline rejected before priority change")?;
     verify()?;
 
     let mut child = cmd
@@ -111,7 +112,8 @@ pub(super) fn run(
     check_end(&end)?;
     result.context("capture stopped; original priority verified")?;
     verify()?;
-    let b = read(&during, game.pid).context("second capture rejected after verified restore")?;
+    let b = read(&during, game.pid, &series)
+        .context("second capture rejected after verified restore")?;
     let mut report = comparison(&before, a, &during, b);
     let obj = report.as_object_mut().context("missing comparison")?;
     for (from, to) in [("before", "normal"), ("during", "below_normal")] {

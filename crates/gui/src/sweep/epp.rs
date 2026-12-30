@@ -126,6 +126,19 @@ impl Panel {
                         format!("Restored EPP {old}. {message}")
                     };
                 }
+                if reason == "capture_failed"
+                    && let Some(detail) = end["capture_error"].as_str()
+                {
+                    return if ru {
+                        format!(
+                            "Восстановлен EPP {old}. Замеры несопоставимы. Повторите в одной сцене без смены режима экрана.\n{detail}"
+                        )
+                    } else {
+                        format!(
+                            "Restored EPP {old}. Cannot compare captures. Repeat in the same scene without switching display modes.\n{detail}"
+                        )
+                    };
+                }
                 let label = match (ru, reason) {
                     (true, "capture_failed" | "completed") if request.recorder.is_some() => {
                         "Нет пригодной пары замеров"

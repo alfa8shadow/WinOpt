@@ -416,23 +416,27 @@ impl PresentMonFrameMetrics {
 pub fn parse_presentmon_metrics_csv(
     reader: impl Read,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, None)
+    parse_csv(reader, None, None)
 }
 /// Experiments require an identifiable single stream over the full capture.
 pub fn parse_trial(
     reader: impl Read,
     pid: Option<u32>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, Some(pid))
+    parse_csv(reader, Some(pid), None)
 }
+mod series;
+pub use series::TrialSeries;
 fn parse_csv(
     reader: impl Read,
     trial: Option<Option<u32>>,
+    series: Option<&TrialSeries>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
     let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers = reader.headers()?.clone();
     let pid_index = find_header(&headers, &["ProcessID", "ProcessId", "PID"]);
     let chain_index = find_header(&headers, &["SwapChainAddress", "SwapChain"]);
+    let mut signature = series.map(|_| series::Signature::new(&headers));
     let mut observed_pid = trial.flatten();
     let mut chain: Option<String> = None;
     let mut previous: Option<f64> = None;
@@ -474,7 +478,7 @@ fn parse_csv(
     let input = optional_index(&["AllInputToPhotonLatency"]);
     let displayed_index = optional_index(&["MsUntilDisplayed", "until_displayed_ms"]);
 
-    reader
+    let metrics = reader
         .records()
         .map(|row| {
             let row = row?;
@@ -548,6 +552,9 @@ fn parse_csv(
                         return Err(BenchmarkError::InvalidFrame("ambiguous swap chain".into()));
                     }
                 }
+                if let Some(signature) = &mut signature {
+                    signature.observe(&row)?;
+                }
                 let ts = metrics.frame.timestamp_seconds;
                 if previous.is_some_and(|t| t >= ts) {
                     return Err(BenchmarkError::InvalidFrame(
@@ -558,7 +565,18 @@ fn parse_csv(
             }
             Ok(metrics)
         })
-        .collect()
+        .collect::<Result<Vec<_>, BenchmarkError>>()?;
+    if let (Some(series), Some(signature)) = (series, signature) {
+        series.bind(
+            &headers,
+            timestamp_index,
+            frame_time_index,
+            signature,
+            chain,
+            observed_pid,
+        )?;
+    }
+    Ok(metrics)
 }
 
 /// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
