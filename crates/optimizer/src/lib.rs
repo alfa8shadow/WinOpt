@@ -845,6 +845,25 @@ pub struct PairedStatisticalExperimentDecision {
     pub paired_blocks: usize,
 }
 
+/// Original-first flags for the four balanced pairs following the seven
+/// baseline and A/A captures. Invert all four for independent confirmation.
+pub fn epp_pair_order(confirmation: bool) -> [bool; 4] {
+    [true, false, false, true].map(|original_first| original_first != confirmation)
+}
+
+impl PairedStatisticalExperimentDecision {
+    pub fn confirms(&self, b: &Self) -> bool {
+        let measured = |guard| matches!(guard, InputGuard::Measured { .. });
+        self.decision == ExperimentDecision::Keep
+            && b.decision == ExperimentDecision::Keep
+            && self.supported_gains.overlaps(b.supported_gains)
+            && self.display_from_cpu == b.display_from_cpu
+            && self.display_p95_delta.is_some() == b.display_p95_delta.is_some()
+            && measured(self.input_guard) == measured(b.input_guard)
+            && measured(self.click_guard) == measured(b.click_guard)
+    }
+}
+
 const MAX_ACCEPTABLE_AA_P95_NOISE_PERCENT: f64 = 3.0;
 const MAX_ACCEPTABLE_AA_VARIANCE_NOISE_PERCENT: f64 = 10.0;
 

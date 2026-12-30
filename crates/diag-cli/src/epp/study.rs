@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{fs, io::Write, path::Path, time::Duration};
 use winopt_benchmark::TrialSeries;
 use winopt_optimizer::{
-    ControlNoise, ExperimentDecision, InputGuard, PairedCaptureOrder, PairedRepetitionResult,
+    ControlNoise, ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult,
     PairedStatisticalExperimentDecision as Analysis, RepetitionResult, evaluate_with_fps_budget,
 };
 
@@ -30,8 +30,8 @@ fn pass(
     );
     let mut pairs = Vec::new();
     // Equal A/B and B/A counts. Reverse the order in the confirmation pass.
-    for original_first in [true, false, false, true] {
-        let (original, candidate, capture_order) = if original_first != repeat {
+    for original_first in winopt_optimizer::epp_pair_order(repeat) {
+        let (original, candidate, capture_order) = if original_first {
             (
                 measure(false)?,
                 measure(true)?,
@@ -54,17 +54,6 @@ fn pass(
     Ok(evaluate_with_fps_budget(
         &baseline, &aa, &pairs, RESAMPLES, seed, budget,
     )?)
-}
-
-fn confirms(a: &Analysis, b: &Analysis) -> bool {
-    let measured = |guard| matches!(guard, InputGuard::Measured { .. });
-    a.decision == ExperimentDecision::Keep
-        && b.decision == ExperimentDecision::Keep
-        && a.supported_gains.overlaps(b.supported_gains)
-        && a.display_from_cpu == b.display_from_cpu
-        && a.display_p95_delta.is_some() == b.display_p95_delta.is_some()
-        && measured(a.input_guard) == measured(b.input_guard)
-        && measured(a.click_guard) == measured(b.click_guard)
 }
 
 fn evaluate(
@@ -165,11 +154,11 @@ pub(super) fn run(
         ready() && epp::read()? == original,
         "Final AC EPP or game state changed"
     );
-    let confirmed = confirmation.as_ref().is_some_and(|b| confirms(&first, b));
+    let confirmed = confirmation.as_ref().is_some_and(|b| first.confirms(b));
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "study":id,"original_ac":original,"proposed_ac":proposed,"verified_final_ac":original,
+            "study":id,"until_exit":[game.pid,game.started,game.name],"original_ac":original,"proposed_ac":proposed,"verified_final_ac":original,
             "max_fps_loss_percent":budget,"bootstrap_resamples":RESAMPLES,"seed":seed,
             "first":first,"confirmation":confirmation,"confirmed_gain":confirmed,
             "setting_retained":false,"captures":records
@@ -237,7 +226,7 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(confirms(&first, &second.unwrap()));
+        assert!(first.confirms(&second.unwrap()));
         assert_eq!(order.len(), MAX_CAPTURES);
         for pass in order.as_chunks::<15>().0 {
             assert!(pass[..7].iter().all(|b| !*b));
@@ -302,9 +291,9 @@ mod tests {
         .unwrap();
         let b = b.unwrap();
         assert_eq!(b.decision, ExperimentDecision::Keep);
-        assert!(!confirms(&a, &b));
+        assert!(!a.confirms(&b));
         let mut changed = a.clone();
         changed.display_from_cpu = true;
-        assert!(!confirms(&a, &changed));
+        assert!(!a.confirms(&changed));
     }
 }

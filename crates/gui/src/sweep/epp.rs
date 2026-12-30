@@ -1,8 +1,10 @@
+mod study;
 use super::{Output, ProcessRow, Sweep, egui, runner};
 use serde_json::Value;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Request {
+    study_budget: Option<u8>,
     target: u8,
     seconds: u64,
     database: String,
@@ -10,11 +12,41 @@ struct Request {
     process: Option<(u32, u64, String)>,
 }
 
+impl Request {
+    fn configure(&self, cmd: &mut std::process::Command, expected: Option<u8>) {
+        cmd.arg("--cpu-epp-trial").arg(self.target.to_string());
+        if let Some(budget) = self.study_budget {
+            cmd.args(["--study", "--max-fps-loss"])
+                .arg(budget.to_string());
+        } else {
+            cmd.arg("--seconds").arg(self.seconds.to_string());
+        }
+        if let Some((pid, start, name)) = &self.process {
+            cmd.arg("--until-exit")
+                .arg(pid.to_string())
+                .arg(start.to_string())
+                .arg(name);
+        }
+        if let Some(path) = &self.recorder {
+            cmd.arg("--measure-presentmon").arg(path);
+        }
+        if let Some(old) = expected {
+            cmd.arg("--expected-ac")
+                .arg(old.to_string())
+                .arg("--approved")
+                .arg("--database")
+                .arg(&self.database);
+        }
+    }
+}
+
 pub(super) struct Panel {
     target: u8,
     seconds: u64,
     until_exit: bool,
     measured: bool,
+    study: bool,
+    budget: u8,
     reviewed: Option<(Request, u8)>,
     pending: Option<(Request, Option<u8>)>,
 }
@@ -26,6 +58,8 @@ impl Default for Panel {
             seconds: 60,
             until_exit: false,
             measured: false,
+            study: false,
+            budget: 1,
             reviewed: None,
             pending: None,
         }
@@ -35,12 +69,29 @@ impl Default for Panel {
 fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     let old = data["original_ac"].as_u64()?;
+    let mode_matches = match request.study_budget {
+        Some(budget) => {
+            request.process.is_some()
+                && request.recorder.is_some()
+                && data["study"] == true
+                && data["max_fps_loss_percent"].as_f64() == Some(f64::from(budget))
+                && data["max_captures"] == 30
+                && data["max_temporary_changes"] == 8
+                && data["seconds_per_capture"] == 30
+                && data["settle_seconds"] == 5
+                && data["keep_setting"] == false
+        }
+        None => {
+            data.get("study").is_none()
+                && data["measured"] == request.recorder.is_some()
+                && data["seconds"] == request.seconds
+        }
+    };
     (data["preview"] == true
-        && data["measured"] == request.recorder.is_some()
+        && mode_matches
         && data["until_exit"] == serde_json::json!(request.process)
         && data["balanced_active"] == true
         && data["ac_power"] == true
-        && data["seconds"] == request.seconds
         && data["proposed_ac"] == request.target
         && old <= 100
         && old != u64::from(request.target))
@@ -79,6 +130,7 @@ impl Panel {
         match (&self.pending, ru, stopping) {
             (_, true, true) => "Отмена. Дождитесь проверки восстановления.".into(),
             (_, false, true) => "Stopping. Wait for recovery verification.".into(),
+            (Some((r,Some(_))),_,_) if r.study_budget.is_some()=>if ru{"Перейдите в игру за 15 с. Повторяйте одну сцену без переключения окон. До 30 записей с проверкой отката."}else{"Switch to the game within 15 s. Repeat the same scene without switching windows. Up to 30 captures with verified restoration."}.into(),
             (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Перейдите в игру за 15 с. Повторите одну сцену без переключения окон, два замера по 30 с. После записи дождитесь отката."}else{"Switch to the game within 15 s. Repeat the same scene for two 30 s captures and wait for rollback."}.into(),
             (Some((r, Some(old))), true, _) => format!(
                 "Проба CPU · EPP {old} → {} · до {} с с последующим откатом",
@@ -103,7 +155,11 @@ impl Panel {
             .map(|o| o.stdout.as_slice())
             .unwrap_or_default();
         if let Some(old) = expected {
-            if request.recorder.is_some()
+            if request.study_budget.is_some() {
+                if let Some(message) = study::result(&request, old, bytes, ru, cancelled) {
+                    return message;
+                }
+            } else if request.recorder.is_some()
                 && let Ok(event) = serde_json::from_slice::<Value>(bytes)
                 && event["event"] == "baseline_rejected"
             {
@@ -114,7 +170,9 @@ impl Panel {
                     format!("Baseline rejected. EPP unchanged. {detail}")
                 };
             }
-            if let Some(end) = restored(&request, old, bytes) {
+            if request.study_budget.is_none()
+                && let Some(end) = restored(&request, old, bytes)
+            {
                 let reason = end["reason"].as_str().unwrap_or_default();
                 if request.recorder.is_some()
                     && reason == "completed"
@@ -266,13 +324,6 @@ impl Sweep {
         ui.label(if ru{"Только от сети. Чем ниже EPP, тем сильнее приоритет производительности. Возможны рост нагрева и шума. Проба действует на всю систему."}
                 else{"AC only. Lower EPP favors performance and may increase heat and fan noise. This trial affects the whole system."});
         let target = ui.add(egui::Slider::new(&mut self.epp.target, 0..=100).text("EPP"));
-        let duration = ui.add(
-            egui::Slider::new(&mut self.epp.seconds, 10..=600).text(if ru {
-                "Секунды"
-            } else {
-                "Seconds"
-            }),
-        );
         ui.checkbox(
             &mut self.epp.measured,
             if ru {
@@ -281,6 +332,39 @@ impl Sweep {
                 "Compare frames and latency with PresentMon"
             },
         );
+        if self.epp.measured {
+            ui.checkbox(
+                &mut self.epp.study,
+                if ru {
+                    "Глубокое исследование EPP"
+                } else {
+                    "Extended EPP study"
+                },
+            );
+        } else {
+            self.epp.study = false;
+        }
+        if self.epp.study {
+            ui.label(if ru {"Подготовьте зацикленную сцену. Одна серия занимает около 9 минут. При улучшении серия повторится. До 30 записей по 30 с и 8 временных изменений с проверкой отката после каждого. CSV сохранятся в winopt-captures."} else {"Prepare a looped scene. Each pass takes about 9 minutes. A gain triggers a second pass. Up to 30 captures of 30 s each and 8 temporary changes with verified restoration after each. CSV files stay in winopt-captures."});
+            ui.add(
+                egui::Slider::new(&mut self.epp.budget, 0..=10)
+                    .suffix("%")
+                    .text(if ru {
+                        "Допустимая потеря среднего FPS"
+                    } else {
+                        "Allowed average FPS loss"
+                    }),
+            );
+            ui.small(if ru {"Потеря свыше 1% допускается только при снижении задержки показа. Исходный EPP сохраняется."}else{"Loss above 1% requires improved display latency. The original EPP is restored."});
+        } else {
+            ui.add(
+                egui::Slider::new(&mut self.epp.seconds, 10..=600).text(if ru {
+                    "Секунды"
+                } else {
+                    "Seconds"
+                }),
+            );
+        }
         if !self.epp.measured {
             ui.checkbox(
                 &mut self.epp.until_exit,
@@ -292,10 +376,20 @@ impl Sweep {
             );
         }
         if self.epp.measured {
-            ui.label(if ru{"Два замера по 30 с в одной сцене. Откат сразу после записи или при выходе из приложения. CSV сохранятся в winopt-captures."}else{"Two 30 s captures in one scene. Restores after recording or on app exit. CSV files stay in winopt-captures."});
-            if !std::path::Path::new(recorder).is_file() || self.epp.seconds < 50 {
+            if !self.epp.study {
+                ui.label(if ru{"Два замера по 30 с в одной сцене. Откат сразу после записи или при выходе из приложения. CSV сохранятся в winopt-captures."}else{"Two 30 s captures in one scene. Restores after recording or on app exit. CSV files stay in winopt-captures."});
+            }
+            if !std::path::Path::new(recorder).is_file()
+                || (!self.epp.study && self.epp.seconds < 50)
+            {
                 self.epp.clear_review();
-                ui.label(if ru {
+                ui.label(if self.epp.study {
+                    if ru {
+                        "Выберите PresentMon в бенчмарке."
+                    } else {
+                        "Select PresentMon in Benchmark."
+                    }
+                } else if ru {
                     "Выберите PresentMon в бенчмарке и таймер от 50 с."
                 } else {
                     "Select PresentMon in Benchmark and set a timeout of at least 50 s."
@@ -319,6 +413,7 @@ impl Sweep {
             None
         };
         let request = Request {
+            study_budget: self.epp.study.then_some(self.epp.budget),
             recorder: self.epp.measured.then(|| recorder.to_owned()),
             process,
             target: self.epp.target,
@@ -326,7 +421,6 @@ impl Sweep {
             database: db.into(),
         };
         if target.changed()
-            || duration.changed()
             || self
                 .epp
                 .reviewed
@@ -337,12 +431,19 @@ impl Sweep {
         }
         let expected = self.epp.reviewed.as_ref().map(|(_, old)| *old);
         if let Some(old) = expected {
-            ui.strong(format!(
-                "EPP {old} → {} · {} {}",
-                request.target,
-                request.seconds,
-                if ru { "с" } else { "s" }
-            ));
+            if let Some(budget) = request.study_budget {
+                ui.strong(format!(
+                    "EPP {old} → {} → {old} · FPS −{budget}% max",
+                    request.target
+                ));
+            } else {
+                ui.strong(format!(
+                    "EPP {old} → {} · {} {}",
+                    request.target,
+                    request.seconds,
+                    if ru { "с" } else { "s" }
+                ));
+            }
             ui.label(if ru{"Автооткат по таймеру, при отмене или смене питания. При сбое откройте центр восстановления."}
                     else{"Restores on timeout, cancellation or power change. Use Restore Center after a crash."});
             ui.small(db);
@@ -350,6 +451,12 @@ impl Sweep {
         let label = match (ru, expected.is_some()) {
             (true, false) => "Проверить без изменений",
             (false, false) => "Preview without changes",
+            (true, true) if request.study_budget.is_some() => {
+                "Разрешить серию временных изменений EPP"
+            }
+            (false, true) if request.study_budget.is_some() => {
+                "Approve repeated temporary EPP changes"
+            }
             (true, true) if request.recorder.is_some() => "Измерить с временным изменением EPP",
             (false, true) if request.recorder.is_some() => "Measure with temporary EPP change",
             (true, true) => "Разрешить временное изменение EPP",
@@ -360,26 +467,7 @@ impl Sweep {
             .clicked()
         {
             let launch = runner().and_then(|mut cmd| {
-                cmd.arg("--cpu-epp-trial")
-                    .arg(request.target.to_string())
-                    .arg("--seconds")
-                    .arg(request.seconds.to_string());
-                if let Some((pid, start, name)) = &request.process {
-                    cmd.arg("--until-exit")
-                        .arg(pid.to_string())
-                        .arg(start.to_string())
-                        .arg(name);
-                }
-                if let Some(path) = &request.recorder {
-                    cmd.arg("--measure-presentmon").arg(path);
-                }
-                if let Some(old) = expected {
-                    cmd.arg("--expected-ac")
-                        .arg(old.to_string())
-                        .arg("--approved")
-                        .arg("--database")
-                        .arg(db);
-                }
+                request.configure(&mut cmd, expected);
                 self.start(cmd)
             });
             match launch {
@@ -398,6 +486,7 @@ mod tests {
     use super::*;
     fn request() -> Request {
         Request {
+            study_budget: None,
             target: 15,
             seconds: 60,
             database: "test.db".into(),
@@ -405,6 +494,41 @@ mod tests {
             process: None,
         }
     }
+    #[test]
+    fn study_arguments_require_explicit_approval_and_omit_the_single_trial_timer() {
+        let mut r = request();
+        r.study_budget = Some(3);
+        r.process = Some((23, 123, "game.exe".into()));
+        r.recorder = Some("path with spaces/pm.exe".into());
+        let mut preview = std::process::Command::new("winopt-diag");
+        r.configure(&mut preview, None);
+        let args = preview.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "--cpu-epp-trial",
+                "15",
+                "--study",
+                "--max-fps-loss",
+                "3",
+                "--until-exit",
+                "23",
+                "123",
+                "game.exe",
+                "--measure-presentmon",
+                "path with spaces/pm.exe"
+            ]
+        );
+        let mut approved = std::process::Command::new("winopt-diag");
+        r.configure(&mut approved, Some(50));
+        let full = approved.get_args().collect::<Vec<_>>();
+        assert!(full.starts_with(&args));
+        assert_eq!(
+            full[args.len()..],
+            ["--expected-ac", "50", "--approved", "--database", "test.db"]
+        );
+    }
+
     #[test]
     fn requires_matching_preview_on_ac() {
         let text = r#"{"preview":true,"measured":false,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15}"#;

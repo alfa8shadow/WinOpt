@@ -179,7 +179,8 @@ that change.
 
 ## Repeated Balanced AC EPP study
 
-Use this CLI-only option for a repeatable foreground workload such as a
+Use this option or **Extended EPP study** in the desktop Balanced CPU trial
+for a repeatable foreground workload such as a
 looped demo. A study tests one user-selected AC processor energy preference
 on the built-in Balanced plan. Choose an integer from 0 to 100. A lower
 value can increase heat and power use. The study leaves battery preferences
