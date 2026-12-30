@@ -98,7 +98,7 @@ impl Trial<'_> {
             check?;
             return Err(RestoreError::Conflict);
         }
-        let result = (|| -> Result<(), RestoreError> {
+        let result = (|| -> Result<std::thread::Result<()>, RestoreError> {
             provider.write(self.proposed)?;
             if provider.read()? != self.proposed {
                 return Err(RestoreError::Unverified);
@@ -118,8 +118,8 @@ impl Trial<'_> {
             if !allowed() {
                 return Err(RestoreError::Conflict);
             }
-            hold();
-            Ok(())
+            // Isolate only the callback. Never resume the study after a panic.
+            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold)))
         })();
         // Keep the original in memory even if the operation log failed.
         let errors = db
@@ -130,7 +130,10 @@ impl Trial<'_> {
             .collect();
         let recovered = restore(&old, &new, provider);
         finish_log(db, id, KEY, (&old, &new), now(), errors, recovered)?;
-        result
+        if let Err(payload) = result? {
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
     }
 }
 
@@ -156,6 +159,41 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn recorder_panic_propagates_after_verified_rollback() {
+        let mut db = Storage::open_in_memory().unwrap();
+        let mut fake = Fake {
+            value: 40,
+            writes: vec![],
+            fail_first: false,
+        };
+        let trial = Trial {
+            id: "panic",
+            original: 40,
+            proposed: 20,
+            started_ms: 1,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trial.execute(
+                &mut db,
+                &mut fake,
+                || true,
+                || panic!("recorder interrupted"),
+                || 2,
+            )
+        }));
+        let payload = result.unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"recorder interrupted")
+        );
+        assert_eq!(fake.writes, [20, 40]);
+        assert_eq!(
+            db.get_transaction("panic").unwrap().unwrap().state,
+            TransactionState::RolledBack
+        );
+    }
+
     #[test]
     fn restores_even_if_the_write_reports_failure_after_changing_the_value() {
         for fail_first in [false, true] {

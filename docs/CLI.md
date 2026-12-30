@@ -187,6 +187,14 @@ value can increase heat and power use. The study leaves battery preferences
 alone and never retains a candidate. The existing single-pair command
 without `--study` remains available for exploration.
 
+A cancelled or failed study exits with a nonzero status. The CLI emits a
+`study_stopped` JSON event on stdout only if all attempted trials completed
+successfully, the journal has no pending transactions and a fresh read matches
+the original AC EPP. A rollback can complete before the CSV is accepted, so
+`completed_trials` includes that rollback even if import fails. This event
+makes no performance claim. If verification is missing, inspect the recovery
+journal and current EPP before retrying.
+
 Use `--processes` to identify the game by `pid`, `started_unix_s` and `name`.
 Skip entries whose start time is zero. Fill the placeholders, then run a preview from an
 elevated PowerShell session with a trusted PresentMon console executable.

@@ -68,6 +68,28 @@ fn evaluate(
     Ok((first, confirmation))
 }
 
+/// A failed trial must never be treated as restored just because the setting
+/// happens to match again. Only Trial::run success proves journal completion.
+#[derive(Default)]
+struct Progress {
+    completed: usize,
+    unresolved: bool,
+}
+
+impl Progress {
+    fn trial(&mut self, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.unresolved = true;
+        run()?;
+        self.unresolved = false;
+        self.completed += 1;
+        Ok(())
+    }
+
+    fn verified(&self, original: u8, journal_clean: bool, observed: Option<u8>) -> bool {
+        !self.unresolved && journal_clean && observed == Some(original)
+    }
+}
+
 pub(super) fn run(
     db: &mut Storage,
     exe: &Path,
@@ -81,7 +103,7 @@ pub(super) fn run(
     let dir = Path::new("winopt-captures").join(&id);
     fs::create_dir_all("winopt-captures")?;
     fs::create_dir(&dir)?;
-    crate::focus::await_game(game.pid)?;
+    let mut progress = Progress::default();
     let series = TrialSeries::default();
     let mut records = Vec::new();
     let ready =
@@ -109,19 +131,21 @@ pub(super) fn run(
         if let Some(trial_id) = &transaction {
             let started_ms = unix_ms()?;
             let mut outcome = None;
-            Trial {
-                id: trial_id,
-                original,
-                proposed,
-                started_ms,
-            }
-            .run(
-                db,
-                ready,
-                || outcome = Some(record()),
-                || unix_ms().unwrap_or(started_ms),
-            )
-            .with_context(|| format!("Inspect the recovery journal for {trial_id}"))?;
+            progress.trial(|| {
+                Trial {
+                    id: trial_id,
+                    original,
+                    proposed,
+                    started_ms,
+                }
+                .run(
+                    db,
+                    ready,
+                    || outcome = Some(record()),
+                    || unix_ms().unwrap_or(started_ms),
+                )
+                .with_context(|| format!("Inspect the recovery journal for {trial_id}"))
+            })?;
             // Only propagate recorder errors or read CSV after verified restoration.
             outcome.context("trial ended before recording")??;
         } else {
@@ -144,16 +168,43 @@ pub(super) fn run(
         }));
         Ok(sample)
     };
-    let (first, confirmation) = evaluate(measure, budget, seed).with_context(|| {
-        format!(
-            "Study {id} stopped. Check the journal and CSV files in {}",
-            dir.display()
-        )
-    })?;
-    ensure!(
-        ready() && epp::read()? == original,
-        "Final AC EPP or game state changed"
-    );
+    let result = (|| -> Result<_> {
+        crate::focus::await_game(game.pid)?;
+        let analyses = evaluate(measure, budget, seed)?;
+        ensure!(
+            ready() && epp::read()? == original,
+            "Final AC EPP or game state changed"
+        );
+        Ok(analyses)
+    })();
+    let (first, confirmation) = match result {
+        Ok(pair) => pair,
+        Err(error) => {
+            // Cancellation makes ready() false. Verify the setting itself and
+            // the journal independently, without a second restore attempt.
+            if progress.verified(
+                original,
+                db.pending_transactions().is_ok_and(|v| v.is_empty()),
+                epp::read().ok(),
+            ) {
+                let event = json!({
+                    "event":"study_stopped","study":id,"until_exit":[game.pid,game.started,game.name],
+                    "original_ac":original,"proposed_ac":proposed,"max_fps_loss_percent":budget,
+                    "verified_final_ac":original,"setting_retained":false,"journal_clear":true,
+                    "completed_trials":progress.completed,"accepted_captures":records.len(),
+                    "cancelled":crate::cancelled(),"reason":format!("{error:#}")
+                });
+                writeln!(std::io::stdout(), "{event}")?;
+                return Err(error).context(format!(
+                    "Study {id} stopped. Original AC EPP {original} verified."
+                ));
+            }
+            return Err(error).context(format!(
+                "Study {id} stopped. Check the journal and CSV files in {}",
+                dir.display()
+            ));
+        }
+    };
     let confirmed = confirmation.as_ref().is_some_and(|b| first.confirms(b));
     println!(
         "{}",
@@ -170,6 +221,21 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_study_requires_verified_trials_clean_history_and_fresh_readback() {
+        let mut state = Progress::default();
+        assert!(state.verified(40, true, Some(40)));
+        state.trial(|| Ok(())).unwrap();
+        assert_eq!(state.completed, 1);
+        assert!(state.verified(40, true, Some(40)));
+        assert!(!state.verified(40, false, Some(40)));
+        assert!(!state.verified(40, true, None));
+        assert!(!state.verified(40, true, Some(20)));
+        assert!(state.trial(|| anyhow::bail!("rollback failed")).is_err());
+        assert_eq!(state.completed, 1);
+        assert!(!state.verified(40, true, Some(40)));
+    }
+
     fn sample(gain: bool) -> RepetitionResult {
         RepetitionResult {
             input_timing: None,

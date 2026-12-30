@@ -18,14 +18,7 @@ fn summary(a: &Analysis, ru: bool) -> String {
     line
 }
 
-pub(super) fn result(
-    request: &Request,
-    old: u8,
-    bytes: &[u8],
-    ru: bool,
-    cancelled: bool,
-) -> Option<String> {
-    let data: Value = serde_json::from_slice(bytes).ok()?;
+fn validate<'a>(request: &Request, old: u8, data: &'a Value) -> Option<(&'a str, f64)> {
     let id = data["study"].as_str()?;
     let budget = f64::from(request.study_budget?);
     if !id.starts_with("epp-study-")
@@ -38,6 +31,69 @@ pub(super) fn result(
     {
         return None;
     }
+    Some((id, budget))
+}
+
+fn is_candidate(i: usize) -> bool {
+    let second = i >= 15;
+    let pos = i % 15;
+    pos.checked_sub(7).is_some_and(|offset| {
+        let original_first = winopt_optimizer::epp_pair_order(second)[offset / 2];
+        original_first != offset.is_multiple_of(2)
+    })
+}
+
+pub(super) fn stopped(request: &Request, old: u8, bytes: &[u8], ru: bool) -> Option<String> {
+    let data: Value = serde_json::from_slice(bytes).ok()?;
+    validate(request, old, &data)?;
+    let count = data["completed_trials"].as_u64()?;
+    let accepted = data["accepted_captures"].as_u64()?;
+    let cancelled = data["cancelled"].as_bool()?;
+    if data["event"] != "study_stopped"
+        || data["journal_clear"] != true
+        || count > 8
+        || accepted > 30
+        || data.get("confirmed_gain").is_some()
+    {
+        return None;
+    }
+    // A verified rollback may precede a failed CSV import for the next capture.
+    let accepted = accepted as usize;
+    let expected = (0..accepted).filter(|&i| is_candidate(i)).count() as u64;
+    if count != expected && !(accepted < 30 && is_candidate(accepted) && count == expected + 1) {
+        return None;
+    }
+    let reason = data["reason"].as_str()?;
+    let mut message = match (ru, cancelled) {
+        (true, true) => "Исследование отменено.",
+        (true, false) => "Исследование остановлено.",
+        (false, true) => "Study cancelled.",
+        (false, false) => "Study stopped.",
+    }
+    .to_owned();
+    if ru {
+        message.push_str(&format!(" Проверен исходный EPP {old}. Принято записей — {accepted}, проверено откатов — {count}."));
+    } else {
+        message.push_str(&format!(
+            " Original EPP {old} verified. Accepted captures {accepted}, verified restores {count}."
+        ));
+    }
+    if !cancelled {
+        message.push(' ');
+        message.push_str(reason);
+    }
+    Some(message)
+}
+
+pub(super) fn result(
+    request: &Request,
+    old: u8,
+    bytes: &[u8],
+    ru: bool,
+    cancelled: bool,
+) -> Option<String> {
+    let data: Value = serde_json::from_slice(bytes).ok()?;
+    let (id, budget) = validate(request, old, &data)?;
     let first: Analysis = serde_json::from_value(data["first"].clone()).ok()?;
     let repeat: Option<Analysis> =
         serde_json::from_value(data.get("confirmation")?.clone()).ok()?;
@@ -49,11 +105,7 @@ pub(super) fn result(
     }
     for (i, row) in records.iter().enumerate() {
         let second = i >= 15;
-        let pos = i % 15;
-        let candidate = pos.checked_sub(7).is_some_and(|offset| {
-            let original_first = winopt_optimizer::epp_pair_order(second)[offset / 2];
-            original_first != offset.is_multiple_of(2)
-        });
+        let candidate = is_candidate(i);
         let transaction = candidate.then(|| format!("{id}-{:02}", i + 1));
         if row["index"] != i + 1
             || row["confirmation"] != second
@@ -115,6 +167,44 @@ mod tests {
             recorder: Some("pm.exe".into()),
             process: Some((9, 123, "game.exe".into())),
         }
+    }
+
+    #[test]
+    fn cancelled_study_never_implies_a_gain_or_accepts_unverified_recovery() {
+        let r = request();
+        let data = json!({"event":"study_stopped","study":"epp-study-test","until_exit":r.process,
+        "max_fps_loss_percent":2.0,"original_ac":50,"proposed_ac":25,"verified_final_ac":50,
+        "setting_retained":false,"journal_clear":true,"completed_trials":1,"accepted_captures":8,
+        "cancelled":true,"reason":"interrupted"});
+        let read = |data: &Value| stopped(&r, 50, &serde_json::to_vec(data).unwrap(), true);
+        let text = read(&data).unwrap();
+        assert!(
+            text.contains("отменено") && text.contains("EPP 50") && !text.contains("interrupted")
+        );
+        for key in [
+            "verified_final_ac",
+            "journal_clear",
+            "cancelled",
+            "until_exit",
+            "event",
+            "completed_trials",
+        ] {
+            let mut bad = data.clone();
+            bad[key] = Value::Null;
+            assert!(read(&bad).is_none());
+        }
+        let mut inconsistent = data.clone();
+        inconsistent["accepted_captures"] = 7.into();
+        assert!(read(&inconsistent).is_none());
+        inconsistent["accepted_captures"] = 30.into();
+        assert!(read(&inconsistent).is_none());
+        inconsistent["completed_trials"] = 8.into();
+        assert!(read(&inconsistent).is_some());
+        let mut failed = data.clone();
+        failed["cancelled"] = false.into();
+        assert!(read(&failed).unwrap().contains("interrupted"));
+        failed["confirmed_gain"] = true.into();
+        assert!(read(&failed).is_none());
     }
 
     #[test]

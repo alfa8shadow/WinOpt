@@ -8,6 +8,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Reject interrupted foreground trials, known generated frames and continuous loss of display timing during game comparisons.
 - [x] Check A/A noise before changing power plans and require the same gain beyond noise for automatic confirmation.
 - [x] Opt-in desktop and CLI Balanced AC EPP study with fresh controls, counterbalanced pairs, per-capture rollback and a separate confirmation pass.
+- [x] Verify the original AC EPP and journal after an interrupted study. Attempt rollback before propagating a recorder panic during unwinding.
 - [x] CPU and RAM sampling, GPU telemetry where supported, network interface rates and per-volume counters.
 - [x] On-demand Windows counters, per-process GPU memory, process activity windows and single-target network measurements.
 - [x] CSV/JSON timing summaries, long-frame episodes, GPU timing assessment, display percentiles and paired experiments.

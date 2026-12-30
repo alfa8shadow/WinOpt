@@ -156,6 +156,11 @@ impl Panel {
             .unwrap_or_default();
         if let Some(old) = expected {
             if request.study_budget.is_some() {
+                if let Some(output) = out.as_ref().filter(|o| o.status.code() == Some(1))
+                    && let Some(message) = study::stopped(&request, old, &output.stdout, ru)
+                {
+                    return message;
+                }
                 if let Some(message) = study::result(&request, old, bytes, ru, cancelled) {
                     return message;
                 }
