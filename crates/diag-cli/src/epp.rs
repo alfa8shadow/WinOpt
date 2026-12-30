@@ -1,3 +1,4 @@
+mod study;
 use super::{Storage, cancelled, detect_ac_power_status, unix_ms};
 use super::{pair, target::GameProcess};
 use anyhow::{Context, Result, ensure};
@@ -12,6 +13,7 @@ use winopt_recovery::epp::Trial;
 
 struct Options<'a> {
     recorder: Option<&'a Path>,
+    study_budget: Option<f64>,
     process: Option<GameProcess>,
     proposed: u8,
     seconds: u64,
@@ -29,10 +31,23 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let proposed = percent(args.next().context("missing target EPP")?)?;
     let (mut seconds, mut expected, mut database) = (None, None, None);
     let mut recorder = None;
+    let (mut study, mut budget) = (false, None);
     let mut process = None;
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
         match flag {
+            "--study" if !study => study = true,
+            "--max-fps-loss" if budget.is_none() => {
+                let value = args
+                    .next()
+                    .context("missing FPS loss budget")?
+                    .parse::<f64>()?;
+                ensure!(
+                    (0.0..=10.).contains(&value),
+                    "FPS loss budget must be 0..10 percent"
+                );
+                budget = Some(value);
+            }
             "--seconds" if seconds.is_none() => {
                 seconds = Some(args.next().context("missing duration")?.parse::<u64>()?)
             }
@@ -77,6 +92,11 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             _ => anyhow::bail!("unexpected or repeated argument {flag}"),
         }
     }
+    ensure!(study || budget.is_none(), "--max-fps-loss requires --study");
+    ensure!(
+        !study || (recorder.is_some() && seconds.is_none()),
+        "--study requires a measured game and fixed capture duration. Omit --seconds."
+    );
     let seconds = seconds.unwrap_or(60);
     ensure!(
         (10..=600).contains(&seconds),
@@ -92,6 +112,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         "measurement requires --until-exit and a timeout of at least 50 seconds"
     );
     Ok(Options {
+        study_budget: study.then(|| budget.unwrap_or(1.)),
         recorder,
         process,
         proposed,
@@ -172,6 +193,7 @@ impl<'a> Measurement<'a> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        study_budget,
         recorder,
         process,
         proposed,
@@ -192,6 +214,17 @@ pub fn run(args: &[String]) -> Result<()> {
         .map(|p| (p.pid, p.started, p.name.as_str()));
     let still_running = || process.as_ref().is_none_or(|p| p.verify().is_ok());
     let Some((expected, path)) = approval else {
+        if let Some(budget) = study_budget {
+            println!(
+                "{}",
+                json!({"preview":true,"study":true,"until_exit":identity,"original_ac":original,
+                "proposed_ac":proposed,"max_fps_loss_percent":budget,"balanced_active":balanced(),
+                "ac_power":detect_ac_power_status(),"max_captures":study::MAX_CAPTURES,
+                "max_temporary_changes":8,"seconds_per_capture":30,"settle_seconds":study::SETTLE_SECONDS,
+                "may_increase_heat":proposed<original,"keep_setting":false})
+            );
+            return Ok(());
+        }
         println!(
             "{}",
             json!({"preview":true,"until_exit":identity,"measured":recorder.is_some(),"original_ac":original,"proposed_ac":proposed,
@@ -210,6 +243,16 @@ pub fn run(args: &[String]) -> Result<()> {
         db.pending_transactions()?.is_empty(),
         "resolve pending changes first"
     );
+    if let Some(budget) = study_budget {
+        return study::run(
+            &mut db,
+            recorder.context("missing recorder")?,
+            process.as_ref().context("missing target")?,
+            original,
+            proposed,
+            budget,
+        );
+    }
     let measurement = match (recorder, process.as_ref()) {
         (Some(exe), Some(game)) => match Measurement::begin(exe, game, original) {
             Ok(m) => Some(m),

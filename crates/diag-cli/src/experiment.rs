@@ -290,6 +290,28 @@ pub(super) fn run_report(
         }
     };
 
+    // A noisy control series already disqualifies every candidate. Record
+    // why the run stopped before creating an intent or touching the OS.
+    let controls = winopt_optimizer::ControlNoise::assess(&baseline, &aa);
+    if !matches!(&controls, Ok(noise) if noise.acceptable()) {
+        let reason = match &controls {
+            Ok(_) => "Excessive A/A variation. Repeat the same scene under stable load.".to_owned(),
+            Err(error) => format!("Invalid A/A measurements: {error}"),
+        };
+        let noise = controls.ok();
+        experiment.statistical_analysis = Some(json!({"control_noise": noise}));
+        complete_experiment(
+            &mut storage,
+            &mut experiment,
+            &mut sessions,
+            json!({"decision":"Inconclusive","reason":reason,"control_noise":noise}),
+            json!({"candidate_applied":false,"observed_power_plan":current_active_plan().ok()}),
+            None,
+            "controls_rejected",
+        )?;
+        bail!("{reason} No candidate applied. Experiment {experiment_id}");
+    }
+
     experiment.state = "baseline_and_aa_complete".to_owned();
     experiment.updated_at_unix_ms = unix_ms()?;
     storage.update_experiment(&experiment)?;
@@ -1019,35 +1041,20 @@ fn capture_sample(
         );
     }
     let timings = winopt_benchmark::TimingReport::from_metrics(&metrics);
-    if timings.present_to_display.is_some() && timings.cpu_to_display.is_some() {
-        bail!("ambiguous display timing origin");
-    }
     let display = timings
         .present_to_display
         .as_ref()
         .or(timings.cpu_to_display.as_ref());
-    let display_p95_ms = display.map(|d| d.p95_ms);
     if metrics
         .iter()
         .any(|m| m.until_displayed_ms.is_some() || m.cpu_to_display_ms.is_some())
-        && display.is_none_or(|d| d.count * 10 < metrics.len() * 9)
+        && display.is_none()
     {
         bail!("insufficient display timing coverage");
     }
     let summary = FpsRecord::from_timed_frames(&frames, &timings)
         .context("PresentMon capture contains no valid frame measurements")?;
-    let repetition = RepetitionResult {
-        input_timing: timings.input_to_photon.as_ref().map(Into::into),
-        click_timing: timings.click_to_photon.as_ref().map(Into::into),
-        display_p95_ms,
-        display_from_cpu: timings.cpu_to_display.is_some(),
-        average_fps: summary.average_fps,
-        one_percent_low_fps: summary.one_percent_low_fps,
-        point_one_percent_low_fps: summary.point_one_percent_low_fps,
-        p95_frametime_ms: summary.p95_frametime_ms,
-        p99_frametime_ms: summary.p99_frametime_ms,
-        frametime_variance_ms2: summary.frametime_variance_ms2,
-    };
+    let repetition = crate::pair::repetition(&summary, &timings)?;
     let session = BenchmarkSession {
         session_id: format!("{experiment_id}-{phase}-{index:02}"),
         game_name: Some(context.target.name.clone()),

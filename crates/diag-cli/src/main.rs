@@ -447,7 +447,13 @@ fn presentmon_status(args: &[String]) -> Result<()> {
 
 fn process_list() -> Result<()> {
     let mut system = System::new().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+            .without_tasks(),
+    );
     let mut processes: Vec<_> = system
         .processes()
         .values()
@@ -455,6 +461,7 @@ fn process_list() -> Result<()> {
             process.exe().map(|path| {
                 serde_json::json!({
                     "pid": process.pid().as_u32(),
+                    "started_unix_s": process.start_time(),
                     "name": process.name().to_string_lossy(),
                     "executable": path.display().to_string(),
                     "status": process.status().to_string(),
@@ -593,6 +600,7 @@ fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
 
 #[derive(Debug, Clone)]
 struct AutomaticCandidateScore {
+    gains: winopt_optimizer::SupportedGains,
     experiment_id: String,
     display_from_cpu: bool,
     input_coverage: [bool; 2],
@@ -608,21 +616,12 @@ struct AutomaticCandidateScore {
 }
 
 impl AutomaticCandidateScore {
-    fn fps_gain(&self) -> bool {
-        self.average_fps_lower_95 > 1.0 && self.one_percent_low_lower_95 > 0.5
-    }
-    fn display_gain(&self) -> bool {
-        self.display_upper.is_some_and(|v| v < -2.0)
-    }
     fn repeats_gain(&self, other: &Self) -> bool {
         self.guid.eq_ignore_ascii_case(&other.guid)
             && self.display_upper.is_some() == other.display_upper.is_some()
             && self.display_from_cpu == other.display_from_cpu
             && self.input_coverage == other.input_coverage
-            && ((self.fps_gain() && other.fps_gain())
-                || (self.display_gain() && other.display_gain())
-                || (self.p95_frametime_upper_95 < -3.0 && other.p95_frametime_upper_95 < -3.0)
-                || (self.p99_frametime_upper_95 < -3.0 && other.p99_frametime_upper_95 < -3.0))
+            && self.gains.overlaps(other.gains)
     }
 }
 
@@ -661,6 +660,11 @@ fn automatic_candidate_score(
         return None;
     }
     let statistics = report.get("decision")?.get("statistics")?;
+    let gains: winopt_optimizer::SupportedGains =
+        serde_json::from_value(statistics.get("supported_gains")?.clone()).ok()?;
+    if !gains.any() {
+        return None;
+    }
     let mut input_coverage = [false; 2];
     for (flag, key) in input_coverage
         .iter_mut()
@@ -702,7 +706,7 @@ fn automatic_candidate_score(
         .get("allowed_fps_loss_percent")
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0);
-    if !(0.0..=10.0).contains(&budget) || (budget > 1.0 && display >= -2.0) {
+    if !(0.0..=10.0).contains(&budget) || (budget > 1.0 && (!gains.display || display >= -2.0)) {
         return None;
     }
     let benefit = average_fps_lower_95 + one_percent_low_lower_95
@@ -734,6 +738,7 @@ fn automatic_candidate_score(
     }
 
     Some(AutomaticCandidateScore {
+        gains,
         experiment_id: report["experiment_id"].as_str().unwrap_or_default().into(),
         input_coverage,
         display_from_cpu: statistics["display_from_cpu"].as_bool().unwrap_or(false),
@@ -1628,6 +1633,8 @@ fn usage() -> &'static str {
   winopt-diag --restore-db <file>   Inspect pending records in an existing database
   winopt-diag --power-status        List Windows power plans and the active plan
   winopt-diag --cpu-epp-trial <0..100> [--seconds 60] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> --approved --database <file>]
+  winopt-diag --cpu-epp-trial <0..100> --study --until-exit <pid> <start-unix-s> <name> --measure-presentmon <exe>
+                                    [--max-fps-loss <0..10>] [--expected-ac <0..100> --approved --database <file>]
   winopt-diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction
   winopt-diag --power-restore <transaction-id> --approved --database <file>
@@ -1697,6 +1704,7 @@ mod automatic_tests {
             "decision": {
                 "decision": "Keep",
                 "statistics": {
+                    "supported_gains": {"fps":true,"display":false,"p95":false,"p99":false},
                     "average_fps_delta": {"lower_95": 1.4},
                     "low_fps_delta": {"lower_95": 0.8},
                     "p95_frametime_delta": {"upper_95": 1.2},
@@ -1729,6 +1737,10 @@ mod automatic_tests {
 
     fn latency_result(id: &str) -> AutomaticCandidateScore {
         AutomaticCandidateScore {
+            gains: winopt_optimizer::SupportedGains {
+                display: true,
+                ..Default::default()
+            },
             experiment_id: id.into(),
             display_from_cpu: false,
             input_coverage: [false; 2],
@@ -1765,7 +1777,12 @@ mod automatic_tests {
         repeat.display_from_cpu = true;
         assert!(!first.repeats_gain(&repeat));
         repeat.display_from_cpu = false;
-        repeat.display_upper = Some(0.0);
+        // The small apparent display gain in the repeat is within A/A noise.
+        repeat.display_upper = Some(-2.2);
+        repeat.gains = winopt_optimizer::SupportedGains {
+            p99: true,
+            ..Default::default()
+        };
         repeat.p99_frametime_upper_95 = -5.;
         assert!(!first.repeats_gain(&repeat));
         let mut matching = repeat.clone();

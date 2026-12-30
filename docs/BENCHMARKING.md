@@ -40,10 +40,12 @@ The default settle period is 10 seconds and can be changed with
 `--settle-seconds` (1–120). Each capture duration is controlled by
 `--timed`.
 
-The keep decision requires statistically supported improvement in average FPS
-and 1% low FPS. p95/p99 frame time and frame-time variance are hard smoothness
-constraints: higher average FPS cannot compensate for worse frame pacing.
-Excessive A/A noise makes the result inconclusive; significant regressions
+Before the first change, WinOpt rejects excessive control noise and
+inconsistent display timing sources. Eligible gains include both average
+and 1% low FPS improving together, lower P95 or P99 frame time, or lower
+display latency. Each gain must clear its confidence bound and A/A margin.
+Low FPS, frame time, variance, display and sufficiently sampled input
+measurements have independent regression limits. Significant regressions
 trigger guarded rollback. An unrelated power-plan change is never overwritten.
 
 This experiment tests one explicitly selected power-plan candidate. It is not
@@ -57,8 +59,9 @@ bounded set of installed Windows power schemes. It requires verified AC power,
 an explicitly selected workload and an elevated PresentMon capture context.
 Each candidate is compared with the same original scheme, and the original is
 verified active again between trials. Only candidates whose paired confidence
-bounds pass all smoothness guardrails are ranked; the best measured candidate
-is then applied in a separate reversible transaction. Failed captures,
+bounds pass all smoothness guardrails are ranked; the leading candidate
+must reproduce at least one of the same gains beyond control noise in a
+fresh experiment before a separate reversible application. Failed captures,
 external power-plan changes or unconfirmed restores stop the sweep.
 
 This workflow deliberately does not extrapolate its results to registry,

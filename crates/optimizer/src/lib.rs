@@ -1,3 +1,5 @@
+mod calibration;
+pub use calibration::{ControlNoise, SupportedGains};
 mod input;
 pub use input::{InputGuard, InputTiming};
 use serde::{Deserialize, Serialize};
@@ -812,6 +814,8 @@ pub fn evaluate_statistical_experiment(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedStatisticalExperimentDecision {
     #[serde(default)]
+    pub supported_gains: SupportedGains,
+    #[serde(default)]
     pub input_guard: InputGuard,
     #[serde(default)]
     pub click_guard: InputGuard,
@@ -865,16 +869,14 @@ pub fn evaluate_with_fps_budget(
     if !(0.0..=10.0).contains(&max_fps_loss) {
         return Err(AnalysisError::InvalidMeasurement);
     }
-    if baseline.len() < 3 || aa.len() < 4 || !aa.len().is_multiple_of(2) || pairs.len() < 3 {
+    if pairs.len() < 3 {
         return Err(AnalysisError::InsufficientBlocks);
     }
+    let noise = ControlNoise::assess(baseline, aa)?;
     if resamples < 1000 {
         return Err(AnalysisError::NoBootstrapResamples);
     }
 
-    for sample in baseline.iter().chain(aa.iter()) {
-        validate_repetition(sample)?;
-    }
     for pair in pairs {
         validate_repetition(&pair.original)?;
         validate_repetition(&pair.candidate)?;
@@ -888,21 +890,6 @@ pub fn evaluate_with_fps_budget(
     if original_first == 0 || candidate_first == 0 || original_first.abs_diff(candidate_first) > 1 {
         return Err(AnalysisError::InvalidComparison);
     }
-
-    let aa_average: Vec<_> = aa.iter().map(|sample| sample.average_fps).collect();
-    let aa_low: Vec<_> = aa.iter().map(|sample| sample.one_percent_low_fps).collect();
-    let aa_p95: Vec<_> = aa.iter().map(|sample| sample.p95_frametime_ms).collect();
-    let aa_p99: Vec<_> = aa.iter().map(|sample| sample.p99_frametime_ms).collect();
-    let aa_variance: Vec<_> = aa
-        .iter()
-        .map(|sample| sample.frametime_variance_ms2)
-        .collect();
-
-    let aa_noise_average = paired_aa_noise(&aa_average)?;
-    let aa_noise_low = paired_aa_noise(&aa_low)?;
-    let aa_noise_p95 = paired_aa_noise(&aa_p95)?;
-    let aa_noise_p99 = paired_aa_noise(&aa_p99)?;
-    let aa_noise_variance = paired_aa_noise_nonnegative(&aa_variance)?;
 
     let deltas = pairs
         .iter()
@@ -936,12 +923,6 @@ pub fn evaluate_with_fps_budget(
     let p99_ci = bootstrap_paired_median(&metric_deltas(3), resamples, seed.wrapping_add(3))?;
     let variance_ci = bootstrap_paired_median(&metric_deltas(4), resamples, seed.wrapping_add(4))?;
 
-    let aa_noise_is_acceptable = aa_noise_average <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
-        && aa_noise_low <= MAX_ACCEPTABLE_AA_FPS_NOISE_PERCENT
-        && aa_noise_p95 <= MAX_ACCEPTABLE_AA_P95_NOISE_PERCENT
-        && aa_noise_p99 <= MAX_ACCEPTABLE_AA_P99_NOISE_PERCENT
-        && aa_noise_variance <= MAX_ACCEPTABLE_AA_VARIANCE_NOISE_PERCENT;
-
     // Positive FPS deltas are improvements. Positive frame-time and variance
     // deltas are regressions, so they are hard constraints on keeping a change.
     let extreme = pairs
@@ -954,43 +935,26 @@ pub fn evaluate_with_fps_budget(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let extreme_ci = bootstrap_paired_median(&extreme, resamples, seed.wrapping_add(5))?;
-    let samples = baseline
-        .iter()
-        .chain(aa)
-        .chain(pairs.iter().flat_map(|p| [&p.original, &p.candidate]));
     let display_from_cpu = baseline[0].display_from_cpu;
-    if samples
-        .clone()
-        .any(|r| r.display_from_cpu != display_from_cpu)
-    {
-        return Err(AnalysisError::InvalidComparison);
-    }
-    let (display_p95_delta, display_aa_noise_percent) =
-        if samples.clone().any(|r| r.display_p95_ms.is_some()) {
-            let read = |r: &RepetitionResult| {
-                r.display_p95_ms
-                    .filter(|x| x.is_finite() && *x > 0.0)
-                    .ok_or(AnalysisError::InvalidComparison)
-            };
-            for r in baseline {
-                read(r)?;
+    let display_aa_noise_percent = noise.display_percent;
+    let mut changes = Vec::new();
+    for pair in pairs {
+        let read = |r: &RepetitionResult| {
+            if r.display_from_cpu != display_from_cpu
+                || r.display_p95_ms.is_some() != display_aa_noise_percent.is_some()
+                || r.display_p95_ms.is_some_and(|x| !x.is_finite() || x <= 0.)
+            {
+                return Err(AnalysisError::InvalidComparison);
             }
-            let noise = paired_aa_noise(&aa.iter().map(read).collect::<Result<Vec<_>, _>>()?)?;
-            let changes = pairs
-                .iter()
-                .map(|p| percent_change(read(&p.original)?, read(&p.candidate)?))
-                .collect::<Result<Vec<_>, _>>()?;
-            (
-                Some(bootstrap_paired_median(
-                    &changes,
-                    resamples,
-                    seed.wrapping_add(6),
-                )?),
-                Some(noise),
-            )
-        } else {
-            (None, None)
+            Ok(r.display_p95_ms)
         };
+        if let (Some(a), Some(b)) = (read(&pair.original)?, read(&pair.candidate)?) {
+            changes.push(percent_change(a, b)?);
+        }
+    }
+    let display_p95_delta = display_aa_noise_percent
+        .map(|_| bootstrap_paired_median(&changes, resamples, seed.wrapping_add(6)))
+        .transpose()?;
     let input_guard = InputGuard::assess(
         aa,
         pairs,
@@ -1009,22 +973,26 @@ pub fn evaluate_with_fps_budget(
         .as_ref()
         .zip(display_aa_noise_percent)
         .is_some_and(|(ci, n)| ci.upper_95 < -2.0 - n);
-    let fps_gain =
-        average_ci.lower_95 > 1.0 + aa_noise_average && low_ci.lower_95 > 0.5 + aa_noise_low;
-    let smoother = p99_ci.upper_95 < -3.0 - aa_noise_p99 || p95_ci.upper_95 < -3.0 - aa_noise_p95;
+    let fps_gain = average_ci.lower_95 > 1.0 + noise.average_fps_percent
+        && low_ci.lower_95 > 0.5 + noise.low_fps_percent;
+    let supported_gains = SupportedGains {
+        fps: fps_gain,
+        display: display_gain,
+        p95: p95_ci.upper_95 < -3.0 - noise.p95_frametime_percent,
+        p99: p99_ci.upper_95 < -3.0 - noise.p99_frametime_percent,
+    };
     let allowed_fps_loss_percent = if display_gain {
         max_fps_loss
     } else {
         max_fps_loss.min(1.)
     };
-    let stable = aa_noise_is_acceptable
+    let stable = noise.acceptable()
         && input_guard.allows_keep()
         && click_guard.allows_keep()
-        && (fps_gain || smoother || display_gain)
+        && supported_gains.any()
         && average_ci.lower_95 >= -allowed_fps_loss_percent
         && low_ci.lower_95 >= -1.0
         && extreme_ci.lower_95 >= -5.0
-        && display_aa_noise_percent.is_none_or(|n| n <= 5.0)
         && display_p95_delta
             .as_ref()
             .is_none_or(|ci| ci.upper_95 <= 2.0)
@@ -1052,6 +1020,7 @@ pub fn evaluate_with_fps_budget(
     };
 
     Ok(PairedStatisticalExperimentDecision {
+        supported_gains,
         input_guard,
         click_guard,
         allowed_fps_loss_percent,
@@ -1065,11 +1034,11 @@ pub fn evaluate_with_fps_budget(
         p95_frametime_delta: p95_ci,
         p99_frametime_delta: p99_ci,
         frametime_variance_delta: variance_ci,
-        aa_noise_average_fps_percent: aa_noise_average,
-        aa_noise_low_fps_percent: aa_noise_low,
-        aa_noise_p95_frametime_percent: aa_noise_p95,
-        aa_noise_p99_frametime_percent: aa_noise_p99,
-        aa_noise_frametime_variance_percent: aa_noise_variance,
+        aa_noise_average_fps_percent: noise.average_fps_percent,
+        aa_noise_low_fps_percent: noise.low_fps_percent,
+        aa_noise_p95_frametime_percent: noise.p95_frametime_percent,
+        aa_noise_p99_frametime_percent: noise.p99_frametime_percent,
+        aa_noise_frametime_variance_percent: noise.variance_percent,
         sample_count_baseline: baseline.len(),
         paired_blocks: pairs.len(),
     })
@@ -1519,6 +1488,55 @@ mod tests {
             evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 2000, 19),
             Err(AnalysisError::InvalidComparison)
         );
+    }
+
+    #[test]
+    fn preflight_and_final_analysis_share_control_noise_limits() {
+        let (baseline, mut aa, pairs) = paired_samples();
+        let noise = ControlNoise::assess(&baseline, &aa).unwrap();
+        assert!(noise.acceptable());
+        assert_eq!(noise.input_percent, None);
+        let report =
+            evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 1000, 9).unwrap();
+        assert_eq!(
+            report.aa_noise_p99_frametime_percent,
+            noise.p99_frametime_percent
+        );
+        for r in aa.iter_mut().skip(1).step_by(2) {
+            r.p99_frametime_ms *= 1.1;
+        }
+        assert!(!ControlNoise::assess(&baseline, &aa).unwrap().acceptable());
+        assert_ne!(
+            evaluate_paired_statistical_experiment(&baseline, &aa, &pairs, 1000, 9)
+                .unwrap()
+                .decision,
+            ExperimentDecision::Keep
+        );
+    }
+
+    #[test]
+    fn preflight_checks_display_origin_and_only_complete_input_controls() {
+        let (mut baseline, mut aa, _) = paired_samples();
+        assert!(ControlNoise::assess(&baseline, &aa[..3]).is_err());
+        baseline[0].display_p95_ms = Some(6.);
+        assert!(ControlNoise::assess(&baseline, &aa).is_err());
+        for r in baseline.iter_mut().chain(&mut aa) {
+            r.display_p95_ms = Some(6.);
+        }
+        aa[0].display_from_cpu = true;
+        assert!(ControlNoise::assess(&baseline, &aa).is_err());
+        aa[0].display_from_cpu = false;
+        for (i, r) in aa.iter_mut().enumerate() {
+            r.click_timing = Some(InputTiming {
+                observations: 40,
+                p95_ms: if i % 2 == 0 { 10. } else { 12. },
+            });
+        }
+        let noise = ControlNoise::assess(&baseline, &aa).unwrap();
+        assert!(!noise.acceptable());
+        assert_eq!(noise.click_percent, Some(20.));
+        aa[0].click_timing = None;
+        assert!(ControlNoise::assess(&baseline, &aa).unwrap().acceptable());
     }
 
     #[test]

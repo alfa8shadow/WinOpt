@@ -4,6 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, path::Path};
 use winopt_benchmark::{CaptureCoverage, FpsRecord, PresentMonCapture, TimingReport, TrialSeries};
+use winopt_optimizer::RepetitionResult;
 
 const SECONDS: u32 = 30;
 
@@ -35,6 +36,39 @@ pub(super) struct Sample {
     summary: FpsRecord,
     timings: TimingReport,
     coverage: CaptureCoverage,
+}
+
+impl Sample {
+    pub(super) fn repetition(&self) -> Result<RepetitionResult> {
+        repetition(&self.summary, &self.timings)
+    }
+}
+
+pub(super) fn repetition(summary: &FpsRecord, timings: &TimingReport) -> Result<RepetitionResult> {
+    ensure!(
+        timings.present_to_display.is_none() || timings.cpu_to_display.is_none(),
+        "ambiguous display timing origin"
+    );
+    let display = timings
+        .present_to_display
+        .as_ref()
+        .or(timings.cpu_to_display.as_ref());
+    ensure!(
+        display.is_none_or(|d| d.count * 10 >= timings.frames * 9),
+        "insufficient display timing coverage"
+    );
+    Ok(RepetitionResult {
+        input_timing: timings.input_to_photon.as_ref().map(Into::into),
+        click_timing: timings.click_to_photon.as_ref().map(Into::into),
+        display_p95_ms: display.map(|d| d.p95_ms),
+        display_from_cpu: timings.cpu_to_display.is_some(),
+        average_fps: summary.average_fps,
+        one_percent_low_fps: summary.one_percent_low_fps,
+        point_one_percent_low_fps: summary.point_one_percent_low_fps,
+        p95_frametime_ms: summary.p95_frametime_ms,
+        p99_frametime_ms: summary.p99_frametime_ms,
+        frametime_variance_ms2: summary.frametime_variance_ms2,
+    })
 }
 
 pub(super) fn read(path: &Path, pid: u32, series: &TrialSeries) -> Result<Sample> {

@@ -93,3 +93,19 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
     );
     assert_eq!(report["pending_transactions"][0]["state"], "Intent");
 }
+
+#[test]
+fn process_picker_supplies_the_full_identity_required_for_trials() {
+    let output = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+        .arg("--processes")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let processes: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let this = processes
+        .iter()
+        .find(|p| p["pid"] == std::process::id())
+        .unwrap();
+    assert!(this["started_unix_s"].as_u64().is_some_and(|s| s > 0));
+    assert!(this["name"].as_str().is_some_and(|s| !s.is_empty()));
+}

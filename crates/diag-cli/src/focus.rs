@@ -4,14 +4,14 @@ use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-fn foreground(pid: u32) -> Option<bool> {
+pub(super) fn foreground(pid: u32) -> Option<bool> {
     let window = winsafe::HWND::GetForegroundWindow()?;
     let (_, owner) = window.GetWindowThreadProcessId();
     (owner != 0).then(|| owner == pid && window.IsWindowVisible() && !window.IsIconic())
 }
 
 #[cfg(not(windows))]
-fn foreground(_pid: u32) -> Option<bool> {
+pub(super) fn foreground(_pid: u32) -> Option<bool> {
     None
 }
 

@@ -160,3 +160,52 @@ smoothness guardrails. Large regressions trigger rollback; uncertain results
 are inconclusive and also trigger a guarded rollback. If the active power plan
 changes independently during the experiment, WinOpt refuses to overwrite
 that change.
+
+## Repeated Balanced AC EPP study
+
+Use this CLI-only option for a repeatable foreground workload such as a
+looped demo. A study tests one user-selected AC processor energy preference
+on the built-in Balanced plan. Choose an integer from 0 to 100. A lower
+value can increase heat and power use. The study leaves battery preferences
+alone and never retains a candidate. The existing single-pair command
+without `--study` remains available for exploration.
+
+Use `--processes` to identify the game by `pid`, `started_unix_s` and `name`.
+Skip entries whose start time is zero. Fill the placeholders, then run a preview from an
+elevated PowerShell session with a trusted PresentMon console executable.
+
+```powershell
+$study = @('--cpu-epp-trial', '<candidate>', '--study',
+  '--until-exit', '<pid>', '<start-unix-s>', '<game.exe>',
+  '--measure-presentmon', 'C:\Tools\PresentMon\PresentMon.exe',
+  '--max-fps-loss', '1')
+.\winopt-diag.exe @study
+```
+
+Check `original_ac`, the target, AC supply and Balanced status. To explicitly
+authorize the series, replace the placeholder with that original value and
+supply a persistent journal. Use the same arguments as in the preview.
+
+```powershell
+.\winopt-diag.exe @study --expected-ac <original_ac> --database .\winopt.db --approved
+```
+
+Return to the game within 15 seconds. Each capture follows five seconds
+of settling and records 30 seconds. Each pass has three baseline captures,
+four A/A controls, then four balanced pairs. A qualifying result gets a
+second independent pass in reversed order. Allow about nine minutes per
+pass plus recorder startup and analysis. There are at most 30 captures and
+eight temporary changes. Use Ctrl+C for cancellation and wait for recovery.
+
+Each candidate uses a separate journal entry. WinOpt verifies restoration
+before analysing the candidate CSV. Unstable controls stop a pass before
+its first candidate. Failure, cancellation or loss of the selected game or
+AC power ends the study. If recovery is unverified, review the journal
+before another attempt. Raw files stay under `winopt-captures`.
+
+The JSON report includes ordered observations, transaction IDs, A/A noise,
+paired confidence bounds and the confirmation result. `Keep` is the
+statistical outcome for one pass. Check `confirmed_gain` for repeated
+evidence and `verified_final_ac` for the final setting. A budget above 1%
+(up to 10%) requires an improvement in display latency beyond control noise.
+Do not infer physical input latency from these software estimates.
