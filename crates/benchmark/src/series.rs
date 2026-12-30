@@ -66,7 +66,7 @@ impl TrialSeries {
         reader: impl Read,
         pid: u32,
     ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-        parse_csv(reader, Some(Some(pid)), Some(self))
+        parse_csv(reader, Some(Some(pid)), Some(self), usize::MAX)
     }
 
     pub(super) fn bind(

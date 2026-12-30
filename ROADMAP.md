@@ -11,6 +11,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Temporary game sessions, optional watcher, interruption handling and AC checks.
 - [x] Desktop controls for theme, experience level, monitoring, process selection and cancellable power trials.
 - [x] Atomic preparation of snapshots and proposed values, explicit closure of empty intents in GUI and CLI.
+- [x] Import Intel PresentMon 2.6.1 millisecond clocks and separate Present, GPU busy, wait, display, click and input timing distributions.
+- [x] Probe advertised console switches, require independent ETW session names and reject empty or unreadable recordings in GUI and CLI.
 - [x] PresentMon 2.x CPU timing, click and input percentiles, guard against mixed display timing origins.
 - [x] Check timed capture duration and cumulative frame clock drift before comparing power plans or matching slow frames to system activity.
 - [x] Pin one process by PID, name and start time for complete power experiments and automatic sweeps.
@@ -38,7 +40,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 ## Next milestones in priority order
 
 1. **Recovery and correctness.** Verify cross-user behavior beyond the per-user writer lock. Test failures at every database transition and before/after system writes using injected providers. Do not retry unconfirmed restores automatically. Check conflicts across databases and recovery after forced shutdown.
-2. **Capture validity.** Verify installed PresentMon formats and adapt to supported versions. Check scene changes and calibrate clock drift limits with real captures. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
+2. **Capture validity.** Test simultaneous Intel and FrameView sessions on Windows, including cleanup after interruption. Check scene changes and calibrate clock drift limits with real captures. Validate process restarts with a real game in an isolated test session. CSV trial parsing already rejects mixed PIDs, conflicting swap chains and non-increasing timestamps within one file. Validate repeatability across different scenes and machines. Preserve raw observations and confidence bounds.
 3. **Game diagnostics.** Validate quick-check timing on a live game and improve clock alignment. Identify possible CPU/GPU, disk, paging and thermal pressure. Treat correlations as hypotheses. Add ETW DPC/ISR driver attribution and input report timing with explicit consent and overhead checks.
 4. **Practical optimization.** Add documented reversible candidates one at a time. Validate priority trials on an isolated Windows machine, measure helper overhead and verify GUI cancellation with a controlled workload. Validate measured priority comparisons under repeatable load on an isolated machine. Restore on process exit. Respect CPU topology and application restrictions. Benchmark Windows responsiveness and professional workloads as well as games.
 5. **Application experience.** Finish Russian and English messages including failure paths. Test tray wake, focus loss and preference persistence on a live desktop. Add onboarding, keyboard and scaling support. Visual review on real Windows, including small screens. Validate watcher lifecycle and tray exit with a controlled workload. Enable advanced options on demand.

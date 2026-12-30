@@ -107,7 +107,7 @@ by the installed PresentMon/ETW version:
 
 ```powershell
 cargo run -p winopt-diag -- --capture-presentmon `
-  --executable "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --executable "C:\Tools\PresentMon\PresentMon.exe" `
   --output .\capture.csv --process-name game.exe --timed 60
 ```
 
@@ -115,7 +115,7 @@ A repeated experiment with an explicit candidate power plan:
 
 ```powershell
 cargo run -p winopt-diag -- --experiment-run `
-  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
   --timed 30 --repetitions 3 --settle-seconds 10 `
   --approved --database .\winopt.db
@@ -136,7 +136,7 @@ select a measured winner:
 
 ```powershell
 cargo run -p winopt-diag -- --automatic-run --enabled --approved `
-  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --database .\winopt.db `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
 ```

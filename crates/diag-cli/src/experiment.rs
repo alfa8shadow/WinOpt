@@ -7,7 +7,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use winopt_benchmark::{FpsRecord, PresentMonCapture, TrialSeries, diagnose_presentmon_elevation};
+use winopt_benchmark::{FpsRecord, PresentMonCapture, TrialSeries};
 use winopt_optimizer::{
     ExperimentDecision, PairedCaptureOrder, PairedRepetitionResult, RepetitionResult,
     evaluate_with_fps_budget,
@@ -159,17 +159,7 @@ pub(super) fn run_report(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("winopt-captures"));
 
-    let elevation = diagnose_presentmon_elevation(&presentmon);
-    if !elevation.present_elevated {
-        bail!(
-            "{}",
-            elevation
-                .exact_blocker
-                .as_deref()
-                .unwrap_or("PresentMon capture requires an administrator/elevated process")
-        );
-    }
-
+    crate::pair::preflight(&presentmon)?;
     let state = get_state().context("failed to inspect installed Windows power plans")?;
     let original_guid = state
         .active_guid
@@ -992,27 +982,16 @@ fn capture_sample(
     if super::cancelled() {
         bail!("experiment cancelled");
     }
-    let start = unix_ms()?;
-    let mut arguments = vec!["--output_file".to_owned(), output.display().to_string()];
     context.target.verify()?;
-    arguments.extend(["--process_id".to_owned(), context.target.pid.to_string()]);
-    arguments.extend([
-        "--timed".to_owned(),
-        context.capture_seconds.to_string(),
-        "--terminate_after_timed".to_owned(),
-    ]);
-
-    let mut capture =
-        PresentMonCapture::start(context.presentmon.to_path_buf(), output.clone(), &arguments)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let status = capture
-        .wait_cancellable(context.capture_seconds, super::cancelled)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let start = unix_ms()?;
+    let mut capture = PresentMonCapture::timed_pid(
+        context.presentmon,
+        &output,
+        context.target.pid,
+        context.capture_seconds,
+    )?;
+    capture.wait_until(super::cancelled)?;
     let end = unix_ms()?;
-    if !status.success() || !output.is_file() {
-        bail!("PresentMon failed or did not create {}", output.display());
-    }
-
     if context.require_ac && super::detect_ac_power_status() != Some(true) {
         bail!("AC power unavailable after capture");
     }

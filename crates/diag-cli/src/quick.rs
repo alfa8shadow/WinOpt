@@ -192,12 +192,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let exe = option_value(args, "--presentmon").context("expected --presentmon")?;
     let target = GameProcess::resolve(None, Some(pid))?;
     target.check_selection(args)?;
-    if !exe.is_file() {
-        bail!("PresentMon executable not found");
-    }
-    if let Some(reason) = winopt_benchmark::diagnose_presentmon_elevation(&exe).exact_blocker {
-        bail!("{reason}");
-    }
+    crate::pair::preflight(&exe)?;
     let dir =
         option_value(args, "--capture-dir").unwrap_or_else(|| PathBuf::from("winopt-captures"));
     fs::create_dir_all(&dir)?;
@@ -209,15 +204,6 @@ pub fn run(args: &[String]) -> Result<()> {
     if output.try_exists()? {
         bail!("capture already exists");
     }
-    let arguments = vec![
-        "--output_file".into(),
-        output.display().to_string(),
-        "--process_id".into(),
-        pid.to_string(),
-        "--timed".into(),
-        seconds.to_string(),
-        "--terminate_after_timed".into(),
-    ];
     let mut system = System::new()?;
     refresh(&mut system);
     if cancelled() {
@@ -227,15 +213,16 @@ pub fn run(args: &[String]) -> Result<()> {
     io.update(&system, &target, &[0, pid, std::process::id()]);
     let mut load = Vec::new();
     let mut previous = 0.;
+    target.verify()?;
+    let mut capture = PresentMonCapture::timed_pid(&exe, &output, pid, seconds)?;
     let start = Instant::now();
-    let mut capture = PresentMonCapture::start(&exe, &output, &arguments)?;
     let excluded = [
         0,
         pid,
         std::process::id(),
         capture.recorder_pid().unwrap_or_default(),
     ];
-    let status = capture.wait_cancellable(seconds, || {
+    capture.wait_until(|| {
         if cancelled() {
             return true;
         }
@@ -247,7 +234,7 @@ pub fn run(args: &[String]) -> Result<()> {
         false
     })?;
     let elapsed = start.elapsed().as_secs_f64();
-    if !status.success() || cancelled() {
+    if cancelled() {
         bail!("capture failed or cancelled");
     }
     if elapsed - previous >= 0.3 {

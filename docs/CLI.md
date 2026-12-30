@@ -13,7 +13,7 @@ cargo run -p winopt-diag -- --profile-detect .\profiles
 cargo run -p winopt-diag -- --benchmark .\capture.csv
 cargo run -p winopt-diag -- --automatic-status --enabled --policy balanced
 cargo run -p winopt-diag -- --automatic-run --enabled --approved `
-  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --database .\winopt.db `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
 ```
@@ -98,14 +98,36 @@ cargo run -p winopt-diag -- --registry-set HKCU <key> <value> dword <number> --a
 cargo run -p winopt-diag -- --registry-restore <transaction-id> --approved --database .\winopt.db
 ```
 
-PresentMon capture requires an elevated shell for ETW capture:
+## Check the recorder and capture one process
+
+Choose a trusted console executable. The paths below are examples. Run
+`--presentmon-status` first. It invokes the executable with `--help`,
+reads both output streams and reports the advertised options, version when
+available, elevation and any blocker for timed PID capture. Some versions
+return a nonzero help status. A compatible option list does not guarantee
+ETW access or any frames from the selected game.
+
+```powershell
+cargo run -p winopt-diag -- --presentmon-status --executable "C:\Tools\PresentMon\PresentMon.exe"
+```
+
+For recording, use an elevated PowerShell session, a fresh CSV path and
+the PID of the running game. WinOpt does not request elevation automatically.
 
 ```powershell
 cargo run -p winopt-diag -- --capture-presentmon `
-  --executable "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --executable "C:\Tools\PresentMon\PresentMon.exe" `
   --output .\capture.csv --process-id <pid> --timed 60
 ```
 
+Every recording gets a new `--session_name`. The console statistics switch
+`--no_console_stats` is added when available. Keep other monitors running.
+WinOpt will refuse a recorder that lacks named sessions. If the FrameView
+build exits successfully with an empty file, check the PID and try the
+standalone Intel PresentMon 2.6.1 console. Existing files are protected.
+A cancelled or failed capture can leave an incomplete file. Use a new name
+for the retry. Diagnostics include the session, exit status, CSV path and
+a bounded excerpt of recorder output when available.
 
 ## Repeated experiment with persisted results
 
@@ -114,7 +136,7 @@ from `--power-status`; WinOpt does not select a power plan silently.
 
 ```powershell
 cargo run -p winopt-diag -- --experiment-run `
-  --presentmon "C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe" `
+  --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
   --timed 30 --repetitions 3 --settle-seconds 10 `
   --capture-dir .\winopt-captures `

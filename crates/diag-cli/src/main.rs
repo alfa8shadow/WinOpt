@@ -47,6 +47,7 @@ fn main() -> Result<()> {
         Some(
             "--automatic-run"
                 | "--experiment-run"
+                | "--capture-presentmon"
                 | "--quick-check"
                 | "--game-load"
                 | "--background-trial"
@@ -238,6 +239,10 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
         .context("usage: winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv> [--process-name <game.exe>] [--process-id <pid>] [--timed <seconds>]")?;
     let output = option_value(args, "--output")
         .context("--capture-presentmon requires --output <capture.csv>")?;
+    if option_text(args, "--process-name").is_some() && option_text(args, "--process-id").is_some()
+    {
+        bail!("choose either --process-name or --process-id");
+    }
     let mut capture_args = vec!["--output_file".to_owned(), output.display().to_string()];
     if let Some(process_name) = option_text(args, "--process-name") {
         capture_args.push("--process_name".to_owned());
@@ -264,26 +269,8 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
         capture_args.push("--terminate_on_proc_exit".to_owned());
     }
 
-    let mut capture = PresentMonCapture::start(&executable, &output, &capture_args)
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let status = match option_text(args, "--timed") {
-        Some(v) => capture.wait_timed(v.parse()?),
-        None => capture.wait(),
-    }
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if !status.success() {
-        bail!(
-            "PresentMon capture exited unsuccessfully ({}): {}",
-            status,
-            output.display()
-        );
-    }
-    if !output.is_file() {
-        bail!(
-            "PresentMon reported success but did not create output file: {}",
-            output.display()
-        );
-    }
+    let mut capture = PresentMonCapture::start(&executable, &output, &capture_args)?;
+    capture.wait_until(cancelled)?;
     let (frames, timings) = winopt_benchmark::read_timings(&output, PresentMonFormat::Csv)
         .with_context(|| {
             format!(
@@ -339,6 +326,8 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "capture_status": "completed","timings":timings,
+            "etw_session": capture.session_name(),
+            "presentmon_version": capture.version(),
             "presentmon_executable": capture.executable(),
             "output": capture.output(),
             "raw_frame_count": frames.len(),
@@ -435,14 +424,21 @@ fn presentmon_status(args: &[String]) -> Result<()> {
         PathBuf::from(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe")
     });
     let diagnostic = winopt_benchmark::diagnose_presentmon_elevation(&executable);
+    let probe = winopt_benchmark::probe_presentmon(&executable);
+    let incompatibility = match &probe {
+        Ok(caps) => caps.check_timed_pid().err().map(|e| e.to_string()),
+        Err(error) => Some(error.to_string()),
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "presentmon": diagnostic.presentmon_path,
             "elevated": diagnostic.present_elevated,
             "elevation_required": !diagnostic.present_elevated,
-            "exact_blocker": diagnostic.exact_blocker,
-            "manual_launch": "Run PowerShell as Administrator, then execute: cargo run -p winopt-diag -- --capture-presentmon --executable \"C:\\Program Files\\NVIDIA Corporation\\FrameViewSDK\\bin\\PresentMon_x64.exe\" --output <capture.csv> --process-id <pid> --timed <seconds>",
+            "timed_pid_supported": incompatibility.is_none(),
+            "capabilities": probe.ok(),
+            "exact_blocker": incompatibility.or(diagnostic.exact_blocker),
+            "manual_launch": "Specify a trusted Intel PresentMon console executable with --executable, a new CSV with --output, and the game PID with --process-id.",
         }))?
     );
     Ok(())

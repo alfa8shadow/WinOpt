@@ -12,6 +12,7 @@ pub(super) fn preflight(exe: &Path) -> Result<()> {
     if let Some(reason) = winopt_benchmark::diagnose_presentmon_elevation(exe).exact_blocker {
         bail!("{reason}");
     }
+    winopt_benchmark::probe_presentmon(exe)?.check_timed_pid()?;
     Ok(())
 }
 
@@ -22,18 +23,11 @@ pub(super) fn record(
     mut ended: impl FnMut() -> bool,
 ) -> Result<()> {
     ensure!(!cancelled() && !ended(), "trial stopped before recording");
-    let args = [
-        "--output_file".into(),
-        path.display().to_string(),
-        "--process_id".into(),
-        game.pid.to_string(),
-        "--timed".into(),
-        SECONDS.to_string(),
-        "--terminate_after_timed".into(),
-    ];
-    let mut capture = PresentMonCapture::start(exe, path, &args)?;
-    let status = capture.wait_cancellable(SECONDS, || cancelled() || ended())?;
-    ensure!(status.success() && !cancelled(), "recording stopped");
+    game.verify()?;
+    let mut capture = PresentMonCapture::timed_pid(exe, path, game.pid, SECONDS)?;
+    capture.wait_until(|| cancelled() || ended())?;
+    ensure!(!cancelled(), "recording stopped");
+    game.verify()?;
     Ok(())
 }
 

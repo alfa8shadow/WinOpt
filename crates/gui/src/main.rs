@@ -1,3 +1,4 @@
+mod capture;
 mod comparison;
 mod monitoring;
 mod preferences;
@@ -20,8 +21,8 @@ use std::{
 use sysinfo::{ProcessesToUpdate, System};
 use tracing::info;
 use winopt_benchmark::{
-    FpsRecord, FrameRecord, PresentMonCapture, PresentMonFormat, TimingReport,
-    diagnose_presentmon_elevation, read_timings,
+    FpsRecord, FrameRecord, PresentMonFormat, TimingReport, diagnose_presentmon_elevation,
+    read_timings,
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
 use winopt_hardware::HardwareReport;
@@ -398,7 +399,7 @@ struct WinOptApp {
     capture_duration: u32,
     capture_status: Option<String>,
     capture_running: bool,
-    active_capture: Option<PresentMonCapture>,
+    active_capture: Option<capture::Job>,
     power_status: Option<PowerPlanState>,
     power_error: Option<String>,
     power_database_path: String,
@@ -504,7 +505,7 @@ impl WinOptApp {
             presentmon_executable:
                 r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"
                     .to_owned(),
-            capture_output: "winopt-capture.csv".to_owned(),
+            capture_output: String::new(),
             capture_duration: 60,
             capture_status: None,
             capture_running: false,
@@ -1118,50 +1119,44 @@ impl WinOptApp {
             return;
         };
         let executable = self.presentmon_executable.trim().to_owned();
-        let output = self.capture_output.trim().to_owned();
-        if executable.is_empty() || output.is_empty() {
+        let output = if self.capture_output.trim().is_empty() {
+            match unix_ms() {
+                Ok(now) => format!("winopt-capture-{}-{now}.csv", std::process::id()),
+                Err(e) => {
+                    self.capture_status = Some(e);
+                    return;
+                }
+            }
+        } else {
+            self.capture_output.trim().to_owned()
+        };
+        if executable.is_empty() {
             self.capture_status =
-                Some("PresentMon executable and capture output are required.".to_owned());
+                Some("Select the Intel PresentMon console executable.".to_owned());
             return;
         }
-        let arguments = vec![
-            "--output_file".to_owned(),
-            output.clone(),
-            "--process_id".to_owned(),
-            process.pid.to_string(),
-            "--timed".to_owned(),
-            self.capture_duration.to_string(),
-            "--terminate_after_timed".to_owned(),
-        ];
-        match PresentMonCapture::start(&executable, &output, &arguments) {
-            Ok(capture) => {
-                self.active_capture = Some(capture);
-                self.capture_running = true;
-                self.benchmark_path = output;
-                self.capture_status = Some(format!(
-                    "Capture started for {} (PID {}).",
-                    process.name, process.pid
-                ));
-            }
-            Err(error) => {
-                self.capture_running = false;
-                self.capture_status = Some(format!("Capture failed to start: {error}"));
-            }
-        }
+        self.capture_status = Some(format!(
+            "{} · {} (PID {})",
+            self.tr(
+                "Проверка PresentMon и запись",
+                "Checking PresentMon and recording"
+            ),
+            process.name,
+            process.pid
+        ));
+        self.active_capture = Some(capture::Job::start(
+            executable,
+            output,
+            process,
+            self.capture_duration,
+        ));
+        self.capture_running = true;
     }
 
     fn stop_benchmark_capture(&mut self) {
-        if let Some(capture) = &mut self.active_capture {
-            match capture.stop() {
-                Ok(()) => {
-                    self.capture_running = false;
-                    self.capture_status =
-                        Some("Capture stopped; validate and import the output CSV.".to_owned());
-                }
-                Err(error) => {
-                    self.capture_status = Some(format!("Capture stop failed: {error}"));
-                }
-            }
+        if let Some(capture) = &self.active_capture {
+            capture.cancel();
+            self.capture_status = Some(self.tr("Остановка записи…", "Stopping recording…").into());
         }
     }
 
@@ -1244,13 +1239,18 @@ impl WinOptApp {
                 self.selected_section = Section::Optimizer;
             }
         }
+        ui.small(self.tr(
+            "Если FrameView не записывает кадры, укажите консольный Intel PresentMon 2.6.1. Закрывать NVIDIA App не нужно.",
+            "If FrameView records no frames, select the Intel PresentMon 2.6.1 console executable. You can leave NVIDIA App running.",
+        ));
         ui.horizontal(|ui| {
             ui.label(self.tr("Путь к PresentMon.exe", "PresentMon executable:"));
             ui.text_edit_singleline(&mut self.presentmon_executable);
         });
         ui.horizontal(|ui| {
             ui.label(self.tr("Файл для записи CSV", "Capture CSV:"));
-            ui.text_edit_singleline(&mut self.capture_output);
+            let hint = self.tr("Авто · новый CSV", "Auto · new CSV");
+            ui.add(egui::TextEdit::singleline(&mut self.capture_output).hint_text(hint));
             ui.label(self.tr("Секунды", "Duration seconds:"));
             ui.add(egui::DragValue::new(&mut self.capture_duration).range(1..=3600));
         });
@@ -2582,19 +2582,23 @@ impl eframe::App for WinOptApp {
             self.power_approved = false;
             self.profile_approved = false;
         }
-        if self.capture_running
-            && let Some(capture) = &mut self.active_capture
-            && !capture.is_running()
-        {
+        if let Some(result) = self.active_capture.as_mut().and_then(capture::Job::poll) {
             self.capture_running = false;
             self.active_capture = None;
-            self.capture_status = Some(
-                self.tr(
-                    "Запись завершена. Проверьте полученный CSV.",
-                    "Recording finished. Check the output CSV.",
-                )
-                .into(),
-            );
+            self.capture_status = Some(match result {
+                Ok(path) => {
+                    self.benchmark_path = path;
+                    self.tr(
+                        "Запись завершена. Проверьте полученный CSV.",
+                        "Recording finished. Check the output CSV.",
+                    )
+                    .into()
+                }
+                Err(error) => format!(
+                    "{} · {error}",
+                    self.tr("Запись не завершена", "Recording incomplete")
+                ),
+            });
         }
         self.refresh_readings();
 

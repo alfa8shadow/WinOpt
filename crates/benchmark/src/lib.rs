@@ -2,16 +2,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{BufReader, Read},
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    path::Path,
+    process::Command,
 };
 
-#[derive(Debug)]
-pub struct PresentMonCapture {
-    executable: PathBuf,
-    output: PathBuf,
-    child: Option<Child>,
-}
+mod capture;
+pub use capture::{PresentMonCapabilities, PresentMonCapture, probe_presentmon};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElevationDiagnostic {
@@ -67,137 +63,6 @@ fn query_elevation() -> bool {
             .trim()
             .eq_ignore_ascii_case("True"),
         _ => false,
-    }
-}
-
-impl PresentMonCapture {
-    pub fn start(
-        executable: impl Into<PathBuf>,
-        output: impl Into<PathBuf>,
-        arguments: &[String],
-    ) -> Result<Self, BenchmarkError> {
-        let executable = executable.into();
-        let output = output.into();
-        if !executable.is_file() {
-            return Err(BenchmarkError::CaptureUnavailable(format!(
-                "PresentMon executable was not found: {}",
-                executable.display()
-            )));
-        }
-        if !is_elevated() {
-            let diagnostic = diagnose_presentmon_elevation(&executable);
-            return Err(BenchmarkError::CaptureUnavailable(
-                diagnostic.exact_blocker.unwrap_or_else(|| {
-                    "PresentMon requires elevated ETW capture permissions".to_owned()
-                }),
-            ));
-        }
-        if output.as_os_str().is_empty() {
-            return Err(BenchmarkError::CaptureUnavailable(
-                "capture output path is empty".to_owned(),
-            ));
-        }
-        let mut command = Command::new(&executable);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        command
-            .args(arguments)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null());
-        let child = command
-            .spawn()
-            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))?;
-        Ok(Self {
-            executable,
-            output,
-            child: Some(child),
-        })
-    }
-
-    pub fn recorder_pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
-    }
-
-    pub fn executable(&self) -> &Path {
-        &self.executable
-    }
-
-    pub fn output(&self) -> &Path {
-        &self.output
-    }
-
-    pub fn wait_timed(&mut self, seconds: u32) -> Result<ExitStatus, BenchmarkError> {
-        self.wait_cancellable(seconds, || false)
-    }
-    pub fn wait_cancellable(
-        &mut self,
-        seconds: u32,
-        mut cancel: impl FnMut() -> bool,
-    ) -> Result<ExitStatus, BenchmarkError> {
-        let started = std::time::Instant::now();
-        loop {
-            if cancel() {
-                self.stop()?;
-                return Err(BenchmarkError::CaptureUnavailable(
-                    "capture cancelled".into(),
-                ));
-            }
-            let child = self
-                .child
-                .as_mut()
-                .ok_or(BenchmarkError::CaptureNotRunning)?;
-            if let Some(status) = child.try_wait()? {
-                self.child = None;
-                return Ok(status);
-            }
-            if started.elapsed().as_secs() >= u64::from(seconds) + 15 {
-                self.stop()?;
-                return Err(BenchmarkError::CaptureUnavailable(
-                    "PresentMon timed out".into(),
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-
-    pub fn wait(&mut self) -> Result<ExitStatus, BenchmarkError> {
-        let child = self
-            .child
-            .as_mut()
-            .ok_or(BenchmarkError::CaptureNotRunning)?;
-        child
-            .wait()
-            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))
-    }
-
-    pub fn stop(&mut self) -> Result<(), BenchmarkError> {
-        let child = self
-            .child
-            .as_mut()
-            .ok_or(BenchmarkError::CaptureNotRunning)?;
-        child
-            .kill()
-            .map_err(|error| BenchmarkError::CaptureUnavailable(error.to_string()))?;
-        let _ = child.wait();
-        self.child = None;
-        Ok(())
-    }
-
-    pub fn is_running(&mut self) -> bool {
-        match &mut self.child {
-            Some(child) => match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.child = None;
-                    false
-                }
-                Ok(None) => true,
-                Err(_) => false,
-            },
-            None => false,
-        }
     }
 }
 
@@ -468,14 +333,14 @@ impl PresentMonFrameMetrics {
 pub fn parse_presentmon_metrics_csv(
     reader: impl Read,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, None, None)
+    parse_csv(reader, None, None, usize::MAX)
 }
 /// Experiments require an identifiable single stream over the full capture.
 pub fn parse_trial(
     reader: impl Read,
     pid: Option<u32>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, Some(pid), None)
+    parse_csv(reader, Some(pid), None, usize::MAX)
 }
 // Pair the Present clock with MsBetweenPresents when both clocks are exported.
 // Absolute QPC ticks and date strings require conversion information we lack.
@@ -506,6 +371,7 @@ fn parse_csv(
     reader: impl Read,
     trial: Option<Option<u32>>,
     series: Option<&TrialSeries>,
+    max_rows: usize,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
@@ -554,6 +420,7 @@ fn parse_csv(
 
     let metrics = reader
         .records()
+        .take(max_rows)
         .map(|row| {
             let row = row?;
             let optional_number = |index: Option<usize>, name: &'static str| {
