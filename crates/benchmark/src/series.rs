@@ -108,13 +108,13 @@ impl TrialSeries {
         reader: impl Read,
         pid: u32,
     ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-        parse_csv(reader, Some(Some(pid)), Some(self), usize::MAX)
+        parse_csv(reader, super::CsvPurpose::Trial(Some(pid), Some(self)))
     }
 
     pub(super) fn bind(
         &self,
         headers: &StringRecord,
-        clock: usize,
+        clock: &str,
         interval: usize,
         signature: Signature,
         chain: Option<String>,
@@ -126,7 +126,7 @@ impl TrialSeries {
         let stream = Stream {
             pid: pid.ok_or(BenchmarkError::MissingField("ProcessID"))?,
             chain: chain.map(|v| v.to_ascii_lowercase()),
-            clock: headers[clock].to_ascii_lowercase(),
+            clock: clock.to_owned(),
             interval: headers[interval].to_ascii_lowercase(),
             presentation: signature
                 .values

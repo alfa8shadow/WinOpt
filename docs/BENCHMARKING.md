@@ -75,7 +75,12 @@ clock `TimeInMs` to seconds for the timeline and uses `MsBetweenPresents`
 for application FPS, including presents that never reached the screen.
 `CPUStartTimeInMs` and the older `CPUStartTime` are fallback clocks in
 milliseconds. Explicit seconds remain seconds. Raw QPC ticks require an
-external frequency and cannot be substituted for seconds.
+external frequency and cannot be substituted for seconds. The 2.6.1
+`--qpc_time_ms` layout has a special case. When `CPUStartQPCTimeInMs`
+and `MsBetweenPresents` are both present, the Intel CSV writer writes the
+Present timestamp in milliseconds under the `TimeInSeconds` heading.
+WinOpt distinguishes this layout by its columns, without guessing from
+the magnitude of a timestamp.
 
 `MsBetweenDisplayChange` measures the preceding display interval.
 `MsUntilDisplayed` starts at Present, whereas `DisplayLatency` starts at CPU

@@ -171,3 +171,25 @@ fn gpu_total_with_missing_busy_time_does_not_imply_saturation() {
     );
     assert_eq!(report.gpu_assessment.usable_samples, 0);
 }
+
+#[test]
+fn identify_intel_qpc_milliseconds_layout_without_estimating_tick_frequency() {
+    let csv = "ProcessID,TimeInSeconds,MsBetweenPresents,CPUStartQPCTimeInMs\n42,1500,5,901500\n42,1505,5,901505\n";
+    let series = TrialSeries::default();
+    let rows = series.parse(csv.as_bytes(), 42).unwrap();
+    assert_eq!(rows[0].frame.timestamp_seconds, 1.5);
+    assert_eq!(rows[1].frame.timestamp_seconds, 1.505);
+    let explicit_seconds = csv.replace("CPUStartQPCTimeInMs", "CPUStartTimeInMs");
+    let rows = parse_presentmon_metrics_csv(explicit_seconds.as_bytes()).unwrap();
+    assert_eq!(rows[0].frame.timestamp_seconds, 1500.);
+    assert!(series.parse(explicit_seconds.as_bytes(), 42).is_err());
+    let json = br#"[{"CPUStartQPCTime":2500,"FrameTime":5}]"#;
+    assert_eq!(
+        parse_presentmon_metrics_json(&json[..]).unwrap()[0]
+            .frame
+            .timestamp_seconds,
+        2.5
+    );
+    let ticks = b"CPUStartQPC,FrameTime\n500,5\n";
+    assert!(parse_presentmon_metrics_csv(&ticks[..]).is_err());
+}

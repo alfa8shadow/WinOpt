@@ -22,7 +22,7 @@ use sysinfo::{ProcessesToUpdate, System};
 use tracing::info;
 use winopt_benchmark::{
     FpsRecord, FrameRecord, PresentMonFormat, TimingReport, diagnose_presentmon_elevation,
-    read_timings,
+    read_timings_for,
 };
 use winopt_gpu::{GpuProbeResult, GpuSampler};
 use winopt_hardware::HardwareReport;
@@ -388,6 +388,8 @@ struct WinOptApp {
     restore_error: Option<String>,
     process_filter: String,
     benchmark_path: String,
+    benchmark_pid: String,
+    benchmark_chain: String,
     timings: Option<TimingReport>,
     benchmark_summary: Option<FpsRecord>,
     benchmark_frames: Option<Vec<FrameRecord>>,
@@ -496,6 +498,8 @@ impl WinOptApp {
             restore_error: None,
             process_filter: String::new(),
             benchmark_path: String::new(),
+            benchmark_pid: String::new(),
+            benchmark_chain: String::new(),
             timings: None,
             benchmark_summary: None,
             benchmark_frames: None,
@@ -1109,6 +1113,13 @@ impl WinOptApp {
         ));
     }
 
+    fn clear_analysis(&mut self) {
+        self.timings = None;
+        self.benchmark_frames = None;
+        self.benchmark_summary = None;
+        self.benchmark_error = None;
+    }
+
     fn start_benchmark_capture(&mut self) {
         let Some(index) = self.benchmark_selected_process else {
             self.capture_status = Some("Select a running process first.".to_owned());
@@ -1274,10 +1285,27 @@ impl WinOptApp {
         if let Some(status) = &self.capture_status {
             ui.label(status);
         }
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Файл PresentMon", "PresentMon file:"));
-            ui.text_edit_singleline(&mut self.benchmark_path);
+        let mut changed = ui
+            .horizontal(|ui| {
+                ui.label(self.tr("Файл PresentMon", "PresentMon file"));
+                ui.text_edit_singleline(&mut self.benchmark_path).changed()
+            })
+            .inner;
+        ui.collapsing(self.tr("Выбор процесса и цепочки вывода", "Process and swap chain selection"), |ui| {
+            ui.small(self.tr(
+                "Если в файле несколько потоков, укажите ProcessID и при необходимости SwapChainAddress из записи.",
+                "For a file with multiple streams, enter the recorded ProcessID and, if needed, SwapChainAddress.",
+            ));
+            ui.horizontal(|ui| {
+                ui.label("ProcessID");
+                changed |= ui.add(egui::TextEdit::singleline(&mut self.benchmark_pid).desired_width(80.)).changed();
+                ui.label("SwapChainAddress");
+                changed |= ui.add(egui::TextEdit::singleline(&mut self.benchmark_chain).desired_width(140.)).changed();
+            });
         });
+        if changed {
+            self.clear_analysis();
+        }
         if ui
             .button(self.tr("Проанализировать запись", "Summarize measured file"))
             .clicked()
@@ -1298,7 +1326,23 @@ impl WinOptApp {
                     }
                     _ => PresentMonFormat::Csv,
                 };
-                match read_timings(path, format) {
+                let pid = self.benchmark_pid.trim();
+                let chain = self.benchmark_chain.trim();
+                let parsed = if pid.is_empty() {
+                    Ok(None)
+                } else {
+                    pid.parse::<u32>().map(Some)
+                };
+                let result = parsed
+                    .map_err(|_| {
+                        self.tr("Проверьте PID из файла.", "Check the recorded PID.")
+                            .to_owned()
+                    })
+                    .and_then(|pid| {
+                        read_timings_for(path, format, pid, (!chain.is_empty()).then_some(chain))
+                            .map_err(|e| e.to_string())
+                    });
+                match result {
                     Ok((frames, timings)) => {
                         match FpsRecord::from_timed_frames(&frames, &timings) {
                             Ok(summary) => {
@@ -2588,6 +2632,9 @@ impl eframe::App for WinOptApp {
             self.capture_status = Some(match result {
                 Ok(path) => {
                     self.benchmark_path = path;
+                    self.benchmark_pid.clear();
+                    self.benchmark_chain.clear();
+                    self.clear_analysis();
                     self.tr(
                         "Запись завершена. Проверьте полученный CSV.",
                         "Recording finished. Check the output CSV.",

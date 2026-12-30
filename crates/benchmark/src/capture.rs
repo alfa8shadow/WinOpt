@@ -477,7 +477,7 @@ impl PresentMonCapture {
             return Err(empty());
         }
         // Check the schema and the first frame here. Consumers parse the full file once.
-        if super::parse_csv(file, None, None, 1)
+        if super::parse_csv(file, super::CsvPurpose::First)
             .map_err(|e| failure(&e.to_string()))?
             .is_empty()
         {

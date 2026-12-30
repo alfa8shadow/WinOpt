@@ -327,14 +327,14 @@ impl PresentMonFrameMetrics {
 pub fn parse_presentmon_metrics_csv(
     reader: impl Read,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, None, None, usize::MAX)
+    parse_csv(reader, CsvPurpose::Raw)
 }
 /// Experiments require an identifiable single stream over the full capture.
 pub fn parse_trial(
     reader: impl Read,
     pid: Option<u32>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    parse_csv(reader, Some(pid), None, usize::MAX)
+    parse_csv(reader, CsvPurpose::Trial(pid, None))
 }
 // Pair the Present clock with MsBetweenPresents when both clocks are exported.
 // Absolute QPC ticks and date strings require conversion information we lack.
@@ -346,7 +346,27 @@ const CLOCKS: &[(&str, f64)] = &[
     ("CPUStartTimeInSeconds", 1.),
     ("CPUStartTimeInMs", 1000.),
     ("CPUStartTime", 1000.),
+    ("CPUStartQPCTimeInMs", 1000.),
+    ("CPUStartQPCTime", 1000.),
 ];
+
+fn clock<T>(find: impl Fn(&str) -> Option<T>) -> Result<(T, f64, &'static str), BenchmarkError> {
+    for &(name, divisor) in CLOCKS {
+        if let Some(value) = find(name) {
+            // Intel 2.6.1 CsvOutput.cpp labels the Present clock TimeInSeconds
+            // under --qpc_time_ms, yet writes milliseconds. Identify this
+            // layout from its CPU clock, never from timestamp magnitudes.
+            if name == "TimeInSeconds"
+                && find("CPUStartQPCTimeInMs").is_some()
+                && find("MsBetweenPresents").is_some()
+            {
+                return Ok((value, 1000., "PresentQpcMs"));
+            }
+            return Ok((value, divisor, name));
+        }
+    }
+    Err(BenchmarkError::MissingField(NO_CLOCK))
+}
 const NO_CLOCK: &str = "TimeInMs, TimeInSeconds or CPUStartTime (use the default PresentMon clock, without QPC or date-time flags)";
 const INTERVALS: &[&str] = &[
     "MsBetweenPresents",
@@ -359,28 +379,43 @@ fn missing(text: &str) -> bool {
     v.is_empty() || v.eq_ignore_ascii_case("NA") || v.eq_ignore_ascii_case("N/A")
 }
 mod series;
+mod stream;
+use stream::Selection;
+
+enum CsvPurpose<'a> {
+    Raw,
+    First,
+    Summary(Selection<'a>),
+    Trial(Option<u32>, Option<&'a TrialSeries>),
+}
 pub use series::TrialSeries;
 fn parse_csv(
     reader: impl Read,
-    trial: Option<Option<u32>>,
-    series: Option<&TrialSeries>,
-    max_rows: usize,
+    purpose: CsvPurpose<'_>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    let max_rows = if matches!(purpose, CsvPurpose::First) {
+        1
+    } else {
+        usize::MAX
+    };
+    let (trial, series, mut selection) = match purpose {
+        CsvPurpose::Trial(pid, series) => (Some(pid), series, None),
+        CsvPurpose::Summary(filter) => (None, None, Some(filter)),
+        _ => (None, None, None),
+    };
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
         .flexible(true)
         .from_reader(reader);
     let headers = reader.headers()?.clone();
+    let app_index = find_header(&headers, &["Application"]);
     let pid_index = find_header(&headers, &["ProcessID", "ProcessId", "PID"]);
     let chain_index = find_header(&headers, &["SwapChainAddress", "SwapChain"]);
     let mut signature = trial.map(|_| series::Signature::new(&headers));
     let mut observed_pid = trial.flatten();
     let mut chain: Option<String> = None;
     let mut previous: Option<f64> = None;
-    let (timestamp_index, divisor) = CLOCKS
-        .iter()
-        .find_map(|&(name, divisor)| find_header(&headers, &[name]).map(|index| (index, divisor)))
-        .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
+    let (timestamp_index, divisor, clock_name) = clock(|name| find_header(&headers, &[name]))?;
     let frame_time_index = find_header(&headers, INTERVALS)
         .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
     let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
@@ -411,6 +446,15 @@ fn parse_csv(
         .take(max_rows)
         .map(|row| {
             let row = row?;
+            if let Some(selection) = &mut selection
+                && !selection.accepts(
+                    pid_index.and_then(|i| row.get(i)),
+                    app_index.and_then(|i| row.get(i)),
+                    chain_index.and_then(|i| row.get(i)),
+                )?
+            {
+                return Ok(None);
+            }
             let optional_number = |index: Option<usize>, name: &'static str| {
                 index
                     .and_then(|column| row.get(column))
@@ -505,8 +549,9 @@ fn parse_csv(
                 }
                 previous = Some(ts);
             }
-            Ok(metrics)
+            Ok(Some(metrics))
         })
+        .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, BenchmarkError>>()?;
     if trial.is_some()
         && (displayed_index.is_some() || latency.is_some() || between_display_change_ms.is_some())
@@ -516,7 +561,7 @@ fn parse_csv(
     if let (Some(series), Some(signature)) = (series, signature) {
         series.bind(
             &headers,
-            timestamp_index,
+            clock_name,
             frame_time_index,
             signature,
             chain,
@@ -529,6 +574,13 @@ fn parse_csv(
 /// Parse JSON PresentMon events while retaining optional CPU/GPU timing fields.
 pub fn parse_presentmon_metrics_json(
     reader: impl Read,
+) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
+    parse_json(reader, None)
+}
+
+fn parse_json(
+    reader: impl Read,
+    mut selection: Option<Selection<'_>>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
     let value: serde_json::Value = serde_json::from_reader(reader)?;
     let rows = match &value {
@@ -547,6 +599,11 @@ pub fn parse_presentmon_metrics_json(
     rows.iter()
         .map(|row| {
             let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
+            if let Some(selection) = &mut selection
+                && !selection.accepts_json(object)?
+            {
+                return Ok(None);
+            }
             let text = |aliases: &[&str]| {
                 find_json_value(object, aliases)
                     .and_then(|v| v.as_str())
@@ -566,10 +623,7 @@ pub fn parse_presentmon_metrics_json(
                         other => other,
                     })
             };
-            let (time, divisor) = CLOCKS
-                .iter()
-                .find_map(|&(name, divisor)| find_json_value(object, &[name]).map(|v| (v, divisor)))
-                .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
+            let (time, divisor, _) = clock(|name| find_json_value(object, &[name]))?;
             let dropped = find_json_value(object, &["Dropped", "dropped"])
                 .filter(|value| !value.is_null() && !value.as_str().is_some_and(missing))
                 .map(parse_bool_value)
@@ -627,8 +681,9 @@ pub fn parse_presentmon_metrics_json(
                 )?,
             };
             metrics.validate()?;
-            Ok(metrics)
+            Ok(Some(metrics))
         })
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -877,11 +932,28 @@ pub fn read_timings(
     path: impl AsRef<Path>,
     format: PresentMonFormat,
 ) -> Result<(Vec<FrameRecord>, TimingReport), BenchmarkError> {
+    read_timings_for(path, format, None, None)
+}
+
+/// Select before parsing metrics. Never average unrelated processes or swap
+/// chains, even if the user requests only one PID from a system-wide trace.
+pub fn read_timings_for(
+    path: impl AsRef<Path>,
+    format: PresentMonFormat,
+    pid: Option<u32>,
+    chain: Option<&str>,
+) -> Result<(Vec<FrameRecord>, TimingReport), BenchmarkError> {
     let reader = BufReader::new(File::open(path)?);
+    let selection = Selection::new(pid, chain)?;
     let metrics = match format {
-        PresentMonFormat::Csv => parse_presentmon_metrics_csv(reader)?,
-        PresentMonFormat::Json => parse_presentmon_metrics_json(reader)?,
+        PresentMonFormat::Csv => parse_csv(reader, CsvPurpose::Summary(selection))?,
+        PresentMonFormat::Json => parse_json(reader, Some(selection))?,
     };
+    if metrics.is_empty() {
+        return Err(BenchmarkError::InvalidFrame(
+            "no frames match the selected process and swap chain".into(),
+        ));
+    }
     let report = TimingReport::from_metrics(&metrics);
     Ok((metrics.into_iter().map(|m| m.frame).collect(), report))
 }

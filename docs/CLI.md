@@ -98,6 +98,22 @@ cargo run -p winopt-diag -- --registry-set HKCU <key> <value> dword <number> --a
 cargo run -p winopt-diag -- --registry-restore <transaction-id> --approved --database .\winopt.db
 ```
 
+## Select a stream in a saved file
+
+The CSV and JSON summary commands require one recorded process and one
+swap chain. For a system-wide trace, copy the identifiers from the file,
+even if the game has since exited. The same filters are available under
+**Process and swap chain selection** on the desktop Benchmark page.
+
+```powershell
+.\winopt-diag.exe --benchmark .\capture.csv --process-id <recorded-pid> --swap-chain "<SwapChainAddress>"
+```
+
+Omit the swap chain if the process has only one. Matching is case-insensitive.
+The report counts only selected rows. A missing match or an ambiguous stream
+produces an error. Trials still check the entire original recording and
+cannot use these filters to remove unwanted frames.
+
 ## Check the recorder and capture one process
 
 Choose a trusted console executable. The paths below are examples. Run

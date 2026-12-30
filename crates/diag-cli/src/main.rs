@@ -272,13 +272,17 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
 
     let mut capture = PresentMonCapture::start(&executable, &output, &capture_args)?;
     capture.wait_until(cancelled)?;
-    let (frames, timings) = winopt_benchmark::read_timings(&output, PresentMonFormat::Csv)
-        .with_context(|| {
-            format!(
-                "failed to parse real PresentMon CSV at {}",
-                output.display()
-            )
-        })?;
+    let pid = option_text(args, "--process-id")
+        .map(|v| v.parse::<u32>())
+        .transpose()?;
+    let (frames, timings) =
+        winopt_benchmark::read_timings_for(&output, PresentMonFormat::Csv, pid, None)
+            .with_context(|| {
+                format!(
+                    "failed to parse real PresentMon CSV at {}",
+                    output.display()
+                )
+            })?;
     let summary = FpsRecord::from_timed_frames(&frames, &timings)?;
     let session_database = option_value(args, "--session-db");
     let session_id = option_text(args, "--session-id");
@@ -296,7 +300,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
             session_id,
             game_name: option_text(args, "--game-name"),
             executable_path: option_text(args, "--executable"),
-            process_id: option_text(args, "--process-id").and_then(|value| value.parse().ok()),
+            process_id: pid,
             capture_path: capture.output().display().to_string(),
             captured_at_unix_ms: unix_ms()?,
             duration_seconds: Some(summary.elapsed_seconds),
@@ -344,6 +348,7 @@ fn benchmark_report(args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .context("usage: winopt-diag --benchmark <PresentMon.csv|json> [--format csv|json]")?;
     let mut format = None;
+    let (mut pid, mut chain) = (None, None);
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
@@ -356,7 +361,24 @@ fn benchmark_report(args: &[String]) -> Result<()> {
                     other => bail!("unsupported PresentMon format: {other}"),
                 });
             }
-            "--session-db" | "--session-id" | "--game-name" | "--executable" | "--process-id" => {
+            "--process-id" if pid.is_none() => {
+                index += 1;
+                pid = Some(
+                    args.get(index)
+                        .context("missing process ID")?
+                        .parse::<u32>()?,
+                );
+            }
+            "--swap-chain" if chain.is_none() => {
+                index += 1;
+                chain = Some(
+                    args.get(index)
+                        .filter(|s| !s.starts_with("--"))
+                        .context("missing swap chain address")?
+                        .as_str(),
+                );
+            }
+            "--session-db" | "--session-id" | "--game-name" | "--executable" => {
                 index += 1;
                 args.get(index)
                     .context("benchmark session option requires a value")?;
@@ -370,17 +392,18 @@ fn benchmark_report(args: &[String]) -> Result<()> {
         Some(extension) if extension.eq_ignore_ascii_case("json") => PresentMonFormat::Json,
         _ => PresentMonFormat::Csv,
     });
-    let (frames, timings) = winopt_benchmark::read_timings(&path, format).with_context(|| {
-        format!(
-            "failed to parse measured PresentMon data at {}",
-            path.display()
-        )
-    })?;
+    let (frames, timings) = winopt_benchmark::read_timings_for(&path, format, pid, chain)
+        .with_context(|| {
+            format!(
+                "failed to parse measured PresentMon data at {}",
+                path.display()
+            )
+        })?;
     let summary = FpsRecord::from_timed_frames(&frames, &timings)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "source": path,
+            "source": path, "process_id":pid,
             "measurement_source": "PresentMon input","timings":timings,
             "summary": summary,
             "raw_frame_count": frames.len(),
@@ -1625,7 +1648,7 @@ fn usage() -> &'static str {
   winopt-diag --json                Print live diagnostics as JSON
   winopt-diag --game-load --process-id <pid> [--gpu] [--expect-game <start-unix-s> <name>] [--timed <2..120>]
   winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
-  winopt-diag --benchmark <file>    Summarize measured PresentMon CSV/JSON input
+  winopt-diag --benchmark <file> [--process-id <pid>] [--swap-chain <address>]
   winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
                                     [--process-name <game.exe>|--process-id <pid>] [--timed <seconds>]
   winopt-diag --compare-workload <file.json>  Compare paired metrics (read-only)

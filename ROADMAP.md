@@ -15,6 +15,7 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Temporary game sessions, optional watcher, interruption handling and AC checks.
 - [x] Desktop controls for theme, experience level, monitoring, process selection and cancellable power trials.
 - [x] Atomic preparation of snapshots and proposed values, explicit closure of empty intents in GUI and CLI.
+- [x] Select a single recorded process and swap chain in desktop and CLI summaries. Reject ambiguous CSV and JSON summaries.
 - [x] Import Intel PresentMon 2.6.1 millisecond clocks and separate Present, GPU busy, wait, display, click and input timing distributions.
 - [x] Probe advertised console switches, require independent ETW session names and reject empty or unreadable recordings in GUI and CLI.
 - [x] PresentMon 2.x CPU timing, click and input percentiles, guard against mixed display timing origins.

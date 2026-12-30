@@ -109,3 +109,54 @@ fn process_picker_supplies_the_full_identity_required_for_trials() {
     assert!(this["started_unix_s"].as_u64().is_some_and(|s| s > 0));
     assert!(this["name"].as_str().is_some_and(|s| !s.is_empty()));
 }
+
+#[test]
+fn benchmark_selects_one_recorded_pid_and_swap_chain_before_statistics() {
+    let csv = test_path("multi.csv");
+    let json = test_path("multi.json");
+    let _cleanup = TestFiles(vec![csv.clone(), json.clone()]);
+    fs::write(&csv, "ProcessID,SwapChainAddress,TimeInMs,MsBetweenPresents,MsGPUBusy\n4,0xa,100,10,5\n8,0xb,100,1,1\n4,0xc,100,25,19\n4,0xA,110,10,3\n").unwrap();
+    fs::write(
+        &json,
+        r#"[
+      {"PID":4,"SwapChain":"0xa","TimeInMs":100,"MsBetweenPresents":10,"MsGPUBusy":5},
+      {"PID":8,"SwapChain":"0xb","TimeInMs":100,"MsBetweenPresents":1,"MsGPUBusy":1},
+      {"PID":4,"SwapChain":"0xc","TimeInMs":100,"MsBetweenPresents":25,"MsGPUBusy":19},
+      {"PID":"4","SwapChain":"0xA","TimeInMs":110,"MsBetweenPresents":10,"MsGPUBusy":3}
+    ]"#,
+    )
+    .unwrap();
+    for file in [csv, json] {
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+                .arg("--benchmark")
+                .arg(&file)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for args in [
+            &[][..],
+            &["--process-id", "4"],
+            &["--process-id", "0"],
+            &["--process-id", "25"],
+            &["--process-id", "4", "--swap-chain", "0xb"],
+            &["--process-id", "8", "--process-id", "4"],
+        ] {
+            let result = run(args);
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+        }
+        let result = run(&["--process-id", "4", "--swap-chain", "0xa"]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["summary"]["frame_count"], 2);
+        assert_eq!(report["summary"]["average_fps"], 100.);
+        assert_eq!(report["timings"]["gpu_busy"]["p95_ms"], 5.);
+        assert_eq!(report["process_id"], 4);
+    }
+}
