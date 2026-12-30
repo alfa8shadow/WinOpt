@@ -64,3 +64,28 @@ external power-plan changes or unconfirmed restores stop the sweep.
 This workflow deliberately does not extrapolate its results to registry,
 scheduler, service, firmware or GPU-driver settings. Each of those requires
 its own evidence model and rollback implementation before automatic application.
+
+## Intel PresentMon 2.6.1 and legacy captures
+
+Use the default clock when exporting a CSV. WinOpt converts the millisecond
+clock `TimeInMs` to seconds for the timeline and uses `MsBetweenPresents`
+for application FPS, including presents that never reached the screen.
+`CPUStartTimeInMs` and the older `CPUStartTime` are fallback clocks in
+milliseconds. Explicit seconds remain seconds. Raw QPC ticks require an
+external frequency and cannot be substituted for seconds.
+
+`MsBetweenDisplayChange` measures the preceding display interval.
+`MsUntilDisplayed` starts at Present, whereas `DisplayLatency` starts at CPU
+frame start. Input and click distributions use separate positive observations
+from displayed frames. Missing observations stay missing. A sparse click
+distribution cannot establish physical input lag. An absent display timing
+alone cannot confirm that a frame was dropped.
+
+GPU total time includes wait. When active GPU time is exported, the diagnostic
+compares that time with frame intervals. CPU and GPU busy, wait, GPU start
+latency, display intervals and signed render completion offsets have separate
+distributions. Compare trials with a consistent runtime, presentation mode,
+clock and swap chain in the same repeatable scene.
+
+See the [2.6.1 console guide](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md)
+and [CSV writer](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp).

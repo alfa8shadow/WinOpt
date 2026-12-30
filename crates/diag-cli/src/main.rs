@@ -291,7 +291,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
                 output.display()
             )
         })?;
-    let summary = FpsRecord::from_frames(&frames)?;
+    let summary = FpsRecord::from_timed_frames(&frames, &timings)?;
     let session_database = option_value(args, "--session-db");
     let session_id = option_text(args, "--session-id");
     if let Some(database) = session_database {
@@ -309,9 +309,7 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
             game_name: option_text(args, "--game-name"),
             executable_path: option_text(args, "--executable"),
             process_id: option_text(args, "--process-id").and_then(|value| value.parse().ok()),
-            capture_path: args
-                .first()
-                .map_or_else(|| "unknown".to_owned(), |value| value.clone()),
+            capture_path: capture.output().display().to_string(),
             captured_at_unix_ms: unix_ms()?,
             duration_seconds: Some(summary.elapsed_seconds),
             resolution: None,
@@ -388,7 +386,7 @@ fn benchmark_report(args: &[String]) -> Result<()> {
             path.display()
         )
     })?;
-    let summary = FpsRecord::from_frames(&frames)?;
+    let summary = FpsRecord::from_timed_frames(&frames, &timings)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

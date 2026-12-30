@@ -52,9 +52,10 @@ pub(super) fn read(path: &Path, pid: u32, series: &TrialSeries) -> Result<Sample
         coverage.usable(),
         "unreliable frame clock or incomplete capture"
     );
+    let timings = TimingReport::from_metrics(&metrics);
     Ok(Sample {
-        summary: FpsRecord::from_frames(&frames)?,
-        timings: TimingReport::from_metrics(&metrics),
+        summary: FpsRecord::from_timed_frames(&frames, &timings)?,
+        timings,
         coverage,
     })
 }

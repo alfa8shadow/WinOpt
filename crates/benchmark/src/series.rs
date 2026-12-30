@@ -31,7 +31,10 @@ fn mismatch(field: &str) -> BenchmarkError {
 impl Signature {
     pub(super) fn new(headers: &StringRecord) -> Self {
         Self {
-            columns: FIELDS.map(|key| find_header(headers, &[key])),
+            columns: FIELDS.map(|key| match key {
+                "Runtime" => find_header(headers, &["PresentRuntime", "Runtime"]),
+                _ => find_header(headers, &[key]),
+            }),
             values: Default::default(),
             seen: false,
         }
@@ -42,7 +45,7 @@ impl Signature {
             let text = row
                 .get(i)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !super::missing(s))
                 .ok_or_else(|| mismatch(key))?;
             if !value
                 .get_or_insert_with(|| text.to_owned())

@@ -245,6 +245,20 @@ pub struct FpsRecord {
 }
 
 impl FpsRecord {
+    pub fn from_timed_frames(
+        frames: &[FrameRecord],
+        t: &TimingReport,
+    ) -> Result<Self, BenchmarkError> {
+        let mut summary = Self::from_frames(frames)?;
+        summary.cpu_timing_metrics_available =
+            t.cpu_busy.is_some() || t.cpu_wait.is_some() || t.present_api.is_some();
+        summary.gpu_timing_metrics_available = t.gpu.is_some()
+            || t.gpu_busy.is_some()
+            || t.gpu_wait.is_some()
+            || t.gpu_latency.is_some();
+        Ok(summary)
+    }
+
     pub fn from_frames(frames: &[FrameRecord]) -> Result<Self, BenchmarkError> {
         if frames.is_empty() {
             return Err(BenchmarkError::NoFrames);
@@ -312,7 +326,7 @@ pub struct PresentMonFrameMetrics {
     pub frame: FrameRecord,
     /// Time spent inside the application's Present API call.
     pub present_api_ms: Option<f64>,
-    /// GPU execution time reported by PresentMon (MsInGPU).
+    /// Total GPU time, including GPU wait in PresentMon 2.x.
     pub gpu_time_ms: Option<f64>,
     /// Time from present to render completion, when exported by the provider.
     pub until_render_complete_ms: Option<f64>,
@@ -324,6 +338,22 @@ pub struct PresentMonFrameMetrics {
     pub click_ms: Option<f64>,
     #[serde(default)]
     pub input_ms: Option<f64>,
+    #[serde(default)]
+    pub gpu_busy_ms: Option<f64>,
+    #[serde(default)]
+    pub gpu_wait_ms: Option<f64>,
+    #[serde(default)]
+    pub gpu_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub cpu_busy_ms: Option<f64>,
+    #[serde(default)]
+    pub cpu_wait_ms: Option<f64>,
+    #[serde(default)]
+    pub between_display_change_ms: Option<f64>,
+    #[serde(default)]
+    pub present_runtime: Option<String>,
+    #[serde(default)]
+    pub present_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,10 +383,18 @@ pub fn assess_gpu_bottleneck(frames: &[PresentMonFrameMetrics]) -> GpuBottleneck
     const GPU_BOUND_RATIO: f64 = 0.90;
     const CPU_OR_SUBMISSION_RATIO: f64 = 0.70;
 
+    // Never mix active engine time with total GPU time within one assessment.
+    let has_busy = frames
+        .iter()
+        .any(|m| m.gpu_busy_ms.is_some() || m.gpu_wait_ms.is_some());
     let mut ratios: Vec<f64> = frames
         .iter()
         .filter_map(|sample| {
-            let gpu = sample.gpu_time_ms?;
+            let gpu = if has_busy {
+                sample.gpu_busy_ms
+            } else {
+                sample.gpu_time_ms
+            }?;
             let frame = sample.frame.frame_time_ms;
             (gpu.is_finite() && gpu >= 0.0 && frame.is_finite() && frame > 0.0)
                 .then_some(gpu / frame)
@@ -395,10 +433,24 @@ pub fn assess_gpu_bottleneck(frames: &[PresentMonFrameMetrics]) -> GpuBottleneck
 impl PresentMonFrameMetrics {
     fn validate(&self) -> Result<(), BenchmarkError> {
         self.frame.validate()?;
+        // Completion can precede Present. This offset is signed in Intel's CSV.
+        if self
+            .until_render_complete_ms
+            .is_some_and(|v| !v.is_finite())
+        {
+            return Err(BenchmarkError::InvalidOptionalMetric(
+                "MsUntilRenderComplete",
+            ));
+        }
         for (name, value) in [
             ("MsInPresentAPI", self.present_api_ms),
             ("MsInGPU", self.gpu_time_ms),
-            ("MsUntilRenderComplete", self.until_render_complete_ms),
+            ("MsGPUBusy", self.gpu_busy_ms),
+            ("MsGPUWait", self.gpu_wait_ms),
+            ("MsGPULatency", self.gpu_latency_ms),
+            ("MsCPUBusy", self.cpu_busy_ms),
+            ("MsCPUWait", self.cpu_wait_ms),
+            ("MsBetweenDisplayChange", self.between_display_change_ms),
             ("MsUntilDisplayed", self.until_displayed_ms),
             ("DisplayLatency", self.cpu_to_display_ms),
             ("ClickToPhotonLatency", self.click_ms),
@@ -425,6 +477,29 @@ pub fn parse_trial(
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
     parse_csv(reader, Some(pid), None)
 }
+// Pair the Present clock with MsBetweenPresents when both clocks are exported.
+// Absolute QPC ticks and date strings require conversion information we lack.
+const CLOCKS: &[(&str, f64)] = &[
+    ("TimeInSeconds", 1.),
+    ("TimeInMs", 1000.),
+    ("timestamp_seconds", 1.),
+    ("timestamp", 1.),
+    ("CPUStartTimeInSeconds", 1.),
+    ("CPUStartTimeInMs", 1000.),
+    ("CPUStartTime", 1000.),
+];
+const NO_CLOCK: &str = "TimeInMs, TimeInSeconds or CPUStartTime (use the default PresentMon clock, without QPC or date-time flags)";
+const INTERVALS: &[&str] = &[
+    "MsBetweenPresents",
+    "FrameTime",
+    "frame_time_ms",
+    "MsBetweenAppStart",
+    "MsBetweenDisplayChange",
+];
+fn missing(text: &str) -> bool {
+    let v = text.trim();
+    v.is_empty() || v.eq_ignore_ascii_case("NA") || v.eq_ignore_ascii_case("N/A")
+}
 mod series;
 pub use series::TrialSeries;
 fn parse_csv(
@@ -432,7 +507,10 @@ fn parse_csv(
     trial: Option<Option<u32>>,
     series: Option<&TrialSeries>,
 ) -> Result<Vec<PresentMonFrameMetrics>, BenchmarkError> {
-    let mut reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .flexible(true)
+        .from_reader(reader);
     let headers = reader.headers()?.clone();
     let pid_index = find_header(&headers, &["ProcessID", "ProcessId", "PID"]);
     let chain_index = find_header(&headers, &["SwapChainAddress", "SwapChain"]);
@@ -440,42 +518,38 @@ fn parse_csv(
     let mut observed_pid = trial.flatten();
     let mut chain: Option<String> = None;
     let mut previous: Option<f64> = None;
-    let modern = find_header(&headers, &["CPUStartTime"]).is_some()
-        && find_header(
-            &headers,
-            &["TimeInSeconds", "timestamp_seconds", "timestamp"],
-        )
-        .is_none();
-    let timestamp_index = find_header(
-        &headers,
-        &[
-            "TimeInSeconds",
-            "timestamp_seconds",
-            "timestamp",
-            "CPUStartTime",
-        ],
-    )
-    .ok_or(BenchmarkError::MissingField("TimeInSeconds"))?;
-    let frame_time_index = find_header(
-        &headers,
-        &[
-            "MsBetweenPresents",
-            "FrameTime",
-            "frame_time_ms",
-            "MsBetweenDisplayChange",
-        ],
-    )
-    .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+    let (timestamp_index, divisor) = CLOCKS
+        .iter()
+        .find_map(|&(name, divisor)| find_header(&headers, &[name]).map(|index| (index, divisor)))
+        .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
+    let frame_time_index = find_header(&headers, INTERVALS)
+        .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?;
+    if trial.is_some() && headers[frame_time_index].eq_ignore_ascii_case("MsBetweenDisplayChange") {
+        return Err(BenchmarkError::InvalidFrame(
+            "display intervals alone cannot establish application FPS".into(),
+        ));
+    }
     let dropped_index = find_header(&headers, &["Dropped", "dropped"]);
     let optional_index = |aliases: &[&str]| find_header(&headers, aliases);
+    let gpu_busy_ms = optional_index(&["MsGPUBusy", "GPUBusy", "MsGPUActive"]);
+    let gpu_wait_ms = optional_index(&["MsGPUWait", "GPUWait"]);
+    let gpu_latency_ms = optional_index(&["MsGPULatency", "GPULatency"]);
+    let cpu_busy_ms = optional_index(&["MsCPUBusy", "CPUBusy"]);
+    let cpu_wait_ms = optional_index(&["MsCPUWait", "CPUWait"]);
+    let between_display_change_ms = optional_index(&["MsBetweenDisplayChange"]);
+    let present_runtime = optional_index(&["PresentRuntime", "Runtime"]);
+    let present_mode = optional_index(&["PresentMode"]);
     let present_api_index = optional_index(&["MsInPresentAPI", "present_api_ms"]);
-    let gpu_time_index = optional_index(&["MsInGPU", "gpu_time_ms", "GPUTime"]);
-    let render_complete_index =
-        optional_index(&["MsUntilRenderComplete", "until_render_complete_ms"]);
+    let gpu_time_index = optional_index(&["MsGPUTime", "MsInGPU", "gpu_time_ms", "GPUTime"]);
+    let render_complete_index = optional_index(&[
+        "MsRenderPresentLatency",
+        "MsUntilRenderComplete",
+        "until_render_complete_ms",
+    ]);
     let latency = optional_index(&["DisplayLatency"]);
     let shown = optional_index(&["DisplayedTime"]);
-    let click = optional_index(&["ClickToPhotonLatency"]);
-    let input = optional_index(&["AllInputToPhotonLatency"]);
+    let click = optional_index(&["MsClickToPhotonLatency", "ClickToPhotonLatency"]);
+    let input = optional_index(&["MsAllInputToPhotonLatency", "AllInputToPhotonLatency"]);
     let displayed_index = optional_index(&["MsUntilDisplayed", "until_displayed_ms"]);
 
     let metrics = reader
@@ -485,12 +559,7 @@ fn parse_csv(
             let optional_number = |index: Option<usize>, name: &'static str| {
                 index
                     .and_then(|column| row.get(column))
-                    .filter(|value| {
-                        let value = value.trim();
-                        !value.is_empty()
-                            && !value.eq_ignore_ascii_case("na")
-                            && !value.eq_ignore_ascii_case("n/a")
-                    })
+                    .filter(|value| !missing(value))
                     .map(parse_number_text)
                     .transpose()
                     .map_err(|error| match error {
@@ -500,27 +569,45 @@ fn parse_csv(
                         other => other,
                     })
             };
+            let text = |index: Option<usize>| {
+                index
+                    .and_then(|i| row.get(i))
+                    .filter(|v| !missing(v))
+                    .map(str::to_owned)
+            };
             let frame = FrameRecord {
                 timestamp_seconds: parse_number_text(
                     row.get(timestamp_index)
                         .ok_or(BenchmarkError::InvalidFrameRow)?,
-                )? / if modern { 1000. } else { 1. },
+                )? / divisor,
                 frame_time_ms: parse_number_text(
                     row.get(frame_time_index)
                         .ok_or(BenchmarkError::InvalidFrameRow)?,
                 )?,
                 dropped: dropped_index
                     .and_then(|index| row.get(index))
+                    .filter(|v| !missing(v))
                     .map(parse_bool_text)
                     .transpose()?
                     .unwrap_or_else(|| {
                         shown
                             .and_then(|i| row.get(i))
-                            .is_some_and(|s| s.trim().eq_ignore_ascii_case("NA"))
+                            .is_some_and(|s| !s.is_empty() && missing(s))
                     }),
             };
             let metrics = PresentMonFrameMetrics {
                 frame,
+                gpu_busy_ms: optional_number(gpu_busy_ms, "MsGPUBusy")?,
+                gpu_wait_ms: optional_number(gpu_wait_ms, "MsGPUWait")?,
+                gpu_latency_ms: optional_number(gpu_latency_ms, "MsGPULatency")?,
+                cpu_busy_ms: optional_number(cpu_busy_ms, "MsCPUBusy")?,
+                cpu_wait_ms: optional_number(cpu_wait_ms, "MsCPUWait")?,
+                between_display_change_ms: optional_number(
+                    between_display_change_ms,
+                    "MsBetweenDisplayChange",
+                )?,
+                present_runtime: text(present_runtime),
+                present_mode: text(present_mode),
                 present_api_ms: optional_number(present_api_index, "MsInPresentAPI")?,
                 gpu_time_ms: optional_number(gpu_time_index, "MsInGPU")?,
                 until_render_complete_ms: optional_number(
@@ -600,17 +687,16 @@ pub fn parse_presentmon_metrics_json(
     rows.iter()
         .map(|row| {
             let object = row.as_object().ok_or(BenchmarkError::InvalidFrameRow)?;
-            let required = |aliases: &[&str], field| {
-                find_json_value(object, aliases).ok_or(BenchmarkError::MissingField(field))
+            let text = |aliases: &[&str]| {
+                find_json_value(object, aliases)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|v| !missing(v))
+                    .map(str::to_owned)
             };
             let optional = |aliases: &[&str], name: &'static str| {
                 find_json_value(object, aliases)
-                    .filter(|value| {
-                        !value.is_null()
-                            && !value
-                                .as_str()
-                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("NA"))
-                    })
+                    .filter(|value| !value.is_null() && !value.as_str().is_some_and(missing))
                     .map(parse_number_value)
                     .transpose()
                     .map_err(|error| match error {
@@ -620,9 +706,10 @@ pub fn parse_presentmon_metrics_json(
                         other => other,
                     })
             };
-            let modern = find_json_value(object, &["CPUStartTime"]).is_some()
-                && find_json_value(object, &["TimeInSeconds", "timestamp_seconds", "timestamp"])
-                    .is_none();
+            let (time, divisor) = CLOCKS
+                .iter()
+                .find_map(|&(name, divisor)| find_json_value(object, &[name]).map(|v| (v, divisor)))
+                .ok_or(BenchmarkError::MissingField(NO_CLOCK))?;
             let dropped = find_json_value(object, &["Dropped", "dropped"])
                 .map(parse_bool_value)
                 .transpose()?
@@ -633,35 +720,46 @@ pub fn parse_presentmon_metrics_json(
                 });
             let metrics = PresentMonFrameMetrics {
                 frame: FrameRecord {
-                    timestamp_seconds: parse_number_value(required(
-                        &[
-                            "TimeInSeconds",
-                            "timestamp_seconds",
-                            "timestamp",
-                            "CPUStartTime",
-                        ],
-                        "TimeInSeconds",
-                    )?)? / if modern { 1000. } else { 1. },
-                    frame_time_ms: parse_number_value(required(
-                        &[
-                            "MsBetweenPresents",
-                            "FrameTime",
-                            "frame_time_ms",
-                            "MsBetweenDisplayChange",
-                        ],
-                        "MsBetweenPresents",
-                    )?)?,
+                    timestamp_seconds: parse_number_value(time)? / divisor,
+                    frame_time_ms: parse_number_value(
+                        find_json_value(object, INTERVALS)
+                            .ok_or(BenchmarkError::MissingField("MsBetweenPresents"))?,
+                    )?,
                     dropped,
                 },
+                gpu_busy_ms: optional(&["MsGPUBusy", "GPUBusy", "MsGPUActive"], "MsGPUBusy")?,
+                gpu_wait_ms: optional(&["MsGPUWait", "GPUWait"], "MsGPUWait")?,
+                gpu_latency_ms: optional(&["MsGPULatency", "GPULatency"], "MsGPULatency")?,
+                cpu_busy_ms: optional(&["MsCPUBusy", "CPUBusy"], "MsCPUBusy")?,
+                cpu_wait_ms: optional(&["MsCPUWait", "CPUWait"], "MsCPUWait")?,
+                between_display_change_ms: optional(
+                    &["MsBetweenDisplayChange"],
+                    "MsBetweenDisplayChange",
+                )?,
+                present_runtime: text(&["PresentRuntime", "Runtime"]),
+                present_mode: text(&["PresentMode"]),
                 present_api_ms: optional(&["MsInPresentAPI", "present_api_ms"], "MsInPresentAPI")?,
-                gpu_time_ms: optional(&["MsInGPU", "gpu_time_ms", "GPUTime"], "MsInGPU")?,
+                gpu_time_ms: optional(
+                    &["MsGPUTime", "MsInGPU", "gpu_time_ms", "GPUTime"],
+                    "MsInGPU",
+                )?,
                 until_render_complete_ms: optional(
-                    &["MsUntilRenderComplete", "until_render_complete_ms"],
+                    &[
+                        "MsRenderPresentLatency",
+                        "MsUntilRenderComplete",
+                        "until_render_complete_ms",
+                    ],
                     "MsUntilRenderComplete",
                 )?,
                 cpu_to_display_ms: optional(&["DisplayLatency"], "DisplayLatency")?,
-                click_ms: optional(&["ClickToPhotonLatency"], "ClickToPhotonLatency")?,
-                input_ms: optional(&["AllInputToPhotonLatency"], "AllInputToPhotonLatency")?,
+                click_ms: optional(
+                    &["MsClickToPhotonLatency", "ClickToPhotonLatency"],
+                    "ClickToPhotonLatency",
+                )?,
+                input_ms: optional(
+                    &["MsAllInputToPhotonLatency", "AllInputToPhotonLatency"],
+                    "AllInputToPhotonLatency",
+                )?,
                 until_displayed_ms: optional(
                     &["MsUntilDisplayed", "until_displayed_ms"],
                     "MsUntilDisplayed",
@@ -844,6 +942,14 @@ pub struct TimingReport {
     pub present_to_render_complete: Option<TimingDistribution>,
     pub gpu: Option<TimingDistribution>,
     pub present_api: Option<TimingDistribution>,
+    pub gpu_busy: Option<TimingDistribution>,
+    pub gpu_wait: Option<TimingDistribution>,
+    pub gpu_latency: Option<TimingDistribution>,
+    pub cpu_busy: Option<TimingDistribution>,
+    pub cpu_wait: Option<TimingDistribution>,
+    pub between_display_change: Option<TimingDistribution>,
+    pub present_runtimes: Vec<String>,
+    pub present_modes: Vec<String>,
 }
 impl TimingReport {
     pub fn from_metrics(metrics: &[PresentMonFrameMetrics]) -> Self {
@@ -851,7 +957,7 @@ impl TimingReport {
             let mut values: Vec<_> = metrics
                 .iter()
                 .filter_map(get)
-                .filter(|v| v.is_finite() && *v >= 0.0)
+                .filter(|v| v.is_finite())
                 .collect();
             if values.is_empty() {
                 return None;
@@ -866,7 +972,27 @@ impl TimingReport {
                 p99_ms: at(99),
             })
         };
+        let distinct = |get: fn(&PresentMonFrameMetrics) -> Option<&str>| {
+            metrics
+                .iter()
+                .filter_map(get)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
         Self {
+            present_runtimes: distinct(|m| m.present_runtime.as_deref()),
+            present_modes: distinct(|m| m.present_mode.as_deref()),
+            between_display_change: distribution(|m| {
+                m.between_display_change_ms
+                    .filter(|v| !m.frame.dropped && *v > 0.)
+            }),
+            gpu_busy: distribution(|m| m.gpu_busy_ms),
+            gpu_wait: distribution(|m| m.gpu_wait_ms),
+            gpu_latency: distribution(|m| m.gpu_latency_ms),
+            cpu_busy: distribution(|m| m.cpu_busy_ms),
+            cpu_wait: distribution(|m| m.cpu_wait_ms),
             pacing: pacing::Pacing::analyze(metrics),
             gpu_assessment: assess_gpu_bottleneck(metrics),
             frames: metrics.len(),
@@ -974,6 +1100,14 @@ mod tests {
             cpu_to_display_ms: None,
             click_ms: None,
             input_ms: None,
+            gpu_busy_ms: None,
+            gpu_wait_ms: None,
+            gpu_latency_ms: None,
+            cpu_busy_ms: None,
+            cpu_wait_ms: None,
+            between_display_change_ms: None,
+            present_runtime: None,
+            present_mode: None,
         }];
         let assessment = assess_gpu_bottleneck(&samples);
         assert_eq!(assessment.classification, GpuBottleneck::InsufficientData);
@@ -998,6 +1132,14 @@ mod tests {
                     cpu_to_display_ms: None,
                     click_ms: None,
                     input_ms: None,
+                    gpu_busy_ms: None,
+                    gpu_wait_ms: None,
+                    gpu_latency_ms: None,
+                    cpu_busy_ms: None,
+                    cpu_wait_ms: None,
+                    between_display_change_ms: None,
+                    present_runtime: None,
+                    present_mode: None,
                 })
                 .collect::<Vec<_>>()
         };

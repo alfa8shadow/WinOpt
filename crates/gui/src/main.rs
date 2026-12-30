@@ -1299,19 +1299,21 @@ impl WinOptApp {
                     _ => PresentMonFormat::Csv,
                 };
                 match read_timings(path, format) {
-                    Ok((frames, timings)) => match FpsRecord::from_frames(&frames) {
-                        Ok(summary) => {
-                            self.timings = Some(timings);
-                            self.benchmark_summary = Some(summary);
-                            self.benchmark_frames = Some(frames);
-                            self.benchmark_error = None;
+                    Ok((frames, timings)) => {
+                        match FpsRecord::from_timed_frames(&frames, &timings) {
+                            Ok(summary) => {
+                                self.timings = Some(timings);
+                                self.benchmark_summary = Some(summary);
+                                self.benchmark_frames = Some(frames);
+                                self.benchmark_error = None;
+                            }
+                            Err(error) => {
+                                self.benchmark_summary = None;
+                                self.benchmark_frames = None;
+                                self.benchmark_error = Some(error.to_string());
+                            }
                         }
-                        Err(error) => {
-                            self.benchmark_summary = None;
-                            self.benchmark_frames = None;
-                            self.benchmark_error = Some(error.to_string());
-                        }
-                    },
+                    }
                     Err(error) => {
                         self.benchmark_summary = None;
                         self.benchmark_error = Some(error.to_string());
@@ -1425,7 +1427,41 @@ impl WinOptApp {
                                 },
                                 &t.input_to_photon,
                             ),
-                            ("GPU", &t.gpu),
+                            (
+                                if ru {
+                                    "Смена кадров на экране"
+                                } else {
+                                    "Display interval"
+                                },
+                                &t.between_display_change,
+                            ),
+                            (if ru { "GPU всего" } else { "GPU total" }, &t.gpu),
+                            (if ru { "Работа GPU" } else { "GPU busy" }, &t.gpu_busy),
+                            (
+                                if ru {
+                                    "Ожидание GPU"
+                                } else {
+                                    "GPU wait"
+                                },
+                                &t.gpu_wait,
+                            ),
+                            (
+                                if ru {
+                                    "До старта GPU"
+                                } else {
+                                    "GPU latency"
+                                },
+                                &t.gpu_latency,
+                            ),
+                            (if ru { "Работа CPU" } else { "CPU busy" }, &t.cpu_busy),
+                            (
+                                if ru {
+                                    "Ожидание CPU"
+                                } else {
+                                    "CPU wait"
+                                },
+                                &t.cpu_wait,
+                            ),
                             ("Present API", &t.present_api),
                         ] {
                             ui.label(label);

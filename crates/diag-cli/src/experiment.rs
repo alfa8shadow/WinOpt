@@ -1053,7 +1053,7 @@ fn capture_sample(
     {
         bail!("insufficient display timing coverage");
     }
-    let summary = FpsRecord::from_frames(&frames)
+    let summary = FpsRecord::from_timed_frames(&frames, &timings)
         .context("PresentMon capture contains no valid frame measurements")?;
     let repetition = RepetitionResult {
         input_timing: timings.input_to_photon.as_ref().map(Into::into),

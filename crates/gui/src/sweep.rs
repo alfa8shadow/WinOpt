@@ -743,12 +743,14 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
 
 pub(super) fn runner() -> std::io::Result<Command> {
     let exe = std::env::current_exe()?.with_file_name("winopt-diag.exe");
-    let mut cmd = Command::new(exe);
+    let cmd = Command::new(exe);
     #[cfg(windows)]
-    {
+    let cmd = {
         use std::os::windows::process::CommandExt;
+        let mut cmd = cmd;
         cmd.creation_flags(0x08000000);
-    }
+        cmd
+    };
     Ok(cmd)
 }
 impl Sweep {

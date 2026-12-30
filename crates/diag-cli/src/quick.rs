@@ -266,8 +266,8 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("insufficient data for spike detection (120 frames required)");
     }
     let frames: Vec<_> = metrics.iter().map(|m| m.frame.clone()).collect();
-    let summary = FpsRecord::from_frames(&frames)?;
     let timings = TimingReport::from_metrics(&metrics);
+    let summary = FpsRecord::from_timed_frames(&frames, &timings)?;
     let coverage = winopt_benchmark::CaptureCoverage::assess(&frames, seconds)?;
     let slack = alignment(
         seconds,

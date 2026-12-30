@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +307,7 @@ fn split_registry_path(key_path: &str) -> Result<(&str, &str), RegistryProbeErro
     Ok((hive, key))
 }
 
+#[cfg(any(windows, test))]
 fn missing_state(
     hive: &str,
     key: &str,
@@ -322,6 +324,7 @@ fn missing_state(
     })
 }
 
+#[cfg(any(windows, test))]
 fn unix_ms() -> Result<u64, RegistryProbeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -351,10 +354,12 @@ fn hive_root(hive: &str) -> Result<winreg::RegKey, RegistryProbeError> {
     Ok(key)
 }
 
+#[cfg(any(windows, test))]
 fn is_not_found(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
+#[cfg(any(windows, test))]
 fn read_error_state(
     error: std::io::Error,
     hive: &str,
