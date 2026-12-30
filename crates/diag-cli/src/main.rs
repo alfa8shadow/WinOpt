@@ -600,6 +600,7 @@ fn automatic_policy_limit(policy: AutomaticSafetyPolicy) -> usize {
 struct AutomaticCandidateScore {
     experiment_id: String,
     display_from_cpu: bool,
+    input_coverage: [bool; 2],
     benefit: f64,
     display_upper: Option<f64>,
     guid: String,
@@ -622,6 +623,7 @@ impl AutomaticCandidateScore {
         self.guid.eq_ignore_ascii_case(&other.guid)
             && self.display_upper.is_some() == other.display_upper.is_some()
             && self.display_from_cpu == other.display_from_cpu
+            && self.input_coverage == other.input_coverage
             && ((self.fps_gain() && other.fps_gain())
                 || (self.display_gain() && other.display_gain())
                 || (self.p95_frametime_upper_95 < -3.0 && other.p95_frametime_upper_95 < -3.0)
@@ -664,6 +666,20 @@ fn automatic_candidate_score(
         return None;
     }
     let statistics = report.get("decision")?.get("statistics")?;
+    let mut input_coverage = [false; 2];
+    for (flag, key) in input_coverage
+        .iter_mut()
+        .zip(["input_guard", "click_guard"])
+    {
+        let Some(value) = statistics.get(key) else {
+            continue;
+        };
+        let guard = serde_json::from_value::<winopt_optimizer::InputGuard>(value.clone()).ok()?;
+        if !guard.allows_keep() {
+            return None;
+        }
+        *flag = matches!(guard, winopt_optimizer::InputGuard::Measured { .. });
+    }
     let average_fps_lower_95 = statistics
         .get("average_fps_delta")?
         .get("lower_95")?
@@ -724,6 +740,7 @@ fn automatic_candidate_score(
 
     Some(AutomaticCandidateScore {
         experiment_id: report["experiment_id"].as_str().unwrap_or_default().into(),
+        input_coverage,
         display_from_cpu: statistics["display_from_cpu"].as_bool().unwrap_or(false),
         benefit,
         display_upper,
@@ -1101,6 +1118,7 @@ fn automatic_run(args: &[String]) -> Result<()> {
             "tested_candidates": results,
             "selected_candidate": selected.as_ref().map(|best| serde_json::json!({
                 "name": best.name,"benefit":best.benefit,"display_p95_upper_95_percent":best.display_upper,
+                "input_p95_checked":best.input_coverage[0],"click_p95_checked":best.input_coverage[1],
                 "guid": best.guid,
                 "average_fps_lower_95_percent": best.average_fps_lower_95,
                 "one_percent_low_lower_95_percent": best.one_percent_low_lower_95,
@@ -1694,6 +1712,10 @@ mod automatic_tests {
         });
         assert!(automatic_candidate_score(&report, "guid", "Balanced").is_some());
 
+        let mut incomplete = report.clone();
+        incomplete["decision"]["statistics"]["click_guard"] =
+            serde_json::json!({"status":"incomplete"});
+        assert!(automatic_candidate_score(&incomplete, "guid", "Balanced").is_none());
         let mut regression = report.clone();
         regression["decision"]["statistics"]["p99_frametime_delta"]["upper_95"] =
             serde_json::json!(2.1);
@@ -1714,6 +1736,7 @@ mod automatic_tests {
         AutomaticCandidateScore {
             experiment_id: id.into(),
             display_from_cpu: false,
+            input_coverage: [false; 2],
             display_upper: Some(-4.0),
             guid: "plan".into(),
             name: "Candidate".into(),
@@ -1741,6 +1764,9 @@ mod automatic_tests {
     fn reject_changed_timing_origin_and_unrelated_gain() {
         let first = latency_result("a");
         let mut repeat = latency_result("b");
+        repeat.input_coverage[0] = true;
+        assert!(!first.repeats_gain(&repeat));
+        repeat.input_coverage[0] = false;
         repeat.display_from_cpu = true;
         assert!(!first.repeats_gain(&repeat));
         repeat.display_from_cpu = false;

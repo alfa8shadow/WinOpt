@@ -96,10 +96,37 @@ impl WinOptApp {
                         if let Some(id) = r["apply_transaction"]["transaction_id"].as_str() {
                             self.power_transaction_id = Some(id.to_owned());
                             let name = r["selected_candidate"]["name"].as_str().unwrap_or("—");
+                            let selected = &r["selected_candidate"];
+                            let timing = match (
+                                ru,
+                                selected["input_p95_checked"] == true,
+                                selected["click_p95_checked"] == true,
+                            ) {
+                                (true, true, true) => "Проверили P95 задержки ввода и кликов.",
+                                (true, true, false) => {
+                                    "Проверили P95 задержки ввода. Для кликов данных недостаточно."
+                                }
+                                (true, false, true) => {
+                                    "Проверили P95 задержки кликов. Для общего ввода данных недостаточно."
+                                }
+                                (true, false, false) => {
+                                    "Недостаточно данных для оценки задержки ввода."
+                                }
+                                (false, true, true) => "Checked P95 input and click latency.",
+                                (false, true, false) => {
+                                    "Checked P95 input latency. Insufficient click data."
+                                }
+                                (false, false, true) => {
+                                    "Checked P95 click latency. Insufficient general input data."
+                                }
+                                (false, false, false) => {
+                                    "Insufficient data to assess input latency."
+                                }
+                            };
                             if ru {
-                                format!("Сохранена схема {name}. Операция {id}")
+                                format!("Сохранена схема {name}. Операция {id}. {timing}")
                             } else {
-                                format!("Kept {name}. Transaction {id}")
+                                format!("Kept {name}. Transaction {id}. {timing}")
                             }
                         } else if r["status"] == "winner_not_confirmed" {
                             if ru {

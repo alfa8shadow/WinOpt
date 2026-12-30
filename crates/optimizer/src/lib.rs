@@ -1,3 +1,5 @@
+mod input;
+pub use input::{InputGuard, InputTiming};
 use serde::{Deserialize, Serialize};
 use winopt_benchmark::{BlockComparison, ComparisonDesign, Condition};
 
@@ -651,6 +653,10 @@ pub fn score(
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RepetitionResult {
     #[serde(default)]
+    pub input_timing: Option<InputTiming>,
+    #[serde(default)]
+    pub click_timing: Option<InputTiming>,
+    #[serde(default)]
     pub display_p95_ms: Option<f64>,
     #[serde(default)]
     pub display_from_cpu: bool,
@@ -805,6 +811,10 @@ pub fn evaluate_statistical_experiment(
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PairedStatisticalExperimentDecision {
+    #[serde(default)]
+    pub input_guard: InputGuard,
+    #[serde(default)]
+    pub click_guard: InputGuard,
     #[serde(default)]
     pub allowed_fps_loss_percent: f64,
     #[serde(default)]
@@ -981,6 +991,20 @@ pub fn evaluate_with_fps_budget(
         } else {
             (None, None)
         };
+    let input_guard = InputGuard::assess(
+        aa,
+        pairs,
+        |r| r.input_timing,
+        resamples,
+        seed.wrapping_add(7),
+    )?;
+    let click_guard = InputGuard::assess(
+        aa,
+        pairs,
+        |r| r.click_timing,
+        resamples,
+        seed.wrapping_add(8),
+    )?;
     let display_gain = display_p95_delta
         .as_ref()
         .zip(display_aa_noise_percent)
@@ -994,6 +1018,8 @@ pub fn evaluate_with_fps_budget(
         max_fps_loss.min(1.)
     };
     let stable = aa_noise_is_acceptable
+        && input_guard.allows_keep()
+        && click_guard.allows_keep()
         && (fps_gain || smoother || display_gain)
         && average_ci.lower_95 >= -allowed_fps_loss_percent
         && low_ci.lower_95 >= -1.0
@@ -1005,7 +1031,9 @@ pub fn evaluate_with_fps_budget(
         && p95_ci.upper_95 <= 2.0
         && p99_ci.upper_95 <= 2.0
         && variance_ci.upper_95 <= 5.0;
-    let harmful = extreme_ci.upper_95 < -5.0
+    let harmful = input_guard.regression()
+        || click_guard.regression()
+        || extreme_ci.upper_95 < -5.0
         || display_p95_delta
             .as_ref()
             .is_some_and(|ci| ci.lower_95 > 2.0)
@@ -1024,6 +1052,8 @@ pub fn evaluate_with_fps_budget(
     };
 
     Ok(PairedStatisticalExperimentDecision {
+        input_guard,
+        click_guard,
         allowed_fps_loss_percent,
         display_from_cpu,
         display_p95_delta,
@@ -1046,6 +1076,14 @@ pub fn evaluate_with_fps_budget(
 }
 
 fn validate_repetition(sample: &RepetitionResult) -> Result<(), AnalysisError> {
+    for timing in [sample.input_timing, sample.click_timing]
+        .into_iter()
+        .flatten()
+    {
+        if timing.observations == 0 || !timing.p95_ms.is_finite() || timing.p95_ms <= 0. {
+            return Err(AnalysisError::InvalidMeasurement);
+        }
+    }
     let values = [
         sample.average_fps,
         sample.one_percent_low_fps,
@@ -1318,6 +1356,8 @@ mod tests {
         Vec<PairedRepetitionResult>,
     ) {
         let sample = |average_fps, low_fps, p95, p99, variance| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps,
@@ -1357,6 +1397,53 @@ mod tests {
             },
         ];
         (baseline, aa, pairs)
+    }
+
+    #[test]
+    fn input_regressions_and_lost_coverage_veto_a_faster_candidate() {
+        let (baseline, mut aa, mut pairs) = paired_samples();
+        let timing = |observations, p95_ms| {
+            Some(InputTiming {
+                observations,
+                p95_ms,
+            })
+        };
+        let evaluate = |aa: &[RepetitionResult], pairs: &[PairedRepetitionResult]| {
+            evaluate_paired_statistical_experiment(&baseline, aa, pairs, 1000, 7).unwrap()
+        };
+        for r in &mut aa {
+            r.input_timing = timing(80, 20.);
+        }
+        for p in &mut pairs {
+            p.original.input_timing = timing(80, 20.);
+            p.candidate.input_timing = timing(80, 24.);
+            p.original.click_timing = timing(5, 15.);
+        }
+        let result = evaluate(&aa, &pairs);
+        assert_eq!(result.decision, ExperimentDecision::Rollback);
+        assert_eq!(result.click_guard, InputGuard::Insufficient);
+        for p in &mut pairs {
+            p.candidate.input_timing = timing(80, 20.);
+        }
+        assert_eq!(evaluate(&aa, &pairs).decision, ExperimentDecision::Keep);
+        pairs[0].candidate.input_timing = timing(39, 20.);
+        let result = evaluate(&aa, &pairs);
+        assert_eq!(result.input_guard, InputGuard::Incomplete);
+        assert_eq!(result.decision, ExperimentDecision::Inconclusive);
+        pairs[0].candidate.input_timing = timing(80, 20.);
+        for p in &mut pairs {
+            p.original.click_timing = timing(60, 12.);
+            p.candidate.click_timing = timing(60, 16.);
+        }
+        assert_eq!(
+            evaluate(&aa, &pairs).decision,
+            ExperimentDecision::Inconclusive
+        );
+        for p in &mut pairs {
+            p.candidate = p.original;
+            p.candidate.click_timing = timing(60, 9.);
+        }
+        assert_ne!(evaluate(&aa, &pairs).decision, ExperimentDecision::Keep);
     }
 
     #[test]
@@ -1448,6 +1535,8 @@ mod tests {
     #[test]
     fn statistical_experiment_requires_aa_and_three_repetitions() {
         let sample = |average| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps: average,
@@ -1471,6 +1560,8 @@ mod tests {
     #[test]
     fn aa_noise_uses_absolute_pair_deltas_for_each_metric() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps,
@@ -1506,6 +1597,8 @@ mod tests {
     #[test]
     fn excessive_aa_frametime_noise_never_authorizes_a_candidate() {
         let sample = |average_fps, one_percent_low_fps, p99_frametime_ms| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps,
@@ -1542,6 +1635,8 @@ mod tests {
     #[test]
     fn statistical_experiment_rejects_invalid_aa_measurements() {
         let sample = |average_fps| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps,
@@ -1568,6 +1663,8 @@ mod tests {
     #[test]
     fn repeated_experiment_requires_three_samples_and_handles_inconclusive_results() {
         let sample = |average_fps| RepetitionResult {
+            input_timing: None,
+            click_timing: None,
             display_p95_ms: None,
             display_from_cpu: false,
             average_fps,

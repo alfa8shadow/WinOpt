@@ -1056,6 +1056,8 @@ fn capture_sample(
     let summary = FpsRecord::from_frames(&frames)
         .context("PresentMon capture contains no valid frame measurements")?;
     let repetition = RepetitionResult {
+        input_timing: timings.input_to_photon.as_ref().map(Into::into),
+        click_timing: timings.click_to_photon.as_ref().map(Into::into),
         display_p95_ms,
         display_from_cpu: timings.cpu_to_display.is_some(),
         average_fps: summary.average_fps,
