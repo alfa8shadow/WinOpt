@@ -1,5 +1,7 @@
 mod capture;
 mod comparison;
+mod dashboard;
+mod industrial;
 mod monitoring;
 mod preferences;
 mod profiles;
@@ -53,7 +55,10 @@ fn main() -> eframe::Result<()> {
     let start_in_background = false;
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_visible(!start_in_background),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([680.0, 480.0])
+            .with_visible(!start_in_background),
         ..Default::default()
     };
     eframe::run_native(
@@ -451,6 +456,7 @@ impl WinOptApp {
             Ok(prefs) => (prefs, None),
             Err(error) => (Preferences::default(), Some(error.to_string())),
         };
+        industrial::apply(egui_context, prefs.dark);
         let monitoring = monitoring::Controller::start(egui_context.clone())?;
         let localizer = Localizer::new();
 
@@ -561,147 +567,7 @@ impl WinOptApp {
     }
 
     fn heading(&self, ui: &mut egui::Ui, title: &str, description: &str) {
-        ui.heading(title);
-        ui.label(description);
-        ui.add_space(8.0);
-    }
-
-    fn dashboard(&mut self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Dashboard),
-            self.localizer.text(TextKey::DashboardDescription),
-        );
-        let ru = self.localizer.language() == Language::Russian;
-        if self.monitoring.paused() {
-            ui.label(if ru {
-                "Мониторинг приостановлен"
-            } else {
-                "Monitoring paused"
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if ru {
-                    "Измерить нагрузку и сеть"
-                } else {
-                    "Measure activity and network"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Latency;
-            }
-            if ui
-                .button(if ru {
-                    "Проанализировать игру"
-                } else {
-                    "Analyze game"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Benchmark;
-            }
-            if ui
-                .button(if ru {
-                    "Подобрать схему питания"
-                } else {
-                    "Compare power plans"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Optimizer;
-            }
-        });
-        ui.columns(3, |columns| {
-            columns[0].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Cpu));
-                if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!("{:.1}%", sample.cpu.usage_percent));
-                    ui.label(format!(
-                        "{}: {}",
-                        self.localizer.text(TextKey::CpuUsage),
-                        sample.cpu.logical_processors
-                    ));
-                } else {
-                    ui.label(self.localizer.text(TextKey::WaitingForCpuMemory));
-                }
-            });
-            columns[1].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Memory));
-                if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!("{:.1}%", sample.memory.usage_percent));
-                    ui.label(format!(
-                        "{} / {} MiB",
-                        sample.memory.used_bytes / (1024 * 1024),
-                        sample.memory.total_bytes / (1024 * 1024)
-                    ));
-                    ui.label(format!(
-                        "{}: {} MiB",
-                        self.localizer.text(TextKey::MemoryAvailable),
-                        sample.memory.available_bytes / (1024 * 1024)
-                    ));
-                } else {
-                    ui.label(self.localizer.text(TextKey::Unknown));
-                }
-            });
-            columns[2].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Gpu));
-                if !self.prefs.live_gpu {
-                    ui.label(self.tr("Датчики GPU отключены", "GPU sensors disabled"));
-                    return;
-                }
-                match self.latest().and_then(|reading| reading.gpu.as_ref()) {
-                    Some(GpuProbeResult::Available(adapters)) => {
-                        if let Some(gpu) = adapters.first() {
-                            ui.heading(gpu.name.clone());
-                            ui.label(match gpu.temperature_celsius {
-                                Some(value) => format!("{value} °C"),
-                                None => self.localizer.text(TextKey::Unknown).to_owned(),
-                            });
-                        }
-                        if adapters.len() > 1 {
-                            ui.label(format!("{} GPU adapters detected", adapters.len()));
-                        }
-                    }
-                    Some(GpuProbeResult::Unavailable { reason }) => {
-                        ui.label(format!(
-                            "{}: {reason}",
-                            self.localizer.text(TextKey::MissingComponent)
-                        ));
-                    }
-                    Some(GpuProbeResult::Unsupported { reason }) => {
-                        ui.label(format!(
-                            "{}: {reason}",
-                            self.localizer.text(TextKey::MissingComponent)
-                        ));
-                    }
-                    None => {
-                        ui.label(self.localizer.text(TextKey::WaitingForCpuMemory));
-                    }
-                }
-            });
-        });
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.strong("CPU");
-            self.cpu_plot(ui);
-        });
-        if let Some(power) = &self.power_status {
-            ui.group(|ui| {
-                ui.strong(self.localizer.text(TextKey::PowerPlan));
-                if let Some(active_guid) = &power.active_guid {
-                    let name = power
-                        .plans
-                        .iter()
-                        .find(|plan| plan.guid.eq_ignore_ascii_case(active_guid))
-                        .map(|plan| plan.name.as_str())
-                        .unwrap_or(active_guid);
-                    ui.label(name);
-                } else {
-                    ui.label(self.localizer.text(TextKey::Unknown));
-                }
-            });
-        }
+        industrial::heading(ui, title, description);
     }
 
     fn hardware(&self, ui: &mut egui::Ui) {
@@ -784,7 +650,7 @@ impl WinOptApp {
         match self.latest().and_then(|reading| reading.gpu.as_ref()) {
             Some(GpuProbeResult::Available(adapters)) => {
                 for gpu in adapters {
-                    ui.group(|ui| {
+                    industrial::card(ui, |ui| {
                         ui.strong(&gpu.name);
                         ui.label(format!("Vendor: {:?}", gpu.vendor));
                         ui.label(format!(
@@ -885,7 +751,7 @@ impl WinOptApp {
             }
             Some(Ok(sample)) => {
                 for disk in &sample.disks {
-                    ui.group(|ui| {
+                    industrial::card(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(if disk.mount_point.is_empty() {
                                 &disk.name
@@ -945,7 +811,7 @@ impl WinOptApp {
         match self.latest().map(|reading| &reading.network) {
             Some(Ok(observation)) if !observation.interfaces.is_empty() => {
                 for interface in &observation.interfaces {
-                    ui.group(|ui| {
+                    industrial::card(ui, |ui| {
                         ui.strong(&interface.name);
                         let rx_rate = interface
                             .received_bytes_per_second
@@ -2444,7 +2310,7 @@ impl WinOptApp {
         if let Some(report) = &self.restore_report {
             if report.has_pending_transactions() {
                 for transaction in &report.pending_transactions {
-                    ui.group(|ui| {
+                    industrial::card(ui, |ui| {
                         ui.label(format!(
                             "{} — {:?}",
                             transaction.intent.transaction_id, transaction.state
@@ -2551,12 +2417,13 @@ impl WinOptApp {
             .map(|(index, frame)| [index as f64, frame.frame_time_ms])
             .collect();
         ui.strong(self.localizer.text(TextKey::FrametimeGraph));
+        let accent = industrial::Palette::for_ui(ui).accent;
         Plot::new("winopt-frametime")
             .height(220.0)
             .allow_zoom(true)
             .allow_drag(true)
             .show(ui, |plot_ui| {
-                plot_ui.line(Line::new(points).name("Frametime (ms)"));
+                plot_ui.line(Line::new(points).name("Frametime (ms)").color(accent));
             });
     }
 
@@ -2573,16 +2440,22 @@ impl WinOptApp {
             })
             .collect();
         if !points.is_empty() {
+            let accent = industrial::Palette::for_ui(ui).accent;
             Plot::new("cpu-live-history")
-                .height(180.0)
+                .height(220.0)
+                .include_y(0.0)
+                .include_y(100.0)
                 .allow_zoom(false)
                 .allow_drag(false)
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new(points)
-                            .name(format!("{} (%)", self.localizer.text(TextKey::CpuUsage))),
+                            .name(format!("{} (%)", self.localizer.text(TextKey::CpuUsage)))
+                            .color(accent),
                     )
                 });
+        } else {
+            industrial::secondary(ui, self.localizer.text(TextKey::WaitingForCpuMemory));
         }
     }
 
@@ -2601,6 +2474,7 @@ impl WinOptApp {
             })
             .collect();
         if !points.is_empty() {
+            let accent = industrial::Palette::for_ui(ui).accent;
             Plot::new("memory-live-history")
                 .height(180.0)
                 .allow_zoom(false)
@@ -2694,44 +2568,19 @@ impl eframe::App for WinOptApp {
         }
         let before = self.prefs;
         let ru = self.localizer.language() == Language::Russian;
-        let mut visuals = if self.prefs.dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        let accent = egui::Color32::from_rgb(255, 87, 42);
-        let ink = if self.prefs.dark {
-            egui::Color32::from_rgb(243, 241, 234)
-        } else {
-            egui::Color32::from_rgb(27, 25, 24)
-        };
-        let paper = if self.prefs.dark {
-            egui::Color32::from_rgb(22, 22, 23)
-        } else {
-            egui::Color32::from_rgb(247, 245, 238)
-        };
-        visuals.panel_fill = paper;
-        visuals.override_text_color = Some(ink);
-        visuals.selection.bg_fill = if self.prefs.dark {
-            egui::Color32::from_rgb(126, 46, 24)
-        } else {
-            egui::Color32::from_rgb(255, 192, 163)
-        };
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, accent);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(2_f32, accent);
-        context.set_visuals(visuals);
-        context.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(10., 10.);
-            style.spacing.button_padding = egui::vec2(10., 7.);
-            style.spacing.interact_size.y = 30.;
-            style
-                .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(23.));
-        });
+        let palette = industrial::Palette::new(self.prefs.dark);
         egui::TopBottomPanel::top("safety-status").show(context, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("WINOPT").size(21.).strong());
-                ui.colored_label(accent, "◼");
+                industrial::icon(ui, industrial::Icon::Settings, palette.accent);
+                ui.label(egui::RichText::new("WinOpt").size(21.0).strong());
+                ui.separator();
+                let paused = self.monitoring.paused();
+                ui.colored_label(if paused { palette.muted } else { palette.healthy }, "●");
+                ui.label(if paused {
+                    self.tr("Мониторинг приостановлен", "Monitoring paused")
+                } else {
+                    self.tr("Мониторинг активен", "Monitoring active")
+                });
                 ui.toggle_value(
                     &mut self.prefs.live,
                     if ru {
@@ -2754,6 +2603,7 @@ impl eframe::App for WinOptApp {
                     .clicked()
                 {
                     self.prefs.dark = !self.prefs.dark;
+                    industrial::apply(context, self.prefs.dark);
                 }
                 if ui.button(if ru { "EN" } else { "RU" }).clicked() {
                     let _ = self.localizer.set_language(if ru {
@@ -2773,12 +2623,22 @@ impl eframe::App for WinOptApp {
                 });
             });
         }
+        if self.profile_editor.running() {
+            self.selected_section = Section::Profiles;
+        } else if self.busy() {
+            self.selected_section = Section::Optimizer;
+        }
         egui::SidePanel::left("navigation")
             .resizable(false)
-            .exact_width(199.)
+            .exact_width(199.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(industrial::Palette::new(self.prefs.dark).sidebar)
+                    .inner_margin(egui::Margin::same(8)),
+            )
             .show(context, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, section) in Section::ALL.into_iter().enumerate() {
+                    for section in Section::ALL {
                         if !self.prefs.expert
                             && matches!(
                                 section,
@@ -2793,45 +2653,40 @@ impl eframe::App for WinOptApp {
                         }
                         let active = self.selected_section == section;
                         let label = self.localizer.text(section.text_key());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{:02}", i + 1))
-                                    .monospace()
-                                    .color(if active {
-                                        accent
-                                    } else {
-                                        ui.visuals().weak_text_color()
-                                    }),
-                            );
-                            if ui.selectable_label(active, label).clicked() {
-                                self.selected_section = section;
-                            }
-                        });
+                        if industrial::navigation_item(ui, section.icon(), label, active) {
+                            self.selected_section = section;
+                        }
                     }
                 });
             });
-        egui::CentralPanel::default().show(context, |ui| {
-            if self.profile_editor.running() {
-                self.selected_section = Section::Profiles;
-            } else if self.busy() {
-                self.selected_section = Section::Optimizer;
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
-                Section::Dashboard => self.dashboard(ui),
-                Section::Hardware => self.hardware(ui),
-                Section::Cpu => self.cpu(ui),
-                Section::Gpu => self.gpu(ui),
-                Section::Memory => self.memory(ui),
-                Section::Storage => self.storage(ui),
-                Section::Latency => self.latency(ui),
-                Section::Benchmark => self.benchmark(ui),
-                Section::Optimizer => self.optimizer(ui),
-                Section::Profiles => self.profiles(ui),
-                Section::Settings => self.settings(ui),
-                Section::History => self.history(ui),
-                Section::RestoreCenter => self.restore_center(ui),
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(industrial::Palette::new(self.prefs.dark).background)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(context, |ui| {
+                if self.profile_editor.running() {
+                    self.selected_section = Section::Profiles;
+                } else if self.busy() {
+                    self.selected_section = Section::Optimizer;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
+                    Section::Dashboard => self.dashboard(ui),
+                    Section::Hardware => self.hardware(ui),
+                    Section::Cpu => self.cpu(ui),
+                    Section::Gpu => self.gpu(ui),
+                    Section::Memory => self.memory(ui),
+                    Section::Storage => self.storage(ui),
+                    Section::Latency => self.latency(ui),
+                    Section::Benchmark => self.benchmark(ui),
+                    Section::Optimizer => self.optimizer(ui),
+                    Section::Profiles => self.profiles(ui),
+                    Section::Settings => self.settings(ui),
+                    Section::History => self.history(ui),
+                    Section::RestoreCenter => self.restore_center(ui),
+                });
             });
-        });
         if before != self.prefs {
             self.prefs_error = self.prefs.save().err().map(|e| e.to_string());
             context.request_repaint();
@@ -2919,6 +2774,25 @@ impl Section {
         Self::History,
         Self::RestoreCenter,
     ];
+
+    fn icon(self) -> industrial::Icon {
+        use industrial::Icon;
+        match self {
+            Self::Dashboard => Icon::Dashboard,
+            Self::Hardware => Icon::Hardware,
+            Self::Cpu => Icon::Cpu,
+            Self::Gpu => Icon::Gpu,
+            Self::Memory => Icon::Memory,
+            Self::Storage => Icon::Storage,
+            Self::Latency => Icon::Latency,
+            Self::Benchmark => Icon::Benchmark,
+            Self::Optimizer => Icon::Optimizer,
+            Self::Profiles => Icon::Profiles,
+            Self::Settings => Icon::Settings,
+            Self::History => Icon::History,
+            Self::RestoreCenter => Icon::Restore,
+        }
+    }
 
     fn text_key(self) -> TextKey {
         match self {
