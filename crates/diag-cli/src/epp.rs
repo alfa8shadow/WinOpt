@@ -15,6 +15,7 @@ struct Options<'a> {
     process: Option<GameProcess>,
     proposed: u8,
     seconds: u64,
+    while_playing: bool,
     approval: Option<(u8, &'a str)>,
 }
 
@@ -29,6 +30,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let proposed = percent(args.next().context("missing target EPP")?)?;
     let (mut seconds, mut expected, mut database) = (None, None, None);
     let mut recorder = None;
+    let mut while_playing = false;
     let mut process = None;
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
@@ -74,9 +76,14 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             }
             "--approved" if !approved => approved = true,
             "--cancel-on-eof" if !eof => eof = true,
+            "--while-playing" if !while_playing => while_playing = true,
             _ => anyhow::bail!("unexpected or repeated argument {flag}"),
         }
     }
+    ensure!(
+        !while_playing || (process.is_some() && eof && recorder.is_none() && seconds.is_none()),
+        "game sessions require a process and cancellation pipe, without a timer or measurement"
+    );
     let seconds = seconds.unwrap_or(60);
     ensure!(
         (10..=600).contains(&seconds),
@@ -96,6 +103,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         process,
         proposed,
         seconds,
+        while_playing,
         approval,
     })
 }
@@ -175,6 +183,7 @@ pub fn run(args: &[String]) -> Result<()> {
         process,
         proposed,
         seconds,
+        while_playing,
         approval,
     } = parse(args)?;
     if let Some(exe) = recorder {
@@ -190,11 +199,12 @@ pub fn run(args: &[String]) -> Result<()> {
         .as_ref()
         .map(|p| (p.pid, p.started, p.name.as_str()));
     let still_running = || process.as_ref().is_none_or(|p| p.verify().is_ok());
+    let timer = (!while_playing).then_some(seconds);
     let Some((expected, path)) = approval else {
         println!(
             "{}",
             json!({"preview":true,"until_exit":identity,"measured":recorder.is_some(),"original_ac":original,"proposed_ac":proposed,
-            "seconds":seconds,"balanced_active":balanced(),"ac_power":detect_ac_power_status(),
+            "seconds":timer,"balanced_active":balanced(),"ac_power":detect_ac_power_status(),
             "unchanged":original==proposed,"may_increase_heat":proposed<original})
         );
         return Ok(());
@@ -240,9 +250,9 @@ pub fn run(args: &[String]) -> Result<()> {
             if writeln!(
                 std::io::stdout(),
                 "{}",
-                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_ac":proposed,"seconds":seconds})
+                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_ac":proposed,"seconds":timer})
             )
-            .is_err()
+            .and_then(|_|std::io::stdout().flush()).is_err()
             {
                 reason = "output_closed";
                 return;
@@ -255,14 +265,14 @@ pub fn run(args: &[String]) -> Result<()> {
                 return;
             }
             let duration = Duration::from_secs(seconds);
-            while start.elapsed() < duration {
+            while while_playing || start.elapsed() < duration {
                 for _ in 0..4 {
                     if cancelled() {
                         reason = "cancelled";
                         return;
                     }
                     std::thread::sleep(
-                        Duration::from_millis(250).min(duration.saturating_sub(start.elapsed())),
+                        if while_playing {Duration::from_millis(250)}else{Duration::from_millis(250).min(duration.saturating_sub(start.elapsed()))},
                     );
                 }
                 if !still_running() {
@@ -321,7 +331,18 @@ fn preview_and_approval_are_distinct() {
         .approval
         .is_none()
     );
+    assert!(
+        parse(&args(
+            "15 --until-exit 2 3 game.exe --while-playing --cancel-on-eof"
+        ))
+        .unwrap()
+        .while_playing
+    );
     for s in [
+        "15 --while-playing --cancel-on-eof",
+        "15 --until-exit 2 3 game.exe --while-playing",
+        "15 --until-exit 2 3 game.exe --while-playing --cancel-on-eof --seconds 60",
+        "15 --until-exit 2 3 game.exe --while-playing --cancel-on-eof --measure-presentmon pm.exe",
         "15 --measure-presentmon pm.exe",
         "15 --until-exit 2 3 game.exe --measure-presentmon pm.exe --seconds 49",
         "15 --until-exit 2 3 game.exe --measure-presentmon --approved",

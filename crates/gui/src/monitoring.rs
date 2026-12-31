@@ -74,6 +74,7 @@ impl Controller {
                                     tx.try_send((
                                         schedule.generation,
                                         TelemetryReading {
+                                            frequency: None,
                                             sampled_at: SystemTime::now(),
                                             elapsed_seconds: started.elapsed().as_secs_f64(),
                                             telemetry: Err(error.to_string()),
@@ -109,10 +110,15 @@ impl Controller {
                         let Some(sampler) = telemetry.as_mut() else {
                             return;
                         };
+                        let telemetry = sampler.sample().map_err(|e| e.to_string());
                         let reading = TelemetryReading {
+                            frequency: telemetry
+                                .as_ref()
+                                .ok()
+                                .and_then(|_| sampler.first_cpu_frequency_mhz()),
                             sampled_at: SystemTime::now(),
                             elapsed_seconds: started.elapsed().as_secs_f64(),
-                            telemetry: sampler.sample().map_err(|e| e.to_string()),
+                            telemetry,
                             network: network
                                 .as_mut()
                                 .map(|n| n.sample())
@@ -205,6 +211,7 @@ mod tests {
         let resumed = rx.try_recv().unwrap();
         assert_ne!(old, resumed);
         let sample = |elapsed_seconds| TelemetryReading {
+            frequency: None,
             sampled_at: SystemTime::now(),
             elapsed_seconds,
             telemetry: Err(String::new()),

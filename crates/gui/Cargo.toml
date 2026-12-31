@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "WinOpt"
+path = "src/main.rs"
+
 [dependencies]
+winopt-diag = { path = "../diag-cli" }
 eframe.workspace = true
 egui_plot.workspace = true
 tracing.workspace = true

@@ -22,7 +22,7 @@ impl Default for Preferences {
             live: true,
             live_gpu: true,
             slow: false,
-            pause_unfocused: false,
+            pause_unfocused: true,
         }
     }
 }
@@ -36,7 +36,7 @@ impl Preferences {
             2
         }
     }
-    fn path() -> io::Result<PathBuf> {
+    pub(super) fn path() -> io::Result<PathBuf> {
         let root = std::env::var_os("APPDATA")
             .filter(|p| !p.is_empty())
             .ok_or_else(|| io::Error::other("APPDATA unavailable"))?;
@@ -75,7 +75,7 @@ impl Preferences {
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -103,6 +103,14 @@ mod tests {
                 .unwrap();
         assert!(!prefs.live && !prefs.dark && prefs.expert);
         assert!(prefs.live_gpu);
+        let expert = Preferences {
+            expert: true,
+            ..prefs
+        };
+        assert_eq!(
+            Preferences::decode(expert.encode().to_string().as_bytes()).unwrap(),
+            expert
+        );
         let off = Preferences::decode(br#"{"live_gpu":false}"#).unwrap();
         assert!(off.live && !off.live_gpu);
         assert_eq!(off.encode()["live_gpu"], false);
@@ -116,7 +124,8 @@ mod tests {
     #[test]
     fn sampling_stops_for_captures_or_explicit_pauses() {
         let mut p = Preferences::default();
-        assert_eq!(p.cadence(false, false, false), 2);
+        assert_eq!(p.cadence(false, false, false), 0);
+        assert_eq!(p.cadence(false, true, false), 2);
         p.slow = true;
         p.pause_unfocused = true;
         assert_eq!(p.cadence(false, true, false), 10);

@@ -1,10 +1,19 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod charts;
 mod comparison;
+mod dashboard;
+mod design;
 mod monitoring;
+mod pilot;
 mod preferences;
 mod profiles;
+mod shell;
+mod simple;
 #[cfg(windows)]
 mod startup;
 mod sweep;
+mod work;
 use preferences::Preferences;
 #[cfg(windows)]
 mod tray;
@@ -39,6 +48,16 @@ use winopt_telemetry::{TelemetrySample, TelemetrySampler};
 const HISTORY_LIMIT: usize = 60;
 
 fn main() -> eframe::Result<()> {
+    // The child protocol uses stdin for cancellation and stdout for JSON.
+    // Dispatch before GUI logging or startup preferences can affect either.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--diag") {
+        if let Err(error) = winopt_diag::run(args.collect()) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .try_init();
@@ -51,8 +70,18 @@ fn main() -> eframe::Result<()> {
     #[cfg(not(windows))]
     let start_in_background = false;
 
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280., 830.])
+        .with_min_inner_size([460., 340.])
+        .with_visible(!start_in_background);
+    #[cfg(windows)]
+    let viewport = viewport.with_icon(egui::IconData {
+        rgba: tray::create_icon_pixels(32),
+        width: 32,
+        height: 32,
+    });
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_visible(!start_in_background),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -70,6 +99,7 @@ fn bytes_to_gib(bytes: u64) -> f64 {
 }
 
 struct TelemetryReading {
+    frequency: Option<u64>,
     sampled_at: SystemTime,
     elapsed_seconds: f64,
     telemetry: Result<TelemetrySample, String>,
@@ -125,7 +155,7 @@ impl Diagnostics {
             }
         }
         ui.heading(if ru {
-            "Нагрузка и сеть"
+            "Активность системы"
         } else {
             "Activity and network"
         });
@@ -162,6 +192,12 @@ impl Diagnostics {
                 }));
             }
             self.baseline_controls(ui, ru);
+            ui.add_space(12.);
+            ui.heading(if ru {
+                "Соединение"
+            } else {
+                "Connection"
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.target)
@@ -370,7 +406,18 @@ impl Diagnostics {
         ui.separator();
     }
 }
+#[derive(Clone, Copy)]
+enum Action {
+    Power,
+    RestorePower,
+    Registry,
+    RestoreRegistry,
+}
 struct WinOptApp {
+    pending: Option<work::Pending>,
+    task_error: Option<String>,
+    notice: Option<String>,
+    confirm: Option<Action>,
     sweep: sweep::Sweep,
     diagnostics: Diagnostics,
     monitoring: monitoring::Controller,
@@ -386,6 +433,7 @@ struct WinOptApp {
     restore_report: Option<RecoveryReport>,
     restore_error: Option<String>,
     process_filter: String,
+    loaded_apps: bool,
     benchmark_path: String,
     timings: Option<TimingReport>,
     benchmark_summary: Option<FpsRecord>,
@@ -415,6 +463,9 @@ struct WinOptApp {
     registry_database: String,
     registry_approved: bool,
     registry_status_text: Option<String>,
+    manual: bool,
+    pilot: pilot::Pilot,
+    auto: simple::Auto,
     profile_editor: profiles::Editor,
     automatic_enabled: bool,
     automatic_policy: AutomaticSafetyPolicy,
@@ -475,7 +526,13 @@ impl WinOptApp {
         #[cfg(not(windows))]
         let _ = (start_in_background, egui_context);
 
+        design::fonts(egui_context);
+        design::install(egui_context, prefs.dark);
         Ok(Self {
+            pending: None,
+            task_error: None,
+            notice: None,
+            confirm: None,
             sweep: Default::default(),
             diagnostics: Diagnostics::default(),
             prefs,
@@ -490,10 +547,11 @@ impl WinOptApp {
             selected_section: Section::Dashboard,
             hardware: HardwareReport::detect(),
             os: OsReport::detect(),
-            restore_database_path: "winopt-transactions.db".into(),
+            restore_database_path: simple::database(),
             restore_report: None,
             restore_error: None,
             process_filter: String::new(),
+            loaded_apps: false,
             benchmark_path: String::new(),
             timings: None,
             benchmark_summary: None,
@@ -525,6 +583,9 @@ impl WinOptApp {
             registry_database: String::new(),
             registry_approved: false,
             registry_status_text: None,
+            manual: false,
+            pilot: pilot::Pilot::resume(egui_context),
+            auto: Default::default(),
             profile_editor: profiles::Editor::default(),
             automatic_enabled: false,
             automatic_policy: AutomaticSafetyPolicy::Conservative,
@@ -555,437 +616,161 @@ impl WinOptApp {
         self.readings.back()
     }
 
-    fn heading(&self, ui: &mut egui::Ui, title: &str, description: &str) {
-        ui.heading(title);
-        ui.label(description);
+    fn introduction(&self, ui: &mut egui::Ui, description: &str) {
+        design::muted(ui, description);
         ui.add_space(8.0);
     }
 
-    fn dashboard(&mut self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Dashboard),
-            self.localizer.text(TextKey::DashboardDescription),
-        );
-        let ru = self.localizer.language() == Language::Russian;
-        if self.monitoring.paused() {
-            ui.label(if ru {
-                "Мониторинг приостановлен"
-            } else {
-                "Monitoring paused"
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if ru {
-                    "Измерить нагрузку и сеть"
-                } else {
-                    "Measure activity and network"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Latency;
-            }
-            if ui
-                .button(if ru {
-                    "Проанализировать игру"
-                } else {
-                    "Analyze game"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Benchmark;
-            }
-            if ui
-                .button(if ru {
-                    "Подобрать схему питания"
-                } else {
-                    "Compare power plans"
-                })
-                .clicked()
-            {
-                self.selected_section = Section::Optimizer;
-            }
-        });
-        ui.columns(3, |columns| {
-            columns[0].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Cpu));
-                if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!("{:.1}%", sample.cpu.usage_percent));
-                    ui.label(format!(
-                        "{}: {}",
-                        self.localizer.text(TextKey::CpuUsage),
-                        sample.cpu.logical_processors
-                    ));
-                } else {
-                    ui.label(self.localizer.text(TextKey::WaitingForCpuMemory));
-                }
-            });
-            columns[1].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Memory));
-                if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-                    ui.heading(format!("{:.1}%", sample.memory.usage_percent));
-                    ui.label(format!(
-                        "{} / {} MiB",
-                        sample.memory.used_bytes / (1024 * 1024),
-                        sample.memory.total_bytes / (1024 * 1024)
-                    ));
-                    ui.label(format!(
-                        "{}: {} MiB",
-                        self.localizer.text(TextKey::MemoryAvailable),
-                        sample.memory.available_bytes / (1024 * 1024)
-                    ));
-                } else {
-                    ui.label(self.localizer.text(TextKey::Unknown));
-                }
-            });
-            columns[2].group(|ui| {
-                ui.strong(self.localizer.text(TextKey::Gpu));
-                if !self.prefs.live_gpu {
-                    ui.label(self.tr("Датчики GPU отключены", "GPU sensors disabled"));
-                    return;
-                }
-                match self.latest().and_then(|reading| reading.gpu.as_ref()) {
-                    Some(GpuProbeResult::Available(adapters)) => {
-                        if let Some(gpu) = adapters.first() {
-                            ui.heading(gpu.name.clone());
-                            ui.label(match gpu.temperature_celsius {
-                                Some(value) => format!("{value} °C"),
-                                None => self.localizer.text(TextKey::Unknown).to_owned(),
-                            });
-                        }
-                        if adapters.len() > 1 {
-                            ui.label(format!("{} GPU adapters detected", adapters.len()));
-                        }
-                    }
-                    Some(GpuProbeResult::Unavailable { reason }) => {
-                        ui.label(format!(
-                            "{}: {reason}",
-                            self.localizer.text(TextKey::MissingComponent)
-                        ));
-                    }
-                    Some(GpuProbeResult::Unsupported { reason }) => {
-                        ui.label(format!(
-                            "{}: {reason}",
-                            self.localizer.text(TextKey::MissingComponent)
-                        ));
-                    }
-                    None => {
-                        ui.label(self.localizer.text(TextKey::WaitingForCpuMemory));
-                    }
-                }
-            });
-        });
-        ui.add_space(10.0);
-        ui.group(|ui| {
-            ui.strong("CPU");
-            self.cpu_plot(ui);
-        });
-        if let Some(power) = &self.power_status {
-            ui.group(|ui| {
-                ui.strong(self.localizer.text(TextKey::PowerPlan));
-                if let Some(active_guid) = &power.active_guid {
-                    let name = power
-                        .plans
-                        .iter()
-                        .find(|plan| plan.guid.eq_ignore_ascii_case(active_guid))
-                        .map(|plan| plan.name.as_str())
-                        .unwrap_or(active_guid);
-                    ui.label(name);
-                } else {
-                    ui.label(self.localizer.text(TextKey::Unknown));
-                }
-            });
-        }
-    }
-
     fn hardware(&self, ui: &mut egui::Ui) {
-        self.heading(
+        use design::*;
+        ui.heading(&self.hardware.cpu.name);
+        row(
             ui,
-            self.localizer.text(TextKey::Hardware),
-            self.localizer.text(TextKey::HardwareDescription),
+            self.tr("Производитель", "Vendor"),
+            &self.hardware.cpu.vendor,
         );
-        ui.label(format!("CPU: {}", self.hardware.cpu.name));
-        ui.label(format!("Vendor: {}", self.hardware.cpu.vendor));
-        ui.label(format!(
-            "Physical cores: {}",
-            display_option(self.hardware.cpu.physical_cores)
-        ));
-        ui.label(format!(
-            "OS: {} {}",
-            self.os.name,
-            display_option(self.os.version.as_deref())
-        ));
-        ui.label(format!(
-            "Kernel: {}",
-            display_option(self.os.kernel.as_deref())
-        ));
-        ui.label(format!(
-            "Architecture: {}",
-            display_option(self.os.architecture.as_deref())
-        ));
+        row(
+            ui,
+            self.tr("Физические ядра", "Physical cores"),
+            display_option(self.hardware.cpu.physical_cores),
+        );
+        row(
+            ui,
+            self.tr("Логические процессоры", "Logical processors"),
+            self.hardware.cpu.logical_processors.to_string(),
+        );
+        ui.add_space(16.);
+        ui.heading(&self.os.name);
+        row(
+            ui,
+            self.tr("Версия", "Version"),
+            display_option(self.os.version.as_deref()),
+        );
+        row(
+            ui,
+            self.tr("Ядро", "Kernel"),
+            display_option(self.os.kernel.as_deref()),
+        );
+        row(
+            ui,
+            self.tr("Архитектура", "Architecture"),
+            display_option(self.os.architecture.as_deref()),
+        );
     }
-
-    fn cpu(&self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Cpu),
-            self.localizer.text(TextKey::CpuDescription),
-        );
-        if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-            ui.label(format!("Observed usage: {:.1}%", sample.cpu.usage_percent));
-            ui.label(format!(
-                "Logical processors: {}",
-                sample.cpu.logical_processors
-            ));
-            ui.add_space(6.0);
-            ui.label(self.tr(
-                "Загрузка логических процессоров",
-                "Per-logical-processor utilization",
-            ));
-            ui.columns(4, |columns| {
-                for (index, usage) in sample.cpu.per_core_usage_percent.iter().enumerate() {
-                    columns[index % 4].add(
-                        egui::ProgressBar::new((*usage / 100.0).clamp(0.0, 1.0))
-                            .text(format!("CPU {index:02}: {usage:.1}%")),
-                    );
-                }
-            });
-            self.cpu_plot(ui);
-        } else {
-            ui.label(self.tr(
-                "Нет данных о загрузке процессора.",
-                "No valid CPU sample is currently available.",
-            ));
+    fn storage(&self, ui: &mut egui::Ui) {
+        use design::*;
+        let p = colors(ui);
+        let Some(last) = self.latest() else {
+            muted(ui, self.empty());
+            return;
+        };
+        if let Ok(sample) = &last.telemetry {
+            if sample.disks.is_empty() {
+                muted(ui, self.tr("Доступных томов нет", "No volumes reported"));
+            }
+            for disk in &sample.disks {
+                let total = disk.total_bytes;
+                let available = disk.available_bytes.min(total);
+                let used = total - available;
+                let ratio = (total > 0).then(|| used as f32 / total as f32);
+                ui.heading(format!(
+                    "{}   {}   {}",
+                    disk.mount_point,
+                    if disk.name != disk.mount_point {
+                        &disk.name
+                    } else {
+                        ""
+                    },
+                    disk.file_system
+                ));
+                row(
+                    ui,
+                    self.tr("Занято", "Used"),
+                    ratio.map_or_else(
+                        || "—".into(),
+                        |r| {
+                            format!(
+                                "{:.1}%    {:.1} / {:.1} GiB",
+                                r * 100.,
+                                bytes_to_gib(used),
+                                bytes_to_gib(total)
+                            )
+                        },
+                    ),
+                );
+                bar(ui, ratio, p.good);
+                row(
+                    ui,
+                    self.tr("Свободно", "Available"),
+                    if total > 0 {
+                        format!("{:.1} GiB", bytes_to_gib(available))
+                    } else {
+                        "—".into()
+                    },
+                );
+                row(
+                    ui,
+                    self.tr("Чтение / запись", "Read / write"),
+                    format!(
+                        "{:.2} / {:.2} MiB/s",
+                        disk.read_bytes_per_second / 1048576.,
+                        disk.write_bytes_per_second / 1048576.
+                    ),
+                );
+                ui.add_space(16.);
+            }
         }
-    }
-
-    fn gpu(&self, ui: &mut egui::Ui) {
-        self.heading(
+        ui.heading(self.tr("Сетевые интерфейсы", "Network interfaces"));
+        muted(
             ui,
-            self.localizer.text(TextKey::Gpu),
             self.tr(
-                "Видеокарты и доступные показатели драйвера.",
-                "Detected adapters and available driver readings.",
+                "Счётчики Windows по интерфейсам, без разбивки по процессам и TCP-соединениям.",
+                "Windows interface counters exclude process and TCP attribution.",
             ),
         );
-        if !self.prefs.live_gpu {
-            ui.label(self.tr(
-                "Опрос GPU отключён в настройках.",
-                "GPU polling is disabled in Settings.",
-            ));
-            return;
-        }
-        match self.latest().and_then(|reading| reading.gpu.as_ref()) {
-            Some(GpuProbeResult::Available(adapters)) => {
-                for gpu in adapters {
-                    ui.group(|ui| {
-                        ui.strong(&gpu.name);
-                        ui.label(format!("Vendor: {:?}", gpu.vendor));
-                        ui.label(format!(
-                            "Utilization: {}",
-                            gpu.utilization_percent.map_or_else(
-                                || "not reported".to_owned(),
-                                |value| format!("{value}%")
-                            )
-                        ));
-                        ui.label(format!(
-                            "Temperature: {}",
-                            gpu.temperature_celsius.map_or_else(
-                                || "not reported".to_owned(),
-                                |value| format!("{value} °C")
-                            )
-                        ));
-                        if let Some(memory) = &gpu.memory {
-                            match memory.used_bytes {
-                                Some(used) => ui.label(format!(
-                                    "Memory: {} / {} MiB",
-                                    used / (1024 * 1024),
-                                    memory.total_bytes / (1024 * 1024)
-                                )),
-                                None => ui.label(format!(
-                                    "Adapter memory reported: {} MiB (usage unavailable)",
-                                    memory.total_bytes / (1024 * 1024)
-                                )),
-                            };
-                        } else {
-                            ui.label(self.tr(
-                                "Нет данных о видеопамяти.",
-                                "GPU memory usage is not reported.",
-                            ));
-                        }
-                        if !gpu.unsupported_metrics.is_empty() {
-                            ui.label(format!(
-                                "Unsupported metrics: {}",
-                                gpu.unsupported_metrics.join(", ")
-                            ));
-                        }
-                    });
+        match &last.network {
+            Ok(n) if n.interfaces.is_empty() => muted(
+                ui,
+                n.reason
+                    .as_deref()
+                    .unwrap_or(self.tr("Нет интерфейсов", "No interfaces reported")),
+            ),
+            Ok(n) => {
+                for net in &n.interfaces {
+                    ui.add_space(8.);
+                    ui.colored_label(p.blue, &net.name);
+                    let rate = |v: Option<u64>| {
+                        v.map_or_else(|| "—".into(), |v| format!("{:.2}", v as f64 / 1048576.))
+                    };
+                    row(
+                        ui,
+                        self.tr("Приём / отдача", "Receive / send"),
+                        format!(
+                            "{} / {} MiB/s",
+                            rate(net.received_bytes_per_second),
+                            rate(net.transmitted_bytes_per_second)
+                        ),
+                    );
+                    row(
+                        ui,
+                        self.tr("Всего принято / отправлено", "Total received / sent"),
+                        format!(
+                            "{:.2} / {:.2} GiB",
+                            bytes_to_gib(net.total_received_bytes),
+                            bytes_to_gib(net.total_transmitted_bytes)
+                        ),
+                    );
                 }
             }
-            Some(GpuProbeResult::Unavailable { reason }) => {
-                ui.label(format!("GPU probe unavailable: {reason}"));
-            }
-            Some(GpuProbeResult::Unsupported { reason }) => {
-                ui.label(format!("GPU telemetry unsupported: {reason}"));
-            }
-            None => {
-                ui.label(self.tr("Ожидание данных GPU…", "Waiting for the first GPU probe…"));
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
             }
         }
     }
-
-    fn memory(&self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Memory),
-            self.localizer.text(TextKey::MemoryDescription),
-        );
-        if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
-            ui.label(format!(
-                "Installed: {} MiB",
-                sample.memory.total_bytes / (1024 * 1024)
-            ));
-            ui.label(format!(
-                "In use: {} MiB ({:.1}%)",
-                sample.memory.used_bytes / (1024 * 1024),
-                sample.memory.usage_percent
-            ));
-            ui.label(format!(
-                "Available: {} MiB",
-                sample.memory.available_bytes / (1024 * 1024)
-            ));
-            self.memory_plot(ui);
-        } else {
-            ui.label(self.tr(
-                "Нет данных о памяти.",
-                "No valid memory sample is currently available.",
-            ));
-        }
-    }
-
-    fn storage(&self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Storage),
-            self.localizer.text(TextKey::StorageDescription),
-        );
-
-        match self.latest().map(|reading| &reading.telemetry) {
-            Some(Ok(sample)) if sample.disks.is_empty() => {
-                ui.label(self.tr(
-                    "Windows не сообщила о локальных томах.",
-                    "No local disk volumes were reported by Windows.",
-                ));
-            }
-            Some(Ok(sample)) => {
-                for disk in &sample.disks {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(if disk.mount_point.is_empty() {
-                                &disk.name
-                            } else {
-                                &disk.mount_point
-                            });
-                            if !disk.name.is_empty() && disk.name != disk.mount_point {
-                                ui.label(&disk.name);
-                            }
-                            if !disk.file_system.is_empty() {
-                                ui.label(format!("({})", disk.file_system));
-                            }
-                        });
-                        let total = disk.total_bytes;
-                        let available = disk.available_bytes.min(total);
-                        let used = total.saturating_sub(available);
-                        let used_percent = if total == 0 {
-                            0.0
-                        } else {
-                            (used as f64 / total as f64).clamp(0.0, 1.0)
-                        };
-                        ui.add(egui::ProgressBar::new(used_percent as f32).text(format!(
-                            "{}: {:.1}% · {:.1} / {:.1} GiB",
-                            self.localizer.text(TextKey::DiskCapacity),
-                            used_percent * 100.0,
-                            bytes_to_gib(used),
-                            bytes_to_gib(total)
-                        )));
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{}: {:.2} MiB/s",
-                                self.localizer.text(TextKey::DiskReadRate),
-                                disk.read_bytes_per_second / (1024.0 * 1024.0)
-                            ));
-                            ui.separator();
-                            ui.label(format!(
-                                "{}: {:.2} MiB/s",
-                                self.localizer.text(TextKey::DiskWriteRate),
-                                disk.write_bytes_per_second / (1024.0 * 1024.0)
-                            ));
-                        });
-                        ui.label(format!("Available: {:.1} GiB", bytes_to_gib(available)));
-                    });
-                }
-            }
-            Some(Err(error)) => {
-                ui.label(format!("Disk telemetry unavailable: {error}"));
-            }
-            None => {
-                ui.label(self.tr("Ожидание данных диска…", "Waiting for disk telemetry…"));
-            }
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.heading(self.tr("Сетевые интерфейсы", "Network interfaces"));
-        match self.latest().map(|reading| &reading.network) {
-            Some(Ok(observation)) if !observation.interfaces.is_empty() => {
-                for interface in &observation.interfaces {
-                    ui.group(|ui| {
-                        ui.strong(&interface.name);
-                        let rx_rate = interface
-                            .received_bytes_per_second
-                            .map(|rate| format!("{:.2}", rate as f64 / (1024.0 * 1024.0)))
-                            .unwrap_or_else(|| "n/a".to_owned());
-                        let tx_rate = interface
-                            .transmitted_bytes_per_second
-                            .map(|rate| format!("{:.2}", rate as f64 / (1024.0 * 1024.0)))
-                            .unwrap_or_else(|| "n/a".to_owned());
-                        ui.horizontal(|ui| {
-                            ui.label(format!("↓ {rx_rate} MiB/s"));
-                            ui.separator();
-                            ui.label(format!("↑ {tx_rate} MiB/s"));
-                        });
-                        ui.label(format!(
-                            "Received total: {:.2} GiB · Sent total: {:.2} GiB",
-                            interface.total_received_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                            interface.total_transmitted_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                        ));
-                    });
-                }
-                ui.label(
-                    "Rates use per-interface OS byte counters; TCP connections and per-process attribution are not included.",
-                );
-            }
-            Some(Ok(observation)) => {
-                ui.label(
-                    observation
-                        .reason
-                        .as_deref()
-                        .unwrap_or("No network interfaces were reported."),
-                );
-            }
-            Some(Err(error)) => {
-                ui.label(format!("Network telemetry unavailable: {error}"));
-            }
-            None => {
-                ui.label(self.tr("Ожидание данных сети…", "Waiting for network telemetry…"));
-            }
-        }
-    }
-
     fn latency(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
         self.diagnostics.show(ui, ru);
+        ui.add_space(12.);
         self.measured_background_jobs(ui, ru);
         ui.heading(if ru {
             "Плавность и задержки"
@@ -995,9 +780,9 @@ impl WinOptApp {
         ui.label(if ru{"Загрузите запись одной игры и одной сцены. Начало измерения зависит от формата записи. Подробности — в бенчмарке."}else{"Load a single game and scene. Present-to-display covers only part of input latency."});
         if ui
             .button(if ru {
-                "Открыть бенчмарк →"
+                "Открыть бенчмарк ›"
             } else {
-                "Open benchmark →"
+                "Open benchmark ›"
             })
             .clicked()
         {
@@ -1072,42 +857,6 @@ impl WinOptApp {
         }
     }
 
-    fn refresh_benchmark_processes(&mut self) {
-        let mut system = match System::new() {
-            Ok(system) => system,
-            Err(error) => {
-                self.capture_status = Some(format!("Process enumeration failed: {error}"));
-                return;
-            }
-        };
-        system.refresh_processes(ProcessesToUpdate::All, true);
-        let mut processes: Vec<_> = system
-            .processes()
-            .values()
-            .filter_map(|process| {
-                process.exe().map(|path| ProcessRow {
-                    started: process.start_time(),
-                    pid: process.pid().as_u32(),
-                    name: process.name().to_string_lossy().into_owned(),
-                    executable: path.display().to_string(),
-                })
-            })
-            .collect();
-        processes.sort_by(|left, right| {
-            left.name
-                .to_ascii_lowercase()
-                .cmp(&right.name.to_ascii_lowercase())
-                .then(left.pid.cmp(&right.pid))
-        });
-        self.sweep.reset_background();
-        self.benchmark_selected_process = None;
-        self.benchmark_processes = processes;
-        self.capture_status = Some(format!(
-            "Enumerated {} running processes.",
-            self.benchmark_processes.len()
-        ));
-    }
-
     fn start_benchmark_capture(&mut self) {
         let Some(index) = self.benchmark_selected_process else {
             self.capture_status = Some("Select a running process first.".to_owned());
@@ -1139,13 +888,17 @@ impl WinOptApp {
                 self.capture_running = true;
                 self.benchmark_path = output;
                 self.capture_status = Some(format!(
-                    "Capture started for {} (PID {}).",
-                    process.name, process.pid
+                    "{} · {}",
+                    self.tr("Идёт запись", "Recording"),
+                    process.name
                 ));
             }
             Err(error) => {
                 self.capture_running = false;
-                self.capture_status = Some(format!("Capture failed to start: {error}"));
+                self.capture_status = Some(format!(
+                    "{} {error}",
+                    self.tr("Не удалось начать запись.", "Could not start recording.")
+                ));
             }
         }
     }
@@ -1155,22 +908,57 @@ impl WinOptApp {
             match capture.stop() {
                 Ok(()) => {
                     self.capture_running = false;
-                    self.capture_status =
-                        Some("Capture stopped; validate and import the output CSV.".to_owned());
+                    self.capture_status = Some(
+                        self.tr(
+                            "Запись остановлена. Нажмите «Проанализировать запись».",
+                            "Capture stopped. Select Analyze capture.",
+                        )
+                        .to_owned(),
+                    );
                 }
                 Err(error) => {
-                    self.capture_status = Some(format!("Capture stop failed: {error}"));
+                    self.capture_status = Some(format!(
+                        "{} {error}",
+                        self.tr("Не удалось остановить запись.", "Could not stop recording.")
+                    ));
                 }
             }
         }
     }
 
     fn benchmark(&mut self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Benchmark),
-            self.localizer.text(TextKey::BenchmarkDescription),
-        );
+        if !self.loaded_apps && self.pending.is_none() {
+            self.refresh_benchmark_processes();
+        }
+        self.introduction(ui, self.tr("Выберите игру для записи или перетащите сюда готовый файл PresentMon (.csv или .json).","Choose a running game or drop a PresentMon capture here (.csv or .json)."));
+        if self.automatic_active() {
+            ui.label(self.tr(
+                "Для новой записи остановите игровой режим в оптимизации.",
+                "Stop game mode before starting a new capture.",
+            ));
+        }
+        if !self.capture_running
+            && self.pending.is_none()
+            && let Some(path) = ui
+                .ctx()
+                .input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("json"))
+            {
+                self.benchmark_path = path.display().to_string();
+                self.import_capture();
+            } else {
+                self.benchmark_error = Some(
+                    self.tr(
+                        "Выберите запись CSV или JSON.",
+                        "Select a CSV or JSON capture.",
+                    )
+                    .into(),
+                );
+            }
+        }
         egui::CollapsingHeader::new(self.localizer.text(TextKey::HelpBenchmark))
             .default_open(false)
             .show(ui, |ui| {
@@ -1181,11 +969,17 @@ impl WinOptApp {
             .show(ui, |ui| {
                 ui.label(self.localizer.text(TextKey::HelpMetricsText));
             });
+        ui.add_space(8.);
+        ui.heading(self.tr("Запись игры", "Game capture"));
         let presentmon_diagnostic = diagnose_presentmon_elevation(&self.presentmon_executable);
         if let Some(blocker) = &presentmon_diagnostic.exact_blocker {
             ui.colored_label(
-                egui::Color32::YELLOW,
-                format!("Capture unavailable: {blocker}"),
+                ui.visuals().warn_fg_color,
+                if self.localizer.language() == Language::Russian {
+                    "Для записи через PresentMon требуются права администратора.".to_string()
+                } else {
+                    format!("Capture unavailable: {blocker}")
+                },
             );
             ui.label(self.tr(
                 "Загрузить готовую запись можно без повышения прав.",
@@ -1218,13 +1012,8 @@ impl WinOptApp {
                     }
                     let selected = self.benchmark_selected_process == Some(index);
                     if ui
-                        .selectable_label(
-                            selected,
-                            format!(
-                                "{} — {} — {}",
-                                process.pid, process.name, process.executable
-                            ),
-                        )
+                        .selectable_label(selected, format!("{}  ·  {}", process.name, process.pid))
+                        .on_hover_text(&process.executable)
                         .clicked()
                     {
                         self.sweep.reset_background();
@@ -1241,86 +1030,81 @@ impl WinOptApp {
                 .button(self.tr("Перейти к подбору схемы", "Compare power plans"))
                 .clicked()
             {
+                self.manual = !self.automatic_active();
                 self.selected_section = Section::Optimizer;
             }
         }
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Путь к PresentMon.exe", "PresentMon executable:"));
-            ui.text_edit_singleline(&mut self.presentmon_executable);
+        let missing = !Path::new(self.presentmon_executable.trim()).is_file();
+        let options = egui::CollapsingHeader::new(self.tr(
+            "Где находится PresentMon и куда сохранить запись",
+            "PresentMon and recording location",
+        ))
+        .default_open(missing || self.prefs.expert);
+        if missing {
+            ui.label(self.tr(
+                "Укажите файл PresentMon для новой записи.",
+                "Select the PresentMon executable to record.",
+            ));
+        }
+        options.show(ui, |ui| {
+            design::field(
+                ui,
+                self.tr("Путь к PresentMon.exe", "PresentMon executable"),
+                &mut self.presentmon_executable,
+            );
+            design::field(
+                ui,
+                self.tr("Файл для записи CSV", "Capture CSV"),
+                &mut self.capture_output,
+            );
         });
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Файл для записи CSV", "Capture CSV:"));
-            ui.text_edit_singleline(&mut self.capture_output);
-            ui.label(self.tr("Секунды", "Duration seconds:"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.tr("Длительность, с", "Duration, s"));
             ui.add(egui::DragValue::new(&mut self.capture_duration).range(1..=3600));
+            if ui
+                .add_enabled(
+                    !self.busy()
+                        && !self.automatic_active()
+                        && !self.capture_running
+                        && !missing
+                        && presentmon_diagnostic.exact_blocker.is_none()
+                        && self.benchmark_selected_process.is_some(),
+                    egui::Button::new(self.tr("Начать запись", "Start capture")),
+                )
+                .clicked()
+            {
+                self.start_benchmark_capture();
+            }
+            if ui
+                .add_enabled(
+                    self.capture_running,
+                    egui::Button::new(self.tr("Остановить запись", "Stop capture")),
+                )
+                .clicked()
+            {
+                self.stop_benchmark_capture();
+            }
         });
-        if ui
-            .add_enabled(
-                !self.busy() && !self.capture_running,
-                egui::Button::new(self.tr("Начать запись", "Start real capture")),
-            )
-            .clicked()
-            && !self.capture_running
-        {
-            self.start_benchmark_capture();
-        }
-        if ui
-            .button(self.tr("Остановить запись", "Stop capture"))
-            .clicked()
-            && self.capture_running
-        {
-            self.stop_benchmark_capture();
-        }
         if let Some(status) = &self.capture_status {
             ui.label(status);
         }
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Файл PresentMon", "PresentMon file:"));
-            ui.text_edit_singleline(&mut self.benchmark_path);
-        });
+        ui.add_space(12.);
+        ui.heading(self.tr("Анализ записи", "Analyze capture"));
+        if design::field(
+            ui,
+            self.tr("Файл PresentMon", "PresentMon file"),
+            &mut self.benchmark_path,
+        ) {
+            self.benchmark_error = None;
+        }
         if ui
             .button(self.tr("Проанализировать запись", "Summarize measured file"))
             .clicked()
         {
-            self.timings = None;
-            self.benchmark_frames = None;
-            let path = self.benchmark_path.trim();
-            if path.is_empty() {
-                self.benchmark_summary = None;
-                self.benchmark_error = Some("Enter a PresentMon file path.".to_owned());
-            } else {
-                let format = match Path::new(path)
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                {
-                    Some(extension) if extension.eq_ignore_ascii_case("json") => {
-                        PresentMonFormat::Json
-                    }
-                    _ => PresentMonFormat::Csv,
-                };
-                match read_timings(path, format) {
-                    Ok((frames, timings)) => match FpsRecord::from_frames(&frames) {
-                        Ok(summary) => {
-                            self.timings = Some(timings);
-                            self.benchmark_summary = Some(summary);
-                            self.benchmark_frames = Some(frames);
-                            self.benchmark_error = None;
-                        }
-                        Err(error) => {
-                            self.benchmark_summary = None;
-                            self.benchmark_frames = None;
-                            self.benchmark_error = Some(error.to_string());
-                        }
-                    },
-                    Err(error) => {
-                        self.benchmark_summary = None;
-                        self.benchmark_error = Some(error.to_string());
-                    }
-                }
-            }
+            self.import_capture();
         }
         if let Some(error) = &self.benchmark_error {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if let Some(summary) = &self.benchmark_summary {
             ui.label(format!(
@@ -1387,7 +1171,7 @@ impl WinOptApp {
                         for (label, data) in [
                             (
                                 if ru {
-                                    "Present → показ"
+                                    "Present › показ"
                                 } else {
                                     "Present to display"
                                 },
@@ -1403,7 +1187,7 @@ impl WinOptApp {
                             ),
                             (
                                 if ru {
-                                    "CPU → показ"
+                                    "CPU › показ"
                                 } else {
                                     "CPU to display"
                                 },
@@ -1411,7 +1195,7 @@ impl WinOptApp {
                             ),
                             (
                                 if ru {
-                                    "Клик → показ"
+                                    "Клик › показ"
                                 } else {
                                     "Click to photon"
                                 },
@@ -1419,13 +1203,55 @@ impl WinOptApp {
                             ),
                             (
                                 if ru {
-                                    "Ввод → показ"
+                                    "Ввод › показ"
                                 } else {
                                     "Input to photon"
                                 },
                                 &t.input_to_photon,
                             ),
                             ("GPU", &t.gpu),
+                            (if ru { "Работа GPU" } else { "GPU busy" }, &t.gpu_busy),
+                            (
+                                if ru {
+                                    "Ожидание GPU"
+                                } else {
+                                    "GPU wait"
+                                },
+                                &t.gpu_wait,
+                            ),
+                            (if ru { "Работа CPU" } else { "CPU busy" }, &t.cpu_busy),
+                            (
+                                if ru {
+                                    "Ожидание CPU"
+                                } else {
+                                    "CPU wait"
+                                },
+                                &t.cpu_wait,
+                            ),
+                            (
+                                if ru {
+                                    "Задержка GPU"
+                                } else {
+                                    "GPU latency"
+                                },
+                                &t.gpu_latency,
+                            ),
+                            (
+                                if ru {
+                                    "Рендер и показ"
+                                } else {
+                                    "Render present latency"
+                                },
+                                &t.render_present,
+                            ),
+                            (
+                                if ru {
+                                    "Интервал показа"
+                                } else {
+                                    "Display interval"
+                                },
+                                &t.display_interval,
+                            ),
                             ("Present API", &t.present_api),
                         ] {
                             ui.label(label);
@@ -1447,25 +1273,21 @@ impl WinOptApp {
                 });
             }
             self.frametime_plot(ui);
+            ui.label(self.tr(
+                "Сводка получена из выбранного файла.",
+                "Summary from the selected file.",
+            ));
         } else if self.benchmark_error.is_none() {
             ui.label(self.tr(
                 "Запись PresentMon не загружена.",
                 "No PresentMon measurement has been loaded.",
             ));
         }
-        ui.label(self.tr(
-            "Сводка получена из выбранного файла.",
-            "This summarizes the selected file; it does not claim WinOpt performed a run.",
-        ));
     }
 
     fn optimizer(&mut self, ui: &mut egui::Ui) {
         let russian_ui = self.localizer.language() == Language::Russian;
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Optimizer),
-            self.localizer.text(TextKey::OptimizerDescription),
-        );
+        self.introduction(ui, self.localizer.text(TextKey::OptimizerDescription));
         egui::CollapsingHeader::new(self.localizer.text(TextKey::HelpOptimizer))
             .default_open(false)
             .show(ui, |ui| {
@@ -1476,6 +1298,8 @@ impl WinOptApp {
             return;
         }
         let ru = self.localizer.language() == Language::Russian;
+        ui.add_space(12.);
+        ui.heading(self.tr("Схемы питания Windows", "Windows power plans"));
         if ui
             .button(if ru {
                 "Обновить список схем"
@@ -1485,13 +1309,13 @@ impl WinOptApp {
             .clicked()
         {
             self.power_approved = false;
-            match get_state() {
+            self.work(get_state, |app, result| match result {
                 Ok(state) => {
-                    self.power_status = Some(state);
-                    self.power_error = None;
+                    app.power_status = Some(state);
+                    app.power_error = None;
                 }
-                Err(error) => self.power_error = Some(error.to_string()),
-            }
+                Err(e) => app.power_error = Some(e.to_string()),
+            });
         }
         match &self.power_status {
             Some(state) => {
@@ -1526,7 +1350,7 @@ impl WinOptApp {
                 }
                 for plan in &state.plans {
                     let label = if plan.active {
-                        format!("● {}", plan.name)
+                        format!("{} · {}", plan.name, self.tr("активна", "active"))
                     } else {
                         plan.name.to_owned()
                     };
@@ -1547,78 +1371,57 @@ impl WinOptApp {
                 });
             }
         }
-        ui.separator();
+        ui.add_space(12.);
+        if design::field(
+            ui,
+            self.tr("GUID схемы", "Target GUID"),
+            &mut self.power_target_guid,
+        ) {
+            self.power_approved = false;
+        }
+        if design::field(
+            ui,
+            self.tr("База восстановления", "Transaction database"),
+            &mut self.power_database_path,
+        ) {
+            self.power_approved = false;
+            self.profile_approved = false;
+        }
+        let mut id = self.power_transaction_id.clone().unwrap_or_default();
+        if design::field(ui, self.tr("Номер операции", "Transaction ID"), &mut id) {
+            self.power_approved = false;
+            self.power_transaction_id = (!id.trim().is_empty()).then(|| id.trim().to_owned());
+        }
         ui.checkbox(
             &mut self.power_approved,
             if ru {
-                "Разрешаю обратимое изменение схемы питания"
+                "Разрешаю изменение или восстановление параметра питания"
             } else {
-                "I approve this reversible power-plan change"
+                "I approve changing or restoring this power setting"
             },
         );
-        ui.horizontal(|ui| {
-            ui.label(if ru {
-                "GUID выбранной схемы"
-            } else {
-                "Target GUID:"
-            });
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .text_edit_singleline(&mut self.power_target_guid)
-                .changed()
+                .add_enabled(
+                    self.power_approved && !self.power_target_guid.trim().is_empty(),
+                    egui::Button::new(self.tr("Применить выбранную схему", "Apply selected plan")),
+                )
+                .clicked()
             {
-                self.power_approved = false;
+                self.confirm = Some(Action::Power);
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label(if ru {
-                "База восстановления"
-            } else {
-                "Transaction database:"
-            });
             if ui
-                .text_edit_singleline(&mut self.power_database_path)
-                .changed()
+                .add_enabled(
+                    self.power_approved && self.power_transaction_id.is_some(),
+                    egui::Button::new(self.tr("Восстановить по номеру", "Restore by ID")),
+                )
+                .clicked()
             {
-                self.profile_approved = false;
-                self.power_approved = false;
+                self.confirm = Some(Action::RestorePower);
             }
         });
-        if ui
-            .button(if ru {
-                "Применить выбранную схему"
-            } else {
-                "Apply approved power plan"
-            })
-            .clicked()
-        {
-            self.apply_power_plan_from_gui();
-        }
-        ui.horizontal(|ui| {
-            ui.label(if ru {
-                "Номер операции"
-            } else {
-                "Transaction ID:"
-            });
-            let text = self.power_transaction_id.as_deref().unwrap_or("");
-            let mut editable = text.to_owned();
-            if ui.text_edit_singleline(&mut editable).changed() {
-                self.power_approved = false;
-                self.power_transaction_id =
-                    (!editable.trim().is_empty()).then(|| editable.trim().to_owned());
-            }
-        });
-        if ui
-            .button(if ru {
-                "Восстановить параметр питания"
-            } else {
-                "Restore approved transaction"
-            })
-            .clicked()
-        {
-            self.restore_power_plan_from_gui();
-        }
         if let Some(error) = &self.power_error {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.separator();
         if !self.prefs.expert {
@@ -1639,7 +1442,7 @@ impl WinOptApp {
                 "Enable read-only automatic candidate assessment"
             },
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(self.tr("Ограничения", "Safety:"));
             ui.selectable_value(
                 &mut self.automatic_policy,
@@ -1708,7 +1511,7 @@ impl WinOptApp {
                 &[],
             );
             self.automatic_status_text = Some(format!(
-                "{} Eligible: {}; excluded: {}. This action is read-only. For a measured automatic power-plan sweep, use winopt-diag --automatic-run with explicit approval and a measured workload.",
+                "{} Eligible: {}; excluded: {}. This action is read-only. For a measured automatic power-plan sweep, use WinOpt.exe --diag --automatic-run with explicit approval and a measured workload.",
                 assessment.message,
                 assessment.eligible_candidate_ids.join(", "),
                 assessment.excluded_candidate_ids.join(", ")
@@ -1723,401 +1526,23 @@ impl WinOptApp {
         ));
     }
 
-    fn apply_power_plan_from_gui(&mut self) {
-        self.power_error = None;
-        if !self.power_approved {
-            self.power_error = Some("Explicit approval is required.".to_owned());
-            return;
-        }
-        self.power_approved = false;
-        let _writer = match winopt_recovery::writer::acquire() {
-            Ok(f) => f,
-            Err(e) => {
-                self.power_error = Some(e.to_string());
-                return;
-            }
-        };
-        let target = winopt_power::resolve_target(&self.power_target_guid).to_owned();
-        let database = self.power_database_path.trim().to_owned();
-        if target.is_empty() || database.is_empty() {
-            self.power_error =
-                Some("Target GUID and transaction database path are required.".to_owned());
-            return;
-        }
-        let state = match get_state() {
-            Ok(state) => state,
-            Err(error) => {
-                self.power_error = Some(error.to_string());
-                return;
-            }
-        };
-        if state.installed(&target).is_none() {
-            self.power_status = Some(state);
-            self.power_error = Some(
-                self.tr(
-                    "Выбранная схема недоступна.",
-                    "Selected plan is unavailable.",
-                )
-                .to_owned(),
-            );
-            return;
-        }
-        let Some(original) = state.active_guid.clone() else {
-            self.power_error = Some("No active power plan was reported.".to_owned());
-            return;
-        };
-        if original.eq_ignore_ascii_case(&target) {
-            self.power_status = Some(state);
-            self.power_error = Some(
-                self.tr("Схема уже активна.", "Target plan is already active.")
-                    .to_owned(),
-            );
-            return;
-        }
-        let now = match unix_ms() {
-            Ok(now) => now,
-            Err(error) => {
-                self.power_error = Some(error);
-                return;
-            }
-        };
-        let transaction_id = format!("power-{now}");
-        let mut storage = match Storage::open(Path::new(&database)) {
-            Ok(storage) => storage,
-            Err(error) => {
-                self.power_error = Some(error.to_string());
-                return;
-            }
-        };
-        let intent = TransactionIntent {
-            transaction_id: transaction_id.clone(),
-            description: format!("Set active power plan to {target}; original was {original}"),
-            created_at_unix_ms: now,
-        };
-        let original_value = serde_json::json!(original);
-        let proposed_value = serde_json::json!(target);
-        if let Err(error) = storage.create_change(
-            &intent,
-            "power.active_scheme",
-            &original_value,
-            &proposed_value,
-        ) {
-            self.power_error = Some(error.to_string());
-            return;
-        }
-        if !winopt_power::active_guid()
-            .ok()
-            .is_some_and(|id| id.eq_ignore_ascii_case(&original))
-        {
-            if let Err(e) = storage.cancel_before_write(&transaction_id, now) {
-                self.power_error = Some(e.to_string());
-                return;
-            }
-            self.power_error = Some("Could not confirm original plan. Nothing changed.".into());
-            return;
-        }
-        if let Err(error) = set_active(&target) {
-            let rollback = rollback_power_plan_gui(
-                &mut storage,
-                &transaction_id,
-                &original_value,
-                &proposed_value,
-                now,
-            );
-            self.power_error = Some(match rollback {
-                Ok(()) => format!("Power-plan apply failed: {error}; original plan restored."),
-                Err(rollback_error) => {
-                    format!("Power-plan apply failed: {error}; rollback failed: {rollback_error}")
-                }
-            });
-            return;
-        }
-        let verified = match winopt_power::active_guid() {
-            Ok(guid) => Some(guid),
-            Err(error) => {
-                let rollback = rollback_power_plan_gui(
-                    &mut storage,
-                    &transaction_id,
-                    &original_value,
-                    &proposed_value,
-                    now,
-                );
-                self.power_error = Some(match rollback {
-                    Ok(()) => format!(
-                        "Power-plan verification could not run: {error}; original plan restored."
-                    ),
-                    Err(rollback_error) => format!(
-                        "Power-plan verification could not run: {error}; rollback failed: {rollback_error}"
-                    ),
-                });
-                return;
-            }
-        };
-        if verified
-            .as_deref()
-            .map(|guid| guid.eq_ignore_ascii_case(&target))
-            != Some(true)
-        {
-            let rollback = rollback_power_plan_gui(
-                &mut storage,
-                &transaction_id,
-                &original_value,
-                &proposed_value,
-                now,
-            );
-            self.power_error = Some(match rollback {
-                Ok(()) => "Power-plan verification failed; original plan restored.".to_owned(),
-                Err(error) => {
-                    format!("Power-plan verification failed; rollback also failed: {error}")
-                }
-            });
-            return;
-        }
-        let applied_value = serde_json::json!(target);
-        if let Err(error) = storage.record_setting_operation(
-            &transaction_id,
-            winopt_storage::SettingOperationInput {
-                setting_id: "power.active_scheme",
-                original_value: &original_value,
-                proposed_value: &proposed_value,
-                applied_value: Some(&applied_value),
-                status: "applied_verified",
-                recorded_at_unix_ms: unix_ms().unwrap_or(now),
-            },
-        ) {
-            let rollback = rollback_power_plan_gui(
-                &mut storage,
-                &transaction_id,
-                &original_value,
-                &proposed_value,
-                now,
-            );
-            self.power_error = Some(match rollback {
-                Ok(()) => format!(
-                    "Power-plan result could not be stored: {error}; original plan restored."
-                ),
-                Err(rollback_error) => format!(
-                    "Power-plan result could not be stored: {error}; rollback failed: {rollback_error}"
-                ),
-            });
-            return;
-        }
-        if let Err(error) = storage.mark_verified(&transaction_id, now) {
-            let rollback = rollback_power_plan_gui(
-                &mut storage,
-                &transaction_id,
-                &original_value,
-                &proposed_value,
-                now,
-            );
-            self.power_error = Some(match rollback {
-                Ok(()) => {
-                    format!("Could not verify transaction state: {error}; original plan restored.")
-                }
-                Err(rollback_error) => format!(
-                    "Could not verify transaction state: {error}; rollback failed: {rollback_error}"
-                ),
-            });
-            return;
-        }
-        if let Err(error) = storage.commit(&transaction_id, now) {
-            let rollback = rollback_power_plan_gui(
-                &mut storage,
-                &transaction_id,
-                &original_value,
-                &proposed_value,
-                now,
-            );
-            self.power_error = Some(match rollback {
-                Ok(()) => format!("Could not commit transaction: {error}; original plan restored."),
-                Err(rollback_error) => format!(
-                    "Could not commit transaction: {error}; rollback failed: {rollback_error}"
-                ),
-            });
-            return;
-        }
-        self.power_transaction_id = Some(transaction_id);
-        self.power_status = get_state().ok();
-    }
-
-    fn restore_power_plan_from_gui(&mut self) {
-        self.power_error = None;
-        if !self.power_approved {
-            self.power_error = Some("Explicit approval is required.".to_owned());
-            return;
-        }
-        let database = self.power_database_path.trim().to_owned();
-        let Some(transaction_id) = self.power_transaction_id.clone() else {
-            self.power_error = Some("Transaction ID is required.".to_owned());
-            return;
-        };
-        self.power_approved = false;
-        self.power_error = restore_record(&database, &transaction_id, true).err();
-        self.power_status = get_state().ok();
-    }
-
-    fn inspect_registry_from_gui(&mut self) {
-        match WindowsRegistry.inspect(
-            &self.registry_hive,
-            &self.registry_key,
-            &self.registry_value_name,
-        ) {
-            Ok(state) => {
-                self.registry_status_text = Some(
-                    serde_json::to_string_pretty(&state)
-                        .unwrap_or_else(|_| "Registry state could not be serialized.".to_owned()),
-                );
-            }
-            Err(error) => {
-                self.registry_status_text = Some(format!("Registry inspection failed: {error}"));
-            }
-        }
-    }
-
-    fn rollback_registry_from_gui(&mut self) {
-        let Some(transaction_id) = self.registry_transaction_id.clone() else {
-            self.registry_status_text =
-                Some("No Registry transaction ID is available for rollback.".to_owned());
-            return;
-        };
-        if !self.registry_approved {
-            self.registry_status_text = Some("Confirm the restore operation first.".into());
-            return;
-        }
-        self.registry_approved = false;
-        self.registry_status_text = Some(
-            match restore_record(&self.registry_database, &transaction_id, false) {
-                Ok(()) => "Original value verified.".into(),
-                Err(e) => e,
-            },
-        );
-    }
-
-    fn apply_registry_from_gui(&mut self) {
-        self.registry_status_text = None;
-        if !self.registry_approved {
-            self.registry_status_text = Some("Explicit Registry approval is required.".to_owned());
-            return;
-        }
-        self.registry_approved = false;
-        let _writer = match winopt_recovery::writer::acquire() {
-            Ok(f) => f,
-            Err(e) => {
-                self.registry_status_text = Some(e.to_string());
-                return;
-            }
-        };
-        let proposed = match self.registry_kind.to_ascii_lowercase().as_str() {
-            "dword" => match self.registry_value.parse::<u32>() {
-                Ok(value) => RegistryData::U32(value),
-                Err(error) => {
-                    self.registry_status_text = Some(format!("Invalid REG_DWORD value: {error}"));
-                    return;
-                }
-            },
-            "qword" => match self.registry_value.parse::<u64>() {
-                Ok(value) => RegistryData::U64(value),
-                Err(error) => {
-                    self.registry_status_text = Some(format!("Invalid REG_QWORD value: {error}"));
-                    return;
-                }
-            },
-            "sz" | "string" => RegistryData::String(self.registry_value.clone()),
-            "expand_sz" | "expandstring" => RegistryData::ExpandString(self.registry_value.clone()),
-            "binary" => match base64::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                self.registry_value.as_bytes(),
-            ) {
-                Ok(bytes) => RegistryData::Binary(bytes),
-                Err(error) => {
-                    self.registry_status_text =
-                        Some(format!("Invalid base64 REG_BINARY value: {error}"));
-                    return;
-                }
-            },
-            kind => {
-                self.registry_status_text = Some(format!("Unsupported GUI Registry kind: {kind}"));
-                return;
-            }
-        };
-        let original = match WindowsRegistry.inspect(
-            &self.registry_hive,
-            &self.registry_key,
-            &self.registry_value_name,
-        ) {
-            Ok(state) => state,
-            Err(error) => {
-                self.registry_status_text =
-                    Some(format!("Original Registry inspection failed: {error}"));
-                return;
-            }
-        };
-        let now = match unix_ms() {
-            Ok(now) => now,
-            Err(error) => {
-                self.registry_status_text = Some(error);
-                return;
-            }
-        };
-        let transaction_id = format!("registry-{now}");
-        let mut storage = match Storage::open(&self.registry_database) {
-            Ok(storage) => storage,
-            Err(error) => {
-                self.registry_status_text =
-                    Some(format!("Transaction database open failed: {error}"));
-                return;
-            }
-        };
-        let intent = TransactionIntent {
-            transaction_id: transaction_id.clone(),
-            description: format!(
-                "Registry {}\\{}\\{}",
-                original.hive, original.key, original.value_name
-            ),
-            created_at_unix_ms: now,
-        };
-        let ru = self.localizer.language() == Language::Russian;
-        self.registry_status_text = Some(
-            match winopt_recovery::restore::apply_registry(
-                &mut storage,
-                &intent,
-                &original,
-                &proposed,
-            ) {
-                Ok(_) => {
-                    self.registry_transaction_id = Some(transaction_id);
-                    if ru {
-                        "Значение реестра применено и проверено.".into()
-                    } else {
-                        "Registry value applied and verified.".into()
-                    }
-                }
-                Err(winopt_recovery::restore::RestoreError::Conflict) if ru => {
-                    "Значение изменилось до записи. WinOpt не менял его.".into()
-                }
-                Err(error) => error.to_string(),
-            },
-        );
-    }
-
     fn settings(&mut self, ui: &mut egui::Ui) {
         let russian_ui = self.localizer.language() == Language::Russian;
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Settings),
-            self.localizer.text(TextKey::SettingsDescription),
-        );
-        egui::CollapsingHeader::new(self.localizer.text(TextKey::HelpRegistry))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(self.localizer.text(TextKey::HelpRegistryText));
-            });
-        ui.heading(self.tr("Фоновая нагрузка", "Background load"));
-        ui.checkbox(
+        if self.prefs.expert {
+            self.introduction(ui, self.localizer.text(TextKey::SettingsDescription));
+            egui::CollapsingHeader::new(self.localizer.text(TextKey::HelpRegistry))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(self.localizer.text(TextKey::HelpRegistryText));
+                });
+        }
+        ui.heading(self.tr("Мониторинг", "Monitoring"));
+        design::switch(ui,
             &mut self.prefs.live_gpu,
-            if russian_ui {"Опрос видеокарты в мониторинге"} else {"Poll GPU during live monitoring"},
+            if russian_ui {"Показывать показатели видеокарты"} else {"Poll GPU during live monitoring"},
         ).on_hover_text(self.tr("На ноутбуке запрос датчиков может разбудить дискретную видеокарту. Ручная диагностика доступна отдельно.", "Reading sensors may wake a laptop's discrete GPU. Manual diagnostics remain available."));
-        ui.checkbox(
+        design::switch(
+            ui,
             &mut self.prefs.slow,
             if russian_ui {
                 "Обновлять показатели каждые 10 секунд вместо 2"
@@ -2125,89 +1550,105 @@ impl WinOptApp {
                 "Sample every 10 seconds instead of 2"
             },
         );
-        ui.checkbox(
-            &mut self.prefs.pause_unfocused,
-            if russian_ui {
-                "Приостанавливать мониторинг при переходе в игру или другое окно"
-            } else {
-                "Pause monitoring when another app has focus"
-            },
-        );
-        ui.label(self.tr("Во время записи кадров и при сворачивании окна мониторинг приостанавливается автоматически.","Monitoring pauses during frame capture and while minimized."));
-        ui.separator();
-        ui.label(format!("{}:", self.localizer.text(TextKey::Language)));
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.localizer.language() == Language::Russian,
-                    self.localizer.text(TextKey::Russian),
-                )
-                .clicked()
-            {
-                let _ = self.localizer.set_language(Language::Russian);
-            }
-            if ui
-                .selectable_label(
-                    self.localizer.language() == Language::English,
-                    self.localizer.text(TextKey::English),
-                )
-                .clicked()
-            {
-                let _ = self.localizer.set_language(Language::English);
-            }
-        });
-        ui.separator();
         if self.prefs.expert {
-            ui.heading(self.tr("Параметр реестра", "Registry setting"));
-            ui.horizontal(|ui| {
-                ui.label(self.tr("Раздел", "Hive:"));
-                ui.text_edit_singleline(&mut self.registry_hive);
-                ui.label(self.tr("Путь", "Key:"));
-                ui.text_edit_singleline(&mut self.registry_key);
-            });
-            ui.horizontal(|ui| {
-                ui.label(self.tr("Имя параметра", "Value:"));
-                ui.text_edit_singleline(&mut self.registry_value_name);
-                ui.label(self.tr("Тип", "Type:"));
-                ui.text_edit_singleline(&mut self.registry_kind);
-            });
-            ui.horizontal(|ui| {
-                ui.label(self.tr("Новое значение", "Proposed:"));
-                ui.text_edit_singleline(&mut self.registry_value);
-                ui.label(self.tr("База данных", "Database:"));
-                ui.text_edit_singleline(&mut self.registry_database);
-            });
-            ui.checkbox(
-                &mut self.registry_approved,
+            design::switch(
+                ui,
+                &mut self.prefs.pause_unfocused,
                 if russian_ui {
-                    "Разрешаю эту операцию с реестром"
+                    "Приостанавливать мониторинг при переходе в игру или другое окно"
                 } else {
-                    "I approve this Registry operation"
+                    "Pause monitoring when another app has focus"
                 },
             );
-            if ui
-                .button(self.tr("Проверить значение", "Inspect Registry value"))
-                .clicked()
-            {
-                self.inspect_registry_from_gui();
-            }
-            if ui
-                .button(self.tr("Записать значение", "Apply approved Registry value"))
-                .clicked()
-            {
-                self.apply_registry_from_gui();
-            }
-            if ui
-                .button(self.tr(
-                    "Восстановить значение",
-                    "Rollback last Registry transaction",
-                ))
-                .clicked()
-            {
-                self.rollback_registry_from_gui();
-            }
-            if let Some(status) = &self.registry_status_text {
-                ui.label(status);
+        }
+        ui.label(self.tr("Во время записи кадров и при сворачивании окна мониторинг приостанавливается автоматически.","Monitoring pauses during frame capture and while minimized."));
+        if self.prefs.expert {
+            ui.separator();
+            ui.heading(self.localizer.text(TextKey::Language));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(
+                        self.localizer.language() == Language::Russian,
+                        self.localizer.text(TextKey::Russian),
+                    )
+                    .clicked()
+                {
+                    let _ = self.localizer.set_language(Language::Russian);
+                }
+                if ui
+                    .selectable_label(
+                        self.localizer.language() == Language::English,
+                        self.localizer.text(TextKey::English),
+                    )
+                    .clicked()
+                {
+                    let _ = self.localizer.set_language(Language::English);
+                }
+            });
+            ui.separator();
+            ui.heading(self.tr("Параметр реестра", "Registry setting"));
+            if self.automatic_active() {
+                ui.label(self.tr(
+                    "Остановите игровой режим перед изменением реестра.",
+                    "Stop game mode before editing the registry.",
+                ));
+            } else {
+                let tr = |ru, en| if russian_ui { ru } else { en };
+                for (label, field) in [
+                    (tr("Раздел", "Hive"), &mut self.registry_hive),
+                    (tr("Путь", "Key"), &mut self.registry_key),
+                    (
+                        tr("Имя параметра", "Value name"),
+                        &mut self.registry_value_name,
+                    ),
+                    (tr("Тип", "Type"), &mut self.registry_kind),
+                    (
+                        tr("Новое значение", "Proposed value"),
+                        &mut self.registry_value,
+                    ),
+                    (tr("База данных", "Database"), &mut self.registry_database),
+                ] {
+                    if design::field(ui, label, field) {
+                        self.registry_approved = false;
+                    }
+                }
+                ui.checkbox(
+                    &mut self.registry_approved,
+                    if russian_ui {
+                        "Разрешаю эту операцию с реестром"
+                    } else {
+                        "I approve this Registry operation"
+                    },
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(self.tr("Проверить значение", "Inspect value"))
+                        .clicked()
+                    {
+                        self.run_action(None);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.registry_approved,
+                            egui::Button::new(self.tr("Записать значение", "Apply value")),
+                        )
+                        .clicked()
+                    {
+                        self.confirm = Some(Action::Registry);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.registry_approved && self.registry_transaction_id.is_some(),
+                            egui::Button::new(self.tr("Восстановить значение", "Restore value")),
+                        )
+                        .clicked()
+                    {
+                        self.confirm = Some(Action::RestoreRegistry);
+                    }
+                });
+                if let Some(status) = &self.registry_status_text {
+                    ui.label(status);
+                }
             }
         }
         #[cfg(windows)]
@@ -2215,18 +1656,18 @@ impl WinOptApp {
             ui.separator();
             let russian = self.localizer.language() == Language::Russian;
             ui.heading(if russian {
-                "Автозапуск и системный трей"
+                "Запуск вместе с Windows"
             } else {
                 "Startup and system tray"
             });
             ui.label(if russian {
-                "При входе в Windows WinOpt запускается скрытым окном и остаётся доступен через значок в трее. Закрытие окна скрывает его в трей; пункт Exit WinOpt полностью завершает программу."
+                "При закрытии окна WinOpt продолжает работать в трее. Чтобы полностью выйти, откройте меню значка рядом с часами."
             } else {
                 "At Windows sign-in, WinOpt starts with its window hidden and stays available from the tray. Closing the window hides it; Exit WinOpt in the tray menu fully quits the application."
             });
 
             if let Some(error) = &self.tray_status_text {
-                ui.colored_label(egui::Color32::YELLOW, error);
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
 
             let can_change_startup = self.tray.is_some() || self.startup_enabled;
@@ -2256,7 +1697,11 @@ impl WinOptApp {
             }
 
             if let Some(status) = &self.startup_status_text {
-                ui.colored_label(egui::Color32::YELLOW, status);
+                if status.contains("os error 5") {
+                    ui.colored_label(ui.visuals().warn_fg_color,self.tr("Windows запретила доступ к автозапуску. Вы можете запускать WinOpt вручную.","Windows denied startup access. You can still start WinOpt manually.")).on_hover_text(status);
+                } else {
+                    ui.colored_label(ui.visuals().warn_fg_color, status);
+                }
             }
             if self.tray.is_none() {
                 ui.label(if russian {
@@ -2277,55 +1722,114 @@ impl WinOptApp {
     }
 
     fn history(&self, ui: &mut egui::Ui) {
-        self.heading(
+        design::muted(
             ui,
-            self.localizer.text(TextKey::History),
-            self.localizer.text(TextKey::HistoryDescription),
+            self.tr(
+                "Последние 60 измерений текущей серии. Время указано в UTC.",
+                "Latest 60 samples in this series. Times are UTC.",
+            ),
         );
         if self.readings.is_empty() {
-            ui.label(self.tr(
-                "В этой сессии ещё нет измерений.",
-                "No samples collected in this session yet.",
-            ));
+            ui.label(self.empty());
             return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for reading in self.readings.iter().rev() {
-                let timestamp = reading
-                    .sampled_at
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if let Ok(sample) = &reading.telemetry {
-                    ui.label(format!(
-                        "{timestamp} UTC — CPU {:.1}% — memory available {} MiB / {} MiB",
-                        sample.cpu.usage_percent,
-                        sample.memory.available_bytes / (1024 * 1024),
-                        sample.memory.total_bytes / (1024 * 1024)
-                    ));
-                } else {
-                    ui.label(format!("{timestamp} UTC — telemetry sample unavailable"));
+        let compact = ui.available_width() < 530.;
+        egui::Grid::new("log")
+            .striped(true)
+            .spacing([16., 10.])
+            .show(ui, |ui| {
+                for label in [
+                    "UTC",
+                    "CPU",
+                    self.tr("Доступно / всего", "Available / total"),
+                ] {
+                    design::muted(ui, label);
                 }
-            }
-        });
+                ui.end_row();
+                for r in self.readings.iter().rev() {
+                    let ts = r
+                        .sampled_at
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    ui.monospace(format!(
+                        "{:02}:{:02}:{:02}",
+                        ts / 3600 % 24,
+                        ts / 60 % 60,
+                        ts % 60
+                    ))
+                    .on_hover_text(format!("{ts} UTC"));
+                    match &r.telemetry {
+                        Ok(s) => {
+                            ui.monospace(format!("{:5.1}%", s.cpu.usage_percent));
+                            let a = s.memory.available_bytes / 1048576;
+                            let b = s.memory.total_bytes / 1048576;
+                            ui.monospace(if compact {
+                                format!("{a}/{b} MiB")
+                            } else {
+                                format!("{a:6} / {b:6} MiB")
+                            });
+                        }
+                        Err(e) => {
+                            ui.label("—");
+                            ui.label("—").on_hover_text(e);
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
     }
-
     fn restore_center(&mut self, ui: &mut egui::Ui) {
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::RestoreCenter),
-            self.localizer.text(TextKey::RestoreDescription),
-        );
-        ui.horizontal(|ui| {
-            ui.label(self.tr("Путь к существующей базе", "Existing database path:"));
+        if self.automatic_active() {
+            ui.label(self.tr(
+                "Перед восстановлением остановите оптимизацию.",
+                "Stop optimization before restoring.",
+            ));
             if ui
-                .text_edit_singleline(&mut self.restore_database_path)
-                .changed()
+                .button(self.tr("К оптимизации", "Open optimization"))
+                .clicked()
             {
+                self.selected_section = Section::Optimizer;
+            }
+            return;
+        }
+        if let Ok(path) = pilot::journal() {
+            let quick = path.display().to_string();
+            ui.horizontal_wrapped(|ui| {
+                for (path, label) in [
+                    (quick, self.tr("Автооптимизация", "Automatic changes")),
+                    (
+                        simple::database(),
+                        self.tr("Ручные изменения", "Manual changes"),
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(path == self.restore_database_path, label)
+                        .clicked()
+                    {
+                        self.restore_database_path = path;
+                        self.restore_report = None;
+                        self.restore_error = None;
+                    }
+                }
+            });
+        }
+        if self.prefs.expert {
+            self.introduction(ui, self.localizer.text(TextKey::RestoreDescription));
+            if design::field(
+                ui,
+                self.tr("База восстановления", "Transaction database"),
+                &mut self.restore_database_path,
+            ) {
                 self.restore_report = None;
                 self.restore_error = None;
             }
-        });
+        } else {
+            ui.label(self.tr(
+                "Если работа WinOpt прервалась, проверьте, остались ли изменения Windows.",
+                "Check for changes left after an interruption.",
+            ));
+        }
         if ui
             .button(self.tr(
                 "Проверить незавершённые операции",
@@ -2333,31 +1837,10 @@ impl WinOptApp {
             ))
             .clicked()
         {
-            let path = self.restore_database_path.trim();
-            if path.is_empty() {
-                self.restore_report = None;
-                self.restore_error = Some("Enter an existing database path.".to_owned());
-            } else {
-                match Storage::open_read_only(Path::new(path)) {
-                    Ok(storage) => match detect_pending(&storage) {
-                        Ok(report) => {
-                            self.restore_report = Some(report);
-                            self.restore_error = None;
-                        }
-                        Err(error) => {
-                            self.restore_report = None;
-                            self.restore_error = Some(error.to_string());
-                        }
-                    },
-                    Err(error) => {
-                        self.restore_report = None;
-                        self.restore_error = Some(error.to_string());
-                    }
-                }
-            }
+            self.inspect_history(None);
         }
         if let Some(error) = &self.restore_error {
-            ui.colored_label(egui::Color32::YELLOW, error);
+            ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let ru = self.localizer.language() == Language::Russian;
         let mut close_intent = None;
@@ -2384,7 +1867,7 @@ impl WinOptApp {
                             if op.setting_id==winopt_power::epp::KEY {
                                 ui.label(if ru {"Balanced · предпочтение энергосбережения CPU от сети"}else{"Balanced · CPU energy preference on AC"});
                             }
-                            ui.label(format!("{} → {}", op.original_value, op.proposed_value));
+                            ui.label(format!("{} › {}", op.original_value, op.proposed_value));
                             if ui
                                 .button(if ru {
                                     "Перейти к подтверждению отката"
@@ -2400,7 +1883,7 @@ impl WinOptApp {
                                         Some(transaction.intent.transaction_id.clone());
                                     self.power_approved = false;
                                     self.profile_approved = false;
-                                    self.selected_section = Section::Optimizer;
+                                    if self.prefs.expert {self.manual=true; self.selected_section=Section::Optimizer;}else{self.confirm=Some(Action::RestorePower);}
                                 } else if op.setting_id.starts_with("registry:") {
                                     self.registry_database =
                                         self.restore_database_path.trim().to_owned();
@@ -2428,34 +1911,17 @@ impl WinOptApp {
                 "Просмотр не меняет настройки Windows.",
                 "Detection only: no restore operation was performed.",
             ));
-        } else if self.restore_error.is_none() {
+        } else if self.prefs.expert && self.restore_error.is_none() {
             ui.label(self.tr(
                 "Откройте базу с историей изменений.",
                 "No transaction database has been opened.",
             ));
         }
 
-        if let Some(id) = close_intent {
-            let path = self.restore_database_path.trim();
-            let result = (|| -> Result<RecoveryReport, String> {
-                let _writer = winopt_recovery::writer::acquire().map_err(|e| e.to_string())?;
-                Storage::cancel_empty_intent(path, &id, unix_ms()?).map_err(|e| e.to_string())?;
-                let db = Storage::open_read_only(path).map_err(|e| e.to_string())?;
-                detect_pending(&db).map_err(|e| e.to_string())
-            })();
-            match result {
-                Ok(report) => {
-                    self.restore_report = Some(report);
-                    self.restore_error = None;
-                }
-                Err(error) => {
-                    self.restore_report = None;
-                    self.restore_error = Some(error);
-                }
-            }
+        if close_intent.is_some() {
+            self.inspect_history(close_intent);
         }
     }
-
     fn frametime_plot(&self, ui: &mut egui::Ui) {
         let Some(frames) = &self.benchmark_frames else {
             ui.label(self.localizer.text(TextKey::NoMeasurement));
@@ -2465,79 +1931,50 @@ impl WinOptApp {
             ui.label(self.localizer.text(TextKey::NoMeasurement));
             return;
         }
-        let points: Vec<[f64; 2]> = frames
-            .iter()
-            .enumerate()
-            .map(|(index, frame)| [index as f64, frame.frame_time_ms])
-            .collect();
+        let budget = ui.available_width().max(128.) as usize;
+
         ui.strong(self.localizer.text(TextKey::FrametimeGraph));
+        let color = design::colors(ui).blue;
         Plot::new("winopt-frametime")
             .height(220.0)
             .allow_zoom(true)
             .allow_drag(true)
             .show(ui, |plot_ui| {
-                plot_ui.line(Line::new(points).name("Frametime (ms)"));
-            });
-    }
-
-    fn cpu_plot(&self, ui: &mut egui::Ui) {
-        let points: Vec<[f64; 2]> = self
-            .readings
-            .iter()
-            .filter_map(|reading| {
-                reading
-                    .telemetry
-                    .as_ref()
-                    .ok()
-                    .map(|sample| [reading.elapsed_seconds, sample.cpu.usage_percent as f64])
-            })
-            .collect();
-        if !points.is_empty() {
-            Plot::new("cpu-live-history")
-                .height(180.0)
-                .allow_zoom(false)
-                .allow_drag(false)
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(points)
-                            .name(format!("{} (%)", self.localizer.text(TextKey::CpuUsage))),
+                let bounds = plot_ui.plot_bounds();
+                let (start, end) = if plot_ui.auto_bounds().x {
+                    (0, frames.len())
+                } else {
+                    (
+                        (bounds.min()[0].floor() as usize)
+                            .saturating_sub(1)
+                            .min(frames.len()),
+                        (bounds.max()[0].ceil() as usize)
+                            .saturating_add(2)
+                            .min(frames.len()),
                     )
+                };
+                let mut points = charts::envelope(end.saturating_sub(start), budget, |i| {
+                    frames[start + i].frame_time_ms
                 });
-        }
-    }
-
-    fn memory_plot(&self, ui: &mut egui::Ui) {
-        let points: Vec<[f64; 2]> = self
-            .readings
-            .iter()
-            .filter_map(|reading| {
-                reading.telemetry.as_ref().ok().map(|sample| {
-                    let used = sample
-                        .memory
-                        .total_bytes
-                        .saturating_sub(sample.memory.available_bytes);
-                    [reading.elapsed_seconds, (used / (1024 * 1024)) as f64]
-                })
-            })
-            .collect();
-        if !points.is_empty() {
-            Plot::new("memory-live-history")
-                .height(180.0)
-                .allow_zoom(false)
-                .allow_drag(false)
-                .show(ui, |plot_ui| {
-                    plot_ui.line(Line::new(points).name(format!(
-                        "{} (MiB)",
-                        self.localizer.text(TextKey::MemoryInUse)
-                    )))
-                });
-        }
+                for point in &mut points {
+                    point[0] += start as f64;
+                }
+                plot_ui.line(
+                    Line::new(points)
+                        .width(1.5_f32)
+                        .color(color)
+                        .name("Frametime (ms)"),
+                );
+            });
     }
 }
 
 impl eframe::App for WinOptApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_work(context);
         self.poll_sweep();
+        self.poll_auto(context);
+        self.pilot.poll();
         if self
             .profile_editor
             .poll(self.localizer.language() == Language::Russian)
@@ -2554,7 +1991,7 @@ impl eframe::App for WinOptApp {
             self.active_capture = None;
             self.capture_status = Some(
                 self.tr(
-                    "Запись завершена. Проверьте полученный CSV.",
+                    "Запись завершена. Нажмите «Проанализировать запись».",
                     "Recording finished. Check the output CSV.",
                 )
                 .into(),
@@ -2577,6 +2014,16 @@ impl eframe::App for WinOptApp {
                         context.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     tray::TrayAction::ExitApplication => {
+                        if self.pending.is_some() {
+                            self.task_error = Some(
+                                self.tr(
+                                    "Дождитесь завершения операции перед выходом.",
+                                    "Wait for the operation to finish before exiting.",
+                                )
+                                .into(),
+                            );
+                            return;
+                        }
                         self.exit_requested = true;
                         context.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -2584,6 +2031,9 @@ impl eframe::App for WinOptApp {
             }
 
             let close_requested = context.input(|input| input.viewport().close_requested());
+            if close_requested && self.pending.is_some() && self.tray.is_none() {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             if close_requested && self.tray.is_some() && !self.exit_requested {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hidden = true;
@@ -2606,145 +2056,29 @@ impl eframe::App for WinOptApp {
             return;
         }
         let before = self.prefs;
-        let ru = self.localizer.language() == Language::Russian;
-        let mut visuals = if self.prefs.dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        let accent = egui::Color32::from_rgb(255, 87, 42);
-        let ink = if self.prefs.dark {
-            egui::Color32::from_rgb(243, 241, 234)
-        } else {
-            egui::Color32::from_rgb(27, 25, 24)
-        };
-        let paper = if self.prefs.dark {
-            egui::Color32::from_rgb(22, 22, 23)
-        } else {
-            egui::Color32::from_rgb(247, 245, 238)
-        };
-        visuals.panel_fill = paper;
-        visuals.override_text_color = Some(ink);
-        visuals.selection.bg_fill = if self.prefs.dark {
-            egui::Color32::from_rgb(126, 46, 24)
-        } else {
-            egui::Color32::from_rgb(255, 192, 163)
-        };
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, accent);
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(2_f32, accent);
-        context.set_visuals(visuals);
-        context.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(10., 10.);
-            style.spacing.button_padding = egui::vec2(10., 7.);
-            style.spacing.interact_size.y = 30.;
-            style
-                .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(23.));
-        });
-        egui::TopBottomPanel::top("safety-status").show(context, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("WINOPT").size(21.).strong());
-                ui.colored_label(accent, "◼");
-                ui.toggle_value(
-                    &mut self.prefs.live,
-                    if ru {
-                        "Мониторинг"
-                    } else {
-                        "Monitoring"
-                    },
-                );
-                ui.toggle_value(
-                    &mut self.prefs.expert,
-                    if ru { "Эксперт" } else { "Expert" },
-                );
-                if ui
-                    .button(match (ru, self.prefs.dark) {
-                        (true, true) => "Светлая тема",
-                        (true, false) => "Тёмная тема",
-                        (false, true) => "Light theme",
-                        _ => "Dark theme",
-                    })
-                    .clicked()
-                {
-                    self.prefs.dark = !self.prefs.dark;
-                }
-                if ui.button(if ru { "EN" } else { "RU" }).clicked() {
-                    let _ = self.localizer.set_language(if ru {
-                        Language::English
-                    } else {
-                        Language::Russian
-                    });
-                }
-            });
-        });
-        if let Some(error) = &self.prefs_error {
-            egui::TopBottomPanel::top("preferences-error").show(context, |ui| {
-                ui.label(if ru {
-                    format!("Ошибка настроек приложения · {error}")
-                } else {
-                    format!("Desktop preferences error · {error}")
-                });
+        let page_before = self.selected_section;
+        self.shell(context);
+        if self.selected_section != page_before {
+            self.power_approved = false;
+            self.registry_approved = false;
+            self.profile_approved = false;
+            context.request_repaint();
+        }
+        if before.live != self.prefs.live
+            || before.live_gpu != self.prefs.live_gpu
+            || before.slow != self.prefs.slow
+        {
+            context.request_repaint();
+        }
+        if self.pending.is_some() {
+            context.request_repaint_after(Duration::from_millis(100));
+            egui::Modal::new(egui::Id::new("working")).show(context, |ui| {
+                ui.label(self.tr("Выполняется операция…", "Working…"));
             });
         }
-        egui::SidePanel::left("navigation")
-            .resizable(false)
-            .exact_width(199.)
-            .show(context, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, section) in Section::ALL.into_iter().enumerate() {
-                        if !self.prefs.expert
-                            && matches!(
-                                section,
-                                Section::Cpu
-                                    | Section::Memory
-                                    | Section::Gpu
-                                    | Section::Storage
-                                    | Section::History
-                            )
-                        {
-                            continue;
-                        }
-                        let active = self.selected_section == section;
-                        let label = self.localizer.text(section.text_key());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{:02}", i + 1))
-                                    .monospace()
-                                    .color(if active {
-                                        accent
-                                    } else {
-                                        ui.visuals().weak_text_color()
-                                    }),
-                            );
-                            if ui.selectable_label(active, label).clicked() {
-                                self.selected_section = section;
-                            }
-                        });
-                    }
-                });
-            });
-        egui::CentralPanel::default().show(context, |ui| {
-            if self.profile_editor.running() {
-                self.selected_section = Section::Profiles;
-            } else if self.busy() {
-                self.selected_section = Section::Optimizer;
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| match self.selected_section {
-                Section::Dashboard => self.dashboard(ui),
-                Section::Hardware => self.hardware(ui),
-                Section::Cpu => self.cpu(ui),
-                Section::Gpu => self.gpu(ui),
-                Section::Memory => self.memory(ui),
-                Section::Storage => self.storage(ui),
-                Section::Latency => self.latency(ui),
-                Section::Benchmark => self.benchmark(ui),
-                Section::Optimizer => self.optimizer(ui),
-                Section::Profiles => self.profiles(ui),
-                Section::Settings => self.settings(ui),
-                Section::History => self.history(ui),
-                Section::RestoreCenter => self.restore_center(ui),
-            });
-        });
+        if before.dark != self.prefs.dark {
+            design::install(context, self.prefs.dark);
+        }
         if before != self.prefs {
             self.prefs_error = self.prefs.save().err().map(|e| e.to_string());
             context.request_repaint();
@@ -2819,18 +2153,18 @@ enum Section {
 impl Section {
     const ALL: [Self; 13] = [
         Self::Dashboard,
-        Self::Hardware,
         Self::Cpu,
         Self::Gpu,
         Self::Memory,
         Self::Storage,
+        Self::Hardware,
         Self::Latency,
         Self::Benchmark,
+        Self::History,
         Self::Optimizer,
         Self::Profiles,
-        Self::Settings,
-        Self::History,
         Self::RestoreCenter,
+        Self::Settings,
     ];
 
     fn text_key(self) -> TextKey {

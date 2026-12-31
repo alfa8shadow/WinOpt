@@ -60,6 +60,15 @@ pub struct TelemetrySampler {
 }
 
 impl TelemetrySampler {
+    /// Last OS-reported clock for logical processor zero, without another refresh.
+    pub fn first_cpu_frequency_mhz(&self) -> Option<u64> {
+        self.system
+            .cpus()
+            .first()
+            .map(|cpu| cpu.frequency())
+            .filter(|mhz| *mhz > 0)
+    }
+
     pub fn new() -> Result<Self, TelemetryError> {
         let mut system = System::new()?;
         system.refresh_cpu_all();

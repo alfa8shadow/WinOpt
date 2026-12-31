@@ -8,6 +8,10 @@ analysis.
 WinOpt is not a universal tweaker. It must discover supported capabilities,
 explain candidates, require explicit approval and preserve exact rollback state.
 
+## Launch
+
+Open **WinOpt.exe**. The desktop starts a background copy of the same executable for diagnostics and reversible operations. Keep the application running in the tray for game detection. Frame recording still uses external PresentMon.
+
 ## Development status
 
 The project has working power-plan and documented registry transaction
@@ -85,11 +89,11 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
-Run the applications:
+Launch WinOpt or use its built-in diagnostics:
 
 ```powershell
 cargo run -p winopt-gui
-cargo run -p winopt-diag -- --json
+cargo run -p winopt-gui -- --diag --json
 ```
 
 ## Release package
@@ -101,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version 
 ```
 
 The package is written to `release/WinOpt-v0.1.0-windows-x64.zip` with
-`release/SHA256SUMS.txt`. Extract the ZIP and launch `winopt-gui.exe`.
+`release/SHA256SUMS.txt`. Extract the ZIP and launch `WinOpt.exe`.
 
 See [integration documentation](docs/INTEGRATION.md) for CLI commands,
 measurement input requirements, and verified dependency versions.
@@ -154,7 +158,7 @@ measurement input requirements, and verified dependency versions.
   on a common metric with consistent display timing and all guardrails passing
   can be applied. See [measurement details](docs/LATENCY.ru.md).
 - The Optimizer page can start a cancellable measured power-plan sweep using
-  the adjacent winopt-diag executable. Pick a running process in Benchmark,
+  the built-in diagnostic worker. Pick a running process in Benchmark,
   use a repeatable scene and explicitly approve the trial. A session requires
   a compatible PresentMon build, adequate AC and capture permissions.
 - Use `--compare-activity idle.json game.json` with two UTF-8 reports from
@@ -209,7 +213,7 @@ restore. An active or missing Balanced plan requires no write. WinOpt
 identifies the standard scheme by GUID even when renamed. It does not
 recreate missing schemes or reset customized settings.
 
-Use winopt-diag --power-status to inspect installed schemes. Both
+Use WinOpt.exe --diag --power-status to inspect installed schemes. Both
 --power-set balanced --approved --database <file> and the experiment
 option --candidate-power-plan balanced accept the alias. Automatic
 comparisons skip the active scheme and try Balanced first when available.

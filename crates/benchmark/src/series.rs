@@ -31,7 +31,13 @@ fn mismatch(field: &str) -> BenchmarkError {
 impl Signature {
     pub(super) fn new(headers: &StringRecord) -> Self {
         Self {
-            columns: FIELDS.map(|key| find_header(headers, &[key])),
+            columns: FIELDS.map(|key| {
+                if key == "Runtime" {
+                    find_header(headers, &["PresentRuntime", "Runtime"])
+                } else {
+                    find_header(headers, &[key])
+                }
+            }),
             values: Default::default(),
             seen: false,
         }
@@ -128,6 +134,8 @@ mod tests {
             BASE.replacen("Flip", "Copy", 1),
             BASE.replace(",0,DXGI", ",1,DXGI"),
             BASE.replace("DXGI", "D3D9"),
+            BASE.replace("Runtime", "PresentRuntime")
+                .replace("DXGI", "D3D9"),
             BASE.replace("AllowsTearing", "Other"),
             BASE.replace("MsBetweenPresents", "FrameTime"),
             BASE.replace("TimeInSeconds", "CPUStartTime"),
