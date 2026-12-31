@@ -2318,8 +2318,19 @@ impl WinOptApp {
                         ui.label(&transaction.intent.description);
                         let id = &transaction.intent.transaction_id;
                         if report.closable_intents.contains(id) {
-                            ui.label(if ru {"Нет записанного плана или снимка. Закрытие меняет только журнал."} else {"No recorded plan or snapshot. Closing updates history only."});
-                            if ui.button(if ru {"Закрыть пустую заявку"} else {"Close empty intent"}).clicked() {
+                            ui.label(if ru {
+                                "Нет записанного плана или снимка. Закрытие меняет только журнал."
+                            } else {
+                                "No recorded plan or snapshot. Closing updates history only."
+                            });
+                            if ui
+                                .button(if ru {
+                                    "Закрыть пустую заявку"
+                                } else {
+                                    "Close empty intent"
+                                })
+                                .clicked()
+                            {
                                 close_intent = Some(id.clone());
                             }
                         } else if let Some(newer) = report.blocked_by_newer.get(id) {
@@ -2327,8 +2338,12 @@ impl WinOptApp {
                         } else if !report.reviewable_restores.contains(id) {
                             ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
                         } else if let [op] = transaction.operations.as_slice() {
-                            if op.setting_id==winopt_power::epp::KEY {
-                                ui.label(if ru {"Balanced · предпочтение энергосбережения CPU от сети"}else{"Balanced · CPU energy preference on AC"});
+                            if op.setting_id == winopt_power::epp::KEY {
+                                ui.label(if ru {
+                                    "Balanced · предпочтение энергосбережения CPU от сети"
+                                } else {
+                                    "Balanced · CPU energy preference on AC"
+                                });
                             }
                             ui.label(format!("{} → {}", op.original_value, op.proposed_value));
                             if ui
@@ -2359,7 +2374,12 @@ impl WinOptApp {
                             }
                         }
                         ui.label(format!(
-                            "{} {}",if ru {"Сохранено снимков:"}else{"Recorded snapshots:"},
+                            "{} {}",
+                            if ru {
+                                "Сохранено снимков:"
+                            } else {
+                                "Recorded snapshots:"
+                            },
                             transaction.snapshots.len()
                         ));
                     });
@@ -2575,7 +2595,14 @@ impl eframe::App for WinOptApp {
                 ui.label(egui::RichText::new("WinOpt").size(21.0).strong());
                 ui.separator();
                 let paused = self.monitoring.paused();
-                ui.colored_label(if paused { palette.muted } else { palette.healthy }, "●");
+                ui.colored_label(
+                    if paused {
+                        palette.muted
+                    } else {
+                        palette.healthy
+                    },
+                    "●",
+                );
                 ui.label(if paused {
                     self.tr("Мониторинг приостановлен", "Monitoring paused")
                 } else {

@@ -216,7 +216,13 @@ pub(super) fn icon(ui: &mut egui::Ui, icon: Icon, color: Color32) {
             }
         }
         Icon::Profiles => {
-            path(&[(10.0, 2.0), (18.0, 6.0), (10.0, 10.0), (2.0, 6.0), (10.0, 2.0)]);
+            path(&[
+                (10.0, 2.0),
+                (18.0, 6.0),
+                (10.0, 10.0),
+                (2.0, 6.0),
+                (10.0, 2.0),
+            ]);
             path(&[(2.0, 10.0), (10.0, 14.0), (18.0, 10.0)]);
             path(&[(2.0, 14.0), (10.0, 18.0), (18.0, 14.0)]);
         }
@@ -261,7 +267,11 @@ pub(super) fn navigation_item(ui: &mut egui::Ui, glyph: Icon, label: &str, activ
                 icon(
                     ui,
                     glyph,
-                    if active { palette.accent } else { palette.muted },
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
                 );
                 ui.add_sized(
                     [ui.available_width(), 26.0],
@@ -299,10 +309,8 @@ fn normalized_percent(value: Option<f32>) -> Option<f32> {
 /// Gaps and unavailable samples are not filled or connected with fabricated data.
 pub(super) fn sparkline(ui: &mut egui::Ui, values: &[Option<f32>]) {
     let palette = Palette::for_ui(ui);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 44.0),
-        egui::Sense::hover(),
-    );
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::hover());
     let rect = rect.shrink(2.0);
     if values.len() < 2 || rect.width() <= 0.0 {
         return;
@@ -317,7 +325,8 @@ pub(super) fn sparkline(ui: &mut egui::Ui, values: &[Option<f32>]) {
             )
         });
         if let (Some(a), Some(b)) = (previous, point) {
-            ui.painter().line_segment([a, b], Stroke::new(1.5, palette.healthy));
+            ui.painter()
+                .line_segment([a, b], Stroke::new(1.5, palette.healthy));
         }
         previous = point;
     }

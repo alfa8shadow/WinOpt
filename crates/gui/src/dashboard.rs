@@ -11,10 +11,7 @@ impl WinOptApp {
             self.localizer.text(TextKey::DashboardDescription),
         );
         if self.monitoring.paused() {
-            industrial::secondary(
-                ui,
-                self.tr("Мониторинг приостановлен", "Monitoring paused"),
-            );
+            industrial::secondary(ui, self.tr("Мониторинг приостановлен", "Monitoring paused"));
         }
 
         if ui.available_width() >= 700.0 {
@@ -58,11 +55,7 @@ impl WinOptApp {
         }
 
         industrial::card(ui, |ui| {
-            industrial::metric_header(
-                ui,
-                Icon::Optimizer,
-                self.localizer.text(TextKey::PowerPlan),
-            );
+            industrial::metric_header(ui, Icon::Optimizer, self.localizer.text(TextKey::PowerPlan));
             let name = self.power_status.as_ref().and_then(|power| {
                 power.active_guid.as_ref().map(|active_guid| {
                     power
@@ -180,10 +173,7 @@ impl WinOptApp {
             industrial::metric_header(ui, Icon::Gpu, self.localizer.text(TextKey::Gpu));
             if !self.prefs.live_gpu {
                 industrial::metric_value(ui, "—");
-                industrial::secondary(
-                    ui,
-                    self.tr("Датчики GPU отключены", "GPU sensors disabled"),
-                );
+                industrial::secondary(ui, self.tr("Датчики GPU отключены", "GPU sensors disabled"));
                 return;
             }
             match self.latest().and_then(|reading| reading.gpu.as_ref()) {
@@ -238,11 +228,7 @@ impl WinOptApp {
 
     fn memory_detail(&self, ui: &mut egui::Ui) {
         industrial::card(ui, |ui| {
-            industrial::metric_header(
-                ui,
-                Icon::Memory,
-                self.localizer.text(TextKey::MemoryInUse),
-            );
+            industrial::metric_header(ui, Icon::Memory, self.localizer.text(TextKey::MemoryInUse));
             if let Some(Ok(sample)) = self.latest().map(|reading| &reading.telemetry) {
                 ui.add(
                     egui::ProgressBar::new(sample.memory.usage_percent / 100.0)
@@ -265,11 +251,7 @@ impl WinOptApp {
 
     fn gpu_detail(&self, ui: &mut egui::Ui) {
         industrial::card(ui, |ui| {
-            industrial::metric_header(
-                ui,
-                Icon::Gpu,
-                self.tr("Температура GPU", "GPU temperature"),
-            );
+            industrial::metric_header(ui, Icon::Gpu, self.tr("Температура GPU", "GPU temperature"));
             let gpu = if self.prefs.live_gpu {
                 match self.latest().and_then(|reading| reading.gpu.as_ref()) {
                     Some(GpuProbeResult::Available(adapters)) => adapters.first(),
