@@ -68,9 +68,11 @@ impl WinOptApp {
             });
             ui.strong(name.unwrap_or(self.localizer.text(TextKey::Unknown)));
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(self.tr("Измерить нагрузку и сеть", "Measure activity and network"))
-                    .clicked()
+                if industrial::primary_action(
+                    ui,
+                    self.tr("Измерить нагрузку и сеть", "Measure activity and network"),
+                )
+                .clicked()
                 {
                     self.selected_section = Section::Latency;
                 }

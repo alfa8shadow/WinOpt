@@ -1,6 +1,8 @@
 //! Shared WinOpt Industrial visual language. No platform or telemetry side effects.
 use eframe::egui::{self, Color32, RichText, Stroke};
 
+const THIN: f32 = 1.0;
+const MEDIUM: f32 = 1.5;
 const ACCENT: Color32 = Color32::from_rgb(255, 87, 42);
 
 #[derive(Clone, Copy)]
@@ -52,10 +54,37 @@ impl Palette {
     pub fn frame(self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.surface)
-            .stroke(Stroke::new(1.0, self.border))
+            .stroke(Stroke::new(THIN, self.border))
             .corner_radius(egui::CornerRadius::same(6))
             .inner_margin(egui::Margin::same(12))
     }
+}
+
+/// Register bundled, OFL-licensed fonts once, retaining egui's glyph fallbacks.
+pub(super) fn install_fonts(context: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, data, family) in [
+        (
+            "Inter",
+            include_bytes!("../assets/fonts/Inter.ttf").as_slice(),
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "JetBrains Mono",
+            include_bytes!("../assets/fonts/JetBrainsMono.ttf").as_slice(),
+            egui::FontFamily::Monospace,
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.to_owned(), egui::FontData::from_static(data).into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.to_owned());
+    }
+    context.set_fonts(fonts);
 }
 
 pub(super) fn apply(context: &egui::Context, dark: bool) {
@@ -71,25 +100,25 @@ pub(super) fn apply(context: &egui::Context, dark: bool) {
     visuals.faint_bg_color = palette.surface;
     visuals.code_bg_color = palette.sidebar;
     visuals.selection.bg_fill = palette.selected;
-    visuals.selection.stroke = Stroke::new(1.0, palette.text);
+    visuals.selection.stroke = Stroke::new(THIN, palette.text);
     visuals.widgets.noninteractive.bg_fill = palette.surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(THIN, palette.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(THIN, palette.text);
     visuals.widgets.inactive.bg_fill = palette.surface;
     visuals.widgets.inactive.weak_bg_fill = palette.surface;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(THIN, palette.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(THIN, palette.text);
     visuals.widgets.hovered.bg_fill = palette.sidebar;
     visuals.widgets.hovered.weak_bg_fill = palette.sidebar;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(THIN, palette.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(THIN, palette.text);
     visuals.widgets.active.bg_fill = palette.selected;
     visuals.widgets.active.weak_bg_fill = palette.selected;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, palette.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.active.bg_stroke = Stroke::new(MEDIUM, palette.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(THIN, palette.text);
     visuals.widgets.open.bg_fill = palette.surface;
     visuals.widgets.open.weak_bg_fill = palette.surface;
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.text);
+    visuals.widgets.open.fg_stroke = Stroke::new(THIN, palette.text);
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -150,7 +179,7 @@ pub(super) enum Icon {
 
 pub(super) fn icon(ui: &mut egui::Ui, icon: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(MEDIUM, color);
     let point = |x: f32, y: f32| egui::pos2(rect.left() + x, rect.top() + y);
     let path = |points: &[(f32, f32)]| {
         let points = points.iter().map(|&(x, y)| point(x, y)).collect();
@@ -284,6 +313,15 @@ pub(super) fn navigation_item(ui: &mut egui::Ui, glyph: Icon, label: &str, activ
         .inner
 }
 
+pub(super) fn primary_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let palette = Palette::for_ui(ui);
+    ui.add(
+        egui::Button::new(label)
+            .fill(palette.selected)
+            .stroke(Stroke::new(THIN, palette.accent)),
+    )
+}
+
 pub(super) fn metric_header(ui: &mut egui::Ui, glyph: Icon, label: &str) {
     let palette = Palette::for_ui(ui);
     ui.horizontal(|ui| {
@@ -326,7 +364,7 @@ pub(super) fn sparkline(ui: &mut egui::Ui, values: &[Option<f32>]) {
         });
         if let (Some(a), Some(b)) = (previous, point) {
             ui.painter()
-                .line_segment([a, b], Stroke::new(1.5, palette.healthy));
+                .line_segment([a, b], Stroke::new(MEDIUM, palette.healthy));
         }
         previous = point;
     }
@@ -343,6 +381,22 @@ mod tests {
         assert_eq!(normalized_percent(Some(-1.0)), None);
         assert_eq!(normalized_percent(Some(101.0)), None);
         assert_eq!(normalized_percent(Some(25.0)), Some(0.25));
+    }
+
+    #[test]
+    fn embedded_fonts_render_latin_and_cyrillic_in_both_themes() {
+        let context = egui::Context::default();
+        install_fonts(&context);
+        for dark in [false, true] {
+            apply(&context, dark);
+            let output = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    heading(ui, "WinOpt", "Мониторинг");
+                    metric_value(ui, "24.0%");
+                });
+            });
+            assert!(!output.shapes.is_empty());
+        }
     }
 
     #[test]

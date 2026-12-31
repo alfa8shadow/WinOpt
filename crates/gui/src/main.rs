@@ -456,6 +456,7 @@ impl WinOptApp {
             Ok(prefs) => (prefs, None),
             Err(error) => (Preferences::default(), Some(error.to_string())),
         };
+        industrial::install_fonts(egui_context);
         industrial::apply(egui_context, prefs.dark);
         let monitoring = monitoring::Controller::start(egui_context.clone())?;
         let localizer = Localizer::new();
@@ -2500,10 +2501,11 @@ impl WinOptApp {
                 .allow_zoom(false)
                 .allow_drag(false)
                 .show(ui, |plot_ui| {
-                    plot_ui.line(Line::new(points).name(format!(
-                        "{} (MiB)",
-                        self.localizer.text(TextKey::MemoryInUse)
-                    )))
+                    plot_ui.line(
+                        Line::new(points)
+                            .name(format!("{} (MiB)", self.localizer.text(TextKey::MemoryInUse)))
+                            .color(accent),
+                    );
                 });
         }
     }
