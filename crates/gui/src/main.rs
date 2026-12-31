@@ -2503,7 +2503,10 @@ impl WinOptApp {
                 .show(ui, |plot_ui| {
                     plot_ui.line(
                         Line::new(points)
-                            .name(format!("{} (MiB)", self.localizer.text(TextKey::MemoryInUse)))
+                            .name(format!(
+                                "{} (MiB)",
+                                self.localizer.text(TextKey::MemoryInUse)
+                            ))
                             .color(accent),
                     );
                 });
