@@ -5,6 +5,7 @@ use crate::{Language, Section, WinOptApp, pilot, recorder};
 #[derive(Default)]
 pub(in crate::sweep) struct Guided {
     pub(in crate::sweep) open: bool,
+    background: bool,
     extended: bool,
     all_apps: bool,
     panel: Panel,
@@ -44,6 +45,12 @@ impl WinOptApp {
         self.refresh_benchmark_processes();
     }
 
+    pub(crate) fn open_background_check(&mut self) {
+        self.open_profile_check();
+        self.sweep.guided.background = true;
+        self.sweep.open_background_session();
+    }
+
     pub(crate) fn show_profile_check(
         &mut self,
         ui: &mut egui::Ui,
@@ -56,7 +63,32 @@ impl WinOptApp {
         }
         let ru = self.localizer.language() == Language::Russian;
         let tr = |r, e| if ru { r } else { e };
-        ui.heading(format!("{} · {title}", tr("Проверка в игре", "Game test")));
+        let background = self.sweep.guided.background;
+        if background {
+            ui.heading(tr(
+                "Фоновые задачи во время игры",
+                "Background tasks while playing",
+            ));
+            if self.sweep.background.running() {
+                ui.label(
+                    self.sweep
+                        .background
+                        .progress(ru, self.sweep.pipe.is_none()),
+                );
+                if ui
+                    .add_enabled(
+                        self.sweep.pipe.is_some(),
+                        egui::Button::new(tr("Остановить и восстановить", "Stop and restore")),
+                    )
+                    .clicked()
+                {
+                    self.sweep.pipe.take();
+                }
+                return true;
+            }
+        } else {
+            ui.heading(format!("{} · {title}", tr("Проверка в игре", "Game test")));
+        }
         if self.sweep.guided.running() {
             ui.label(
                 self.sweep
@@ -82,7 +114,14 @@ impl WinOptApp {
             self.sweep.guided = Default::default();
             return true;
         }
-        ui.label(tr("Запустите игру и выберите её в списке. Повторите одну и ту же сцену. WinOpt сравнит плавность до и во время изменения, затем вернёт исходную настройку.","Start a game and select it below. Repeat the same scene. WinOpt compares frame pacing before and during the change, then restores your original setting."));
+        if background {
+            ui.label(tr("Выберите игру, затем задачу, которая может работать медленнее. Пока окно игры активно, Windows будет реже отдавать процессор этой задаче при конкуренции за ресурсы. Схема питания и приоритет самой игры сохранятся.", "Choose the game, then a job that can run slower. When the game has focus and tasks compete for CPU time, Windows gives the job lower priority. Game priority and power settings stay unchanged."));
+            if !self.sweep.status.is_empty() {
+                ui.strong(&self.sweep.status);
+            }
+        } else {
+            ui.label(tr("Запустите игру и выберите её в списке. Повторите одну и ту же сцену. WinOpt сравнит плавность до и во время изменения, затем вернёт исходную настройку.","Start a game and select it below. Repeat the same scene. WinOpt compares frame pacing before and during the change, then restores your original setting."));
+        }
         if self.busy() || self.automatic_active() || self.capture_running || self.confirm.is_some()
         {
             ui.label(tr(
@@ -166,6 +205,17 @@ impl WinOptApp {
         }
         ui.strong(format!("{} · PID {}", row.name, row.pid));
         ui.separator();
+        if background {
+            self.sweep.background_job_picker(
+                ui,
+                ru,
+                row,
+                &self.benchmark_processes,
+                &self.diagnostics,
+                crate::sweep::background::JobView::Guided,
+            );
+            return true;
+        }
         ui.strong(tr("Диагностика без изменений", "Read-only diagnostics"));
         let available = recorder::available(self.presentmon_executable.trim());
         let mut mode = None;

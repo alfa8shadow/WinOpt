@@ -31,9 +31,15 @@ impl Selection {
     }
 }
 
+pub(super) enum JobView {
+    Guided,
+    Manual { capturing: bool },
+}
+
 pub(super) struct Picker {
     index: Option<usize>,
     measured: bool,
+    focused: bool,
     recorder: String,
     expand: bool,
     seconds: u32,
@@ -45,6 +51,7 @@ impl Default for Picker {
         Self {
             index: None,
             measured: false,
+            focused: false,
             recorder: String::new(),
             expand: false,
             seconds: 60,
@@ -173,6 +180,14 @@ impl Picker {
             (false, false, _) => "Checking processes without changing priority…".into(),
             (true, true, true) => "Отмена. Дождитесь проверки восстановления.".into(),
             (false, true, true) => "Cancelling. Wait for restore verification.".into(),
+            (true, true, false) if selection.seconds == 0 => format!(
+                "Слежение за игрой · PID {}. Фоновая задача {} уступает процессор только при активном окне игры.",
+                selection.game, selection.job
+            ),
+            (false, true, false) if selection.seconds == 0 => format!(
+                "Watching game PID {}. Job {} yields CPU priority only while the game is in focus.",
+                selection.game, selection.job
+            ),
             (true, true, false) => format!(
                 "Проба приоритета · PID {} · до {} с",
                 selection.job, selection.seconds
@@ -234,6 +249,11 @@ impl Picker {
                     && selected.matches_preview(preview, true)
                     && started["event"] == "trial_started" =>
             {
+                if selected.seconds == 0 && end["event"] == "restored_verified" {
+                    let Some(count) = end["activations"].as_u64() else { return failure.into() };
+                    return if ru { format!("Сеанс завершён. Обычный приоритет проверен. Снижений приоритета: {count}.") }
+                        else {format!("Session ended. Normal priority verified. Priority reductions: {count}.")};
+                }
                 match (ru, end["event"].as_str()) {
                     (true, Some("restored_verified")) => "Приоритет восстановлен и проверен.",
                     (false, Some("restored_verified")) => "Priority restored and verified.",
@@ -506,6 +526,12 @@ impl Sweep {
             self.background = Picker::default();
         }
     }
+    pub(in crate::sweep) fn open_background_session(&mut self) {
+        self.reset_background();
+        self.background.focused = true;
+        self.background.expand = true;
+        self.status.clear();
+    }
     pub(super) fn background_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -524,68 +550,193 @@ impl Sweep {
         .id_salt("background-priority")
         .open(expand.then_some(true));
         header.show(ui, |ui| {
-            ui.label(if ru{"Только для архиватора или кодировщика, который может работать медленнее. Не выбирайте запись игры или трансляцию. Приоритет игры не изменится."}else{"Only for archiving or encoding jobs that can run slower. Avoid game recording and streaming. Game priority stays unchanged."});
-            let mut found=false;
-            for (index,row) in processes.iter().enumerate(){
-                if row.pid==game.pid || !winopt_optimizer::supports_background_trial(&row.name){continue;}
-                found=true;
-                let label=diagnostics.job_label(row,ru);
-                if ui.selectable_label(self.background.index==Some(index),label).on_hover_text(&row.executable).clicked(){
-                    self.background.index=Some(index);
-                    self.background.reviewed=None;
-                    self.status.clear();
-                }
-            }
-            if !found{
-                ui.label(if ru{"Нет задач 7-Zip, HandBrakeCLI или FFmpeg. Обновите список в бенчмарке и снова выберите игру."}else{"No 7-Zip, HandBrakeCLI or FFmpeg jobs. Refresh processes in Benchmark and reselect the game."});
-            }
-            let Some(job)=self.background.index.and_then(|i|processes.get(i)) else{return};
-            if ui.add(egui::Slider::new(&mut self.background.seconds,10..=600).text(if ru{"Секунды"}else{"Seconds"})).changed(){
-                self.background.reviewed=None;
-                self.status.clear();
-            }
-            if ui.checkbox(&mut self.background.measured, if ru {"Сравнить кадры до и во время пробы"} else {"Compare frames before and during trial"}).changed() {
-                self.background.reviewed=None;
-                self.status.clear();
-            }
-            if self.background.measured {
-                ui.label(if ru {"Два замера по 30 с в одной сцене. CSV сохранятся в winopt-captures. Откат сразу после второго замера."} else {"Two 30 s captures in the same scene. CSV files stay in winopt-captures. Restores after the second capture."});
-                if self.background.seconds < 50 || !crate::recorder::available(&self.background.recorder) {
-                    ui.label(if ru {"Укажите PresentMon и установите таймер от 50 с."} else {"Select PresentMon and set the timeout to at least 50 s."});
-                    return;
-                }
-            }
-            let selection=Selection::new(game,job,self.background.seconds);
-            let apply=self.background.reviewed==Some(selection);
-            let button=match (ru,apply){
-                (true,false)=>"Проверить без изменений",
-                (false,false)=>"Preview without changes",
-                (true,true) if self.background.measured => "Измерить с временным снижением приоритета",
-                (false,true) if self.background.measured => "Measure with temporary priority change",
-                (true,true)=>"Временно снизить приоритет",
-                (false,true)=>"Temporarily lower priority",
-            };
-            if apply{
-                ui.strong(format!("{} · PID {} · Normal → BelowNormal · {} {}",job.name,job.pid,selection.seconds,if ru{"с"}else{"s"}));
-                ui.label(if ru{"Автооткат при выходе из игры, отмене или по таймеру. Не завершайте вспомогательный PowerShell принудительно."}else{"Restores on game exit, cancellation or timeout. Do not force-close the PowerShell helper."});
-            }
-            if ui.add_enabled(!capturing && game.started!=0 && job.started!=0,egui::Button::new(button)).clicked(){
-                self.background.reviewed=None;
-                let launch=(||->std::io::Result<()>{
-                    let mut cmd=runner()?;
-                    cmd.arg("--background-trial").arg(selection.game.to_string()).arg(selection.job.to_string()).arg(&job.name)
-                        .arg("--seconds").arg(selection.seconds.to_string()).arg("--expect-starts")
-                        .arg(selection.game_start.to_string()).arg(selection.job_start.to_string());
-                    if self.background.measured {cmd.arg("--measure-presentmon").arg(&self.background.recorder);}
-                    if apply{cmd.arg("--approved");}
-                    self.start(cmd)
-                })();
-                match launch{
-                    Ok(())=>{self.background.pending=Some((selection,apply));self.approved=false;}
-                    Err(error)=>self.status=error.to_string()
-                }
-            }
+            self.background_job_picker(
+                ui,
+                ru,
+                game,
+                processes,
+                diagnostics,
+                JobView::Manual { capturing },
+            );
         });
+    }
+    pub(super) fn background_job_picker(
+        &mut self,
+        ui: &mut egui::Ui,
+        ru: bool,
+        game: &ProcessRow,
+        processes: &[ProcessRow],
+        diagnostics: &Diagnostics,
+        view: JobView,
+    ) {
+        let guided = matches!(view, JobView::Guided);
+        let capturing = matches!(view, JobView::Manual { capturing: true });
+        if guided {
+            self.background.focused = true;
+            self.background.measured = false;
+        }
+        ui.label(if ru{"Только для архиватора или кодировщика, который может работать медленнее. Не выбирайте запись игры или трансляцию. Приоритет игры не изменится."}else{"Only for archiving or encoding jobs that can run slower. Avoid game recording and streaming. Game priority stays unchanged."});
+        let mut found = false;
+        for (index, row) in processes.iter().enumerate() {
+            if row.pid == game.pid || !winopt_optimizer::supports_background_trial(&row.name) {
+                continue;
+            }
+            found = true;
+            let label = diagnostics.job_label(row, ru);
+            if ui
+                .selectable_label(self.background.index == Some(index), label)
+                .on_hover_text(&row.executable)
+                .clicked()
+            {
+                self.background.index = Some(index);
+                self.background.reviewed = None;
+                self.status.clear();
+            }
+        }
+        if !found {
+            ui.label(if ru{"Нет задач 7-Zip, HandBrakeCLI или FFmpeg. Обновите список и снова выберите игру."}else{"No 7-Zip, HandBrakeCLI or FFmpeg jobs. Refresh the process list and reselect the game."});
+        }
+        let Some(job) = self.background.index.and_then(|i| processes.get(i)) else {
+            return;
+        };
+        if job.pid == game.pid || !winopt_optimizer::supports_background_trial(&job.name) {
+            return;
+        }
+        if !guided
+            && ui
+                .checkbox(
+                    &mut self.background.focused,
+                    if ru {
+                        "Пока игра в фокусе"
+                    } else {
+                        "While the game is focused"
+                    },
+                )
+                .changed()
+        {
+            self.background.measured = false;
+            self.background.reviewed = None;
+            self.status.clear();
+        }
+        if self.background.focused {
+            ui.small(if ru {"Без таймера. Если переключиться на другое окно, задача вернётся к обычному приоритету. При возврате в игру приоритет снова снизится. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Returning to the game lowers it again. Closing the game ends this session."});
+        } else {
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.background.seconds, 10..=600).text(if ru {
+                        "Секунды"
+                    } else {
+                        "Seconds"
+                    }),
+                )
+                .changed()
+            {
+                self.background.reviewed = None;
+                self.status.clear();
+            }
+            if ui
+                .checkbox(
+                    &mut self.background.measured,
+                    if ru {
+                        "Сравнить кадры до и во время пробы"
+                    } else {
+                        "Compare frames before and during trial"
+                    },
+                )
+                .changed()
+            {
+                self.background.reviewed = None;
+                self.status.clear();
+            }
+        }
+        if self.background.measured {
+            ui.label(if ru {"Два замера по 30 с в одной сцене. CSV сохранятся в winopt-captures. Откат сразу после второго замера."} else {"Two 30 s captures in the same scene. CSV files stay in winopt-captures. Restores after the second capture."});
+            if self.background.seconds < 50
+                || !crate::recorder::available(&self.background.recorder)
+            {
+                ui.label(if ru {
+                    "Укажите PresentMon и установите таймер от 50 с."
+                } else {
+                    "Select PresentMon and set the timeout to at least 50 s."
+                });
+                return;
+            }
+        }
+        let selection = Selection::new(
+            game,
+            job,
+            if self.background.focused {
+                0
+            } else {
+                self.background.seconds
+            },
+        );
+        let apply = self.background.reviewed == Some(selection);
+        let button = match (ru, apply) {
+            (true, false) => "Проверить без изменений",
+            (false, false) => "Preview without changes",
+            (true, true) if self.background.focused => "Снижать приоритет во время игры",
+            (false, true) if self.background.focused => "Lower priority while playing",
+            (true, true) if self.background.measured => "Измерить с временным снижением приоритета",
+            (false, true) if self.background.measured => "Measure with temporary priority change",
+            (true, true) => "Временно снизить приоритет",
+            (false, true) => "Temporarily lower priority",
+        };
+        if apply && self.background.focused {
+            ui.strong(format!(
+                "{} · PID {} · Normal → BelowNormal",
+                job.name, job.pid
+            ));
+            ui.label(if ru {"После остановки проверьте сообщение о восстановлении. Не завершайте PowerShell принудительно."} else {"Check the restore message after stopping. Do not force-close PowerShell."});
+        } else if apply {
+            ui.strong(format!(
+                "{} · PID {} · Normal → BelowNormal · {} {}",
+                job.name,
+                job.pid,
+                selection.seconds,
+                if ru { "с" } else { "s" }
+            ));
+            ui.label(if ru{"Автооткат при выходе из игры, отмене или по таймеру. Не завершайте вспомогательный PowerShell принудительно."}else{"Restores on game exit, cancellation or timeout. Do not force-close the PowerShell helper."});
+        }
+        if ui
+            .add_enabled(
+                !capturing && game.started != 0 && job.started != 0,
+                egui::Button::new(button),
+            )
+            .clicked()
+        {
+            self.background.reviewed = None;
+            let launch = (|| -> std::io::Result<()> {
+                let mut cmd = runner()?;
+                cmd.arg("--background-trial")
+                    .arg(selection.game.to_string())
+                    .arg(selection.job.to_string())
+                    .arg(&job.name)
+                    .arg("--expect-starts")
+                    .arg(selection.game_start.to_string())
+                    .arg(selection.job_start.to_string());
+                if self.background.focused {
+                    cmd.arg("--while-focused");
+                } else {
+                    cmd.arg("--seconds").arg(selection.seconds.to_string());
+                }
+                if self.background.measured {
+                    cmd.arg("--measure-presentmon")
+                        .arg(&self.background.recorder);
+                }
+                if apply {
+                    cmd.arg("--approved");
+                }
+                self.start(cmd)
+            })();
+            match launch {
+                Ok(()) => {
+                    self.background.pending = Some((selection, apply));
+                    self.approved = false;
+                }
+                Err(error) => self.status = error.to_string(),
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -678,6 +829,12 @@ mod tests {
         assert!(!s.matches_preview(&event, true));
         assert!(!Selection { seconds: 120, ..s }.matches_preview(&event, false));
         assert_ne!(s, Selection { job_start: 3, ..s });
+        let focused = Selection { seconds: 0, ..s };
+        assert!(!focused.matches_preview(&event, false));
+        let mut focus_event = event;
+        focus_event["seconds"] = 0.into();
+        assert!(focused.matches_preview(&focus_event, false));
+        assert!(!s.matches_preview(&focus_event, false));
     }
     #[test]
     #[cfg(windows)]

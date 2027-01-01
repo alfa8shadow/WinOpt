@@ -1,4 +1,4 @@
-//! Explicit, bounded CPU scheduling trial for a single background job.
+//! Explicit, process-scoped CPU scheduling trial for a single background job.
 mod measurement;
 use super::{cancelled, target::GameProcess};
 use anyhow::{Context, Result, bail};
@@ -40,6 +40,7 @@ impl Trial {
             bail!("supported background jobs: {}", BACKGROUND_JOBS.join(", "));
         }
         let mut seconds = None;
+        let mut focused = false;
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
@@ -47,6 +48,7 @@ impl Trial {
         let mut it = flags.iter();
         while let Some(flag) = it.next() {
             match flag.as_str() {
+                "--while-focused" if !focused => focused = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
                 "--expect-starts" if expected.is_none() => {
@@ -70,6 +72,13 @@ impl Trial {
                 _ => bail!("unknown or duplicate option {flag}"),
             }
         }
+        if focused
+            && (seconds.is_some() || presentmon.is_some() || expected.is_none() || !cancel_on_eof)
+        {
+            bail!(
+                "focus mode requires --expect-starts and --cancel-on-eof, without timing or recording"
+            );
+        }
         let seconds = seconds.unwrap_or(60);
         if !(10..=600).contains(&seconds) {
             bail!("trial duration must be 10..600 seconds");
@@ -82,7 +91,7 @@ impl Trial {
             game,
             job,
             name,
-            seconds,
+            seconds: if focused { 0 } else { seconds },
             approved,
             expected,
         })
@@ -142,6 +151,17 @@ pub fn run(args: &[String]) -> Result<()> {
             return measurement::run(command, &game, &job, exe, trial.seconds);
         }
     }
+    if trial.seconds == 0 && trial.approved {
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
+        let result = supervise(&mut child, game.pid);
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        result?;
+        if !status.success() {
+            bail!("session failed or restore unverified. Check the selected task");
+        }
+        return Ok(());
+    }
     let mut child = command.spawn()?;
     loop {
         if cancelled() {
@@ -157,6 +177,29 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+// The helper requests one fresh reading at a time. Never queue stale
+// foreground decisions or forward heartbeats into the GUI's output buffer.
+fn supervise(child: &mut std::process::Child, pid: u32) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let reader = BufReader::new(child.stdout.take().context("missing helper output")?);
+    let mut output = std::io::stdout().lock();
+    for line in reader.lines() {
+        let line = line?;
+        if line == "focus?" {
+            if cancelled() {
+                drop(child.stdin.take());
+            } else if let Some(pipe) = &mut child.stdin {
+                let active = super::focus::foreground(pid) == Some(true);
+                pipe.write_all(&[u8::from(active)])?;
+            }
+        } else {
+            writeln!(output, "{line}")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -189,7 +232,20 @@ mod tests {
         let measured = parse("101 102 7z.exe --measure-presentmon pm.exe").unwrap();
         assert!(!measured.approved);
         assert!(measured.presentmon.is_some());
+        let session = "101 102 7z.exe --while-focused --expect-starts 1 2 --cancel-on-eof";
+        assert_eq!(parse(session).unwrap().seconds, 0);
+        assert!(!parse(session).unwrap().approved);
+        assert!(parse(&format!("{session} --approved")).unwrap().approved);
+        for extra in [
+            "--seconds 60",
+            "--measure-presentmon pm.exe",
+            "--while-focused",
+        ] {
+            assert!(parse(&format!("{session} {extra}")).is_err());
+        }
         for invalid in [
+            "101 102 7z.exe --while-focused --cancel-on-eof",
+            "101 102 7z.exe --while-focused --expect-starts 1 2",
             "101 102 7z.exe --measure-presentmon pm.exe --seconds 49",
             "101 102 7z.exe --measure-presentmon --approved",
             "101 102 7z.exe --measure-presentmon a --measure-presentmon b",
@@ -208,6 +264,42 @@ mod tests {
     }
     #[test]
     #[cfg(windows)]
+    fn helper_changes_only_its_own_priority_and_restores_on_pipe_close() {
+        // Use the short-lived test helper itself, never a desktop user's job.
+        use std::io::Write;
+        let (functions, _) = SCRIPT.split_once("$game = Get-TrialProcess").unwrap();
+        let fixture = r#"
+        $game = [pscustomobject]@{Id=11;HasExited=$false}
+        $job = [Diagnostics.Process]::GetCurrentProcess()
+        $job.PriorityClass = 'Normal'
+        $states = [Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $states.Add((Read-TrialPriority $job))}
+        Invoke-Trial $game $job ([Console]::OpenStandardInput()) 0 $true
+        if (($states -join ',') -ne 'BelowNormal,Normal,BelowNormal') {throw 'real priority transition failed'}
+        if ((Read-TrialPriority $job) -ne 'Normal') {throw 'pipe close did not restore'}
+        "#;
+        let mut child = worker()
+            .unwrap()
+            .arg(format!("{functions}\n{fixture}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&[1, 0, 1]).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(out.contains("restored_verified"));
+        assert_eq!(out.matches("focus?").count(), 4);
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn worker_rolls_back_fake_job_and_respects_external_changes() {
         // Run only the functions with in-memory objects. No application is opened.
         let (functions, _) = SCRIPT.split_once("$game = Get-TrialProcess").unwrap();
@@ -218,12 +310,28 @@ mod tests {
         $stop=[pscustomobject]@{IsCompleted=$false}
         Invoke-Trial $game $job $stop 0 $false
         if ($job.Reads -ne 1 -or $job.PriorityClass -ne 'Normal') {throw 'preview failed'}
-        Invoke-Trial $game $job $stop 0 $true
+        $signals = [IO.MemoryStream]::new([byte[]]@(0,1,1,0,1))
+        $states = [Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $states.Add($job.PriorityClass)}
+        Invoke-Trial $game $job $signals 0 $true
+        if (($states -join ',') -ne 'Normal,BelowNormal,BelowNormal,Normal,BelowNormal') {throw 'bad focus transitions'}
+        if ($job.PriorityClass -ne 'Normal') {throw 'EOF restore failed'}
+        function Start-Sleep {param($Milliseconds) $game.HasExited=$true}
+        Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1))) 0 $true
+        if ($job.PriorityClass -ne 'Normal') {throw 'exit restore failed'}
+        $game.HasExited=$false
+        function Start-Sleep {param($Milliseconds) $stop.IsCompleted=$true}
+        Invoke-Trial $game $job $stop 10 $true
+        $stop.IsCompleted=$false
         if ($job.PriorityClass -ne 'Normal') {throw 'restore failed'}
         function Start-Sleep {param($Milliseconds) $job.PriorityClass='Idle'}
         $conflict=$false
         try {Invoke-Trial $game $job $stop 10 $true} catch {$conflict=$true}
         if (-not $conflict -or $job.PriorityClass -ne 'Idle') {throw 'lost independent change'}
+        $job.PriorityClass='Normal'
+        $conflict=$false
+        try {Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1,0))) 0 $true} catch {$conflict=$true}
+        if (-not $conflict -or $job.PriorityClass -ne 'Idle') {throw 'lost change in session'}
         "#;
         let result = worker()
             .unwrap()
@@ -238,6 +346,6 @@ mod tests {
         );
         let out = String::from_utf8_lossy(&result.stdout);
         assert!(out.contains("restored_verified"));
-        assert_eq!(out.matches("trial_started").count(), 2);
+        assert_eq!(out.matches("trial_started").count(), 5);
     }
 }

@@ -334,6 +334,12 @@ impl WinOptApp {
             {
                 self.open_profile_check();
             }
+            if !locked && plan.mode == Mode::Games && ui.add_enabled(
+                ready && !self.automatic_active(),
+                egui::Button::new(tr("Фоновые задачи во время игры", "Background tasks while playing"))
+            ).on_hover_text(tr("Снизить приоритет архиватора или кодировщика, пока вы играете. Можно использовать отдельно от профиля питания.", "Lower an archiver or encoder's priority while playing, independently of the power preset.")).clicked() {
+                self.open_background_check();
+            }
             if self.pilot.status != Status::Idle {
                 ui.label(self.pilot_message());
             }

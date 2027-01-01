@@ -4,6 +4,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Offer an opt-in foreground-aware session for one supported background job from Games. Verify Normal → BelowNormal while playing, restore on focus loss or pipe closure and stop on conflicts. Exercise transitions on the Windows test helper itself.
+
 - [x] Check power, battery, CPU and RAM on demand from Diagnostics or `WinOpt.exe --diag --device-check` without collecting process names or device identifiers.
 - [x] Flag observed changes in external power during game load and combined frame checks and suppress automatic suggestions for those runs.
 
