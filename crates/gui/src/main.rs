@@ -613,12 +613,16 @@ impl WinOptApp {
     }
 
     fn refresh_readings(&mut self) {
-        while let Some(reading) = self.monitoring.next() {
-            self.readings.push_back(reading);
-            while self.readings.len() > HISTORY_LIMIT {
-                self.readings.pop_front();
-            }
-        }
+        let live_view = matches!(
+            self.selected_section,
+            Section::Dashboard
+                | Section::Cpu
+                | Section::Memory
+                | Section::Gpu
+                | Section::Storage
+                | Section::History
+        ) || (self.selected_section == Section::Optimizer && self.manual);
+        self.monitoring.collect(live_view, &mut self.readings);
     }
 
     fn latest(&self) -> Option<&TelemetryReading> {

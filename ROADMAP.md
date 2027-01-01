@@ -4,6 +4,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Keep recent telemetry in a bounded queue on static pages. Wake the interface for the first sample, status changes and live views. Reject stale generations on pause or reconfiguration.
+
 - [x] Open read-only process and frame checks, paired EPP captures and repeat studies directly from a preset. Keep review tied to the selected process instance, setting, recording method and journal.
 - [x] Compare duration-weighted core, available RAM and game I/O in distinct intervals around long frames versus other intervals. Exclude ambiguous timing and incomplete I/O.
 - [x] Report sampling worker CPU and peak memory separately in the process load report when the full window is available.

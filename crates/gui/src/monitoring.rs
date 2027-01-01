@@ -2,7 +2,11 @@
 //! The last sender belongs to the window. Closing it disconnects the worker.
 use super::{GpuSampler, NetworkSampler, TelemetryReading, TelemetrySampler, egui};
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -27,16 +31,50 @@ impl Schedule {
     }
 }
 
+// Keep the newest history even when the visible page has no live charts.
+// The worker never holds the lock while polling hardware or waking the UI.
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<TelemetryReading>,
+    generation: u64,
+    live_view: bool,
+    last_ok: Option<bool>,
+}
+impl Inbox {
+    fn push(&mut self, generation: u64, reading: TelemetryReading) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let ok = reading.telemetry.is_ok();
+        let changed = self.last_ok.replace(ok) != Some(ok);
+        if self.queue.len() == super::HISTORY_LIMIT {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(reading);
+        changed || self.live_view
+    }
+}
+
 pub(super) struct Controller {
     schedule: Schedule,
     commands: Sender<Schedule>,
-    samples: Receiver<(u64, TelemetryReading)>,
+    samples: Arc<Mutex<Inbox>>,
 }
 
 impl Controller {
     pub fn start(context: egui::Context) -> std::io::Result<Self> {
         let (commands, rx) = mpsc::channel();
-        let (tx, samples) = mpsc::sync_channel(2);
+        let samples = Arc::new(Mutex::new(Inbox::default()));
+        let inbox = Arc::clone(&samples);
+        let publish = move |generation, reading| {
+            let wake = inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(generation, reading);
+            if wake {
+                context.request_repaint();
+            }
+        };
         thread::Builder::new()
             .name("winopt-telemetry".into())
             .spawn(move || {
@@ -70,8 +108,7 @@ impl Controller {
                         match TelemetrySampler::new() {
                             Ok(sampler) => telemetry = Some(sampler),
                             Err(error) => {
-                                let _ =
-                                    tx.try_send((
+                                publish(
                                         schedule.generation,
                                         TelemetryReading {
                                             frequency: None,
@@ -83,8 +120,7 @@ impl Controller {
                                                 "Network telemetry was not initialized".into()
                                             ),
                                         },
-                                    ));
-                                context.request_repaint();
+                                    );
                                 let Ok(next) = rx.recv() else { return };
                                 schedule = next;
                                 continue;
@@ -127,11 +163,7 @@ impl Controller {
                                 .gpu
                                 .then(|| gpu.get_or_insert_with(GpuSampler::new).sample()),
                         };
-                        match tx.try_send((schedule.generation, reading)) {
-                            Ok(()) => context.request_repaint(),
-                            Err(mpsc::TrySendError::Disconnected(_)) => return,
-                            Err(mpsc::TrySendError::Full(_)) => {}
-                        }
+                        publish(schedule.generation,reading);
                         next += period;
                         if next <= Instant::now() {
                             next = Instant::now() + period;
@@ -150,16 +182,29 @@ impl Controller {
         if !self.schedule.change(seconds, gpu) {
             return false;
         }
+        {
+            let mut inbox = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+            inbox.queue.clear();
+            inbox.generation = self.schedule.generation;
+            inbox.last_ok = None;
+        }
         let _ = self.commands.send(self.schedule);
         true
     }
     pub fn paused(&self) -> bool {
         self.schedule.seconds == 0
     }
-    pub fn next(&self) -> Option<TelemetryReading> {
-        self.samples
-            .try_iter()
-            .find_map(|(id, r)| (!self.paused() && self.schedule.generation == id).then_some(r))
+    pub fn collect(&self, live_view: bool, history: &mut VecDeque<TelemetryReading>) {
+        let mut inbox = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.live_view = live_view;
+        if !self.paused() {
+            for reading in inbox.queue.drain(..) {
+                if history.len() == super::HISTORY_LIMIT {
+                    history.pop_front();
+                }
+                history.push_back(reading);
+            }
+        }
     }
 }
 
@@ -171,22 +216,28 @@ mod tests {
     fn headless_monitor_resumes_with_fresh_counters_without_gpu_polling() {
         let mut controller = Controller::start(egui::Context::default()).unwrap();
         controller.configure(2, false);
-        let (generation, first) = controller
-            .samples
-            .recv_timeout(Duration::from_secs(12))
-            .unwrap();
+        let wait = |c: &Controller, timeout: Duration| {
+            let start = Instant::now();
+            let mut history = VecDeque::new();
+            while start.elapsed() < timeout {
+                c.collect(true, &mut history);
+                if let Some(reading) = history.pop_front() {
+                    return Some(reading);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            None
+        };
+        let generation = controller.schedule.generation;
+        let first = wait(&controller, Duration::from_secs(12)).unwrap();
         assert!(first.telemetry.is_ok() && first.gpu.is_none());
         controller.configure(0, false);
-        assert!(matches!(
-            controller.samples.recv_timeout(Duration::from_millis(2200)),
-            Err(RecvTimeoutError::Timeout)
-        ));
+        assert!(wait(&controller, Duration::from_millis(2200)).is_none());
+        assert!(controller.samples.lock().unwrap().queue.is_empty());
         let start = Instant::now();
         controller.configure(2, false);
-        let (new_generation, second) = controller
-            .samples
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap();
+        let new_generation = controller.schedule.generation;
+        let second = wait(&controller, Duration::from_secs(10)).unwrap();
         assert!(start.elapsed() >= Duration::from_secs(2));
         assert_ne!(generation, new_generation);
         assert!(second.telemetry.is_ok() && second.gpu.is_none());
@@ -195,7 +246,7 @@ mod tests {
     #[test]
     fn paused_monitor_stays_asleep_and_rejects_late_samples() {
         let (commands, rx) = mpsc::channel();
-        let (tx, samples) = mpsc::channel();
+        let samples = Arc::new(Mutex::new(Inbox::default()));
         let mut controller = Controller {
             commands,
             samples,
@@ -218,9 +269,28 @@ mod tests {
             gpu: None,
             network: Err(String::new()),
         };
-        tx.send((old.generation, sample(1.))).unwrap();
-        tx.send((resumed.generation, sample(2.))).unwrap();
-        assert_eq!(controller.next().unwrap().elapsed_seconds, 2.);
+        let mut history = VecDeque::new();
+        controller.collect(false, &mut history);
+        {
+            let mut inbox = controller.samples.lock().unwrap();
+            assert!(!inbox.push(old.generation, sample(1.)));
+            assert!(inbox.push(resumed.generation, sample(2.)));
+            for n in 3..103 {
+                assert!(!inbox.push(resumed.generation, sample(f64::from(n))));
+            }
+            assert_eq!(inbox.queue.len(), super::super::HISTORY_LIMIT);
+        }
+        controller.collect(true, &mut history);
+        assert_eq!(history.len(), super::super::HISTORY_LIMIT);
+        assert_eq!(history.front().unwrap().elapsed_seconds, 43.);
+        assert_eq!(history.back().unwrap().elapsed_seconds, 102.);
+        assert!(
+            controller
+                .samples
+                .lock()
+                .unwrap()
+                .push(resumed.generation, sample(103.))
+        );
         assert!(controller.configure(2, false));
         assert!(!rx.try_recv().unwrap().gpu);
         assert!(!controller.paused());
