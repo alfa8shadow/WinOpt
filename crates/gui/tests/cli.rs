@@ -40,7 +40,8 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
     )
     .expect("test PresentMon data should be written");
 
-    let diagnostics = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+    let diagnostics = Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+        .arg("--diag")
         .arg("--json")
         .output()
         .expect("diagnostics command should execute");
@@ -56,7 +57,8 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
     assert!(report["network_inventory"]["interfaces"].is_array());
     assert!(report["gpu"].is_object());
 
-    let benchmark = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+    let benchmark = Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+        .arg("--diag")
         .args(["--benchmark", csv_path.to_str().expect("path is UTF-8")])
         .output()
         .expect("benchmark command should execute");
@@ -76,7 +78,8 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
         .expect("pending test record should persist");
     drop(storage);
 
-    let restore = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+    let restore = Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+        .arg("--diag")
         .args([
             "--restore-db",
             database_path.to_str().expect("path is UTF-8"),
@@ -96,7 +99,8 @@ fn cli_reports_live_diagnostics_measured_benchmarks_and_pending_records() {
 
 #[test]
 fn process_picker_supplies_the_full_identity_required_for_trials() {
-    let output = Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+    let output = Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+        .arg("--diag")
         .arg("--processes")
         .output()
         .unwrap();
@@ -128,7 +132,8 @@ fn benchmark_selects_one_recorded_pid_and_swap_chain_before_statistics() {
     .unwrap();
     for file in [csv, json] {
         let run = |args: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_winopt-diag"))
+            Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+                .arg("--diag")
                 .arg("--benchmark")
                 .arg(&file)
                 .args(args)
@@ -159,4 +164,31 @@ fn benchmark_selects_one_recorded_pid_and_swap_chain_before_statistics() {
         assert_eq!(report["timings"]["gpu_busy"]["p95_ms"], 5.);
         assert_eq!(report["process_id"], 4);
     }
+}
+
+#[test]
+fn single_file_worker_survives_relocation_and_reports_errors() {
+    let dir = std::env::temp_dir().join(format!("WinOpt standalone {}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let exe = dir.join("Standalone.exe");
+    fs::copy(env!("CARGO_BIN_EXE_WinOpt"), &exe).unwrap();
+    let run = |flag: &str| {
+        Command::new(&exe)
+            .current_dir(&dir)
+            .args(["--diag", flag])
+            .output()
+            .unwrap()
+    };
+    let profiles = run("--profiles");
+    let invalid = run("--unsupported-command");
+    fs::remove_file(exe).unwrap();
+    fs::remove_dir(dir).unwrap();
+    assert!(profiles.status.success());
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&profiles.stdout)
+            .unwrap()
+            .is_array()
+    );
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown argument"));
 }

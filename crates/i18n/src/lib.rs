@@ -169,7 +169,7 @@ impl TextKey {
                 "Импортируйте реальный CSV/JSON PresentMon. WinOpt не создаёт синтетические результаты."
             }
             Self::OptimizerDescription => {
-                "Кандидаты применяются только после явного подтверждения и резервирования исходного состояния."
+                "Сначала выберите игру в бенчмарке. Сравнение схем и ручные изменения требуют подтверждения."
             }
             Self::ProfilesDescription => {
                 "Сохраните схему питания для игры или программы. Создание профиля не меняет настройки Windows."
@@ -216,26 +216,26 @@ impl TextKey {
             Self::ImportProfile => "Импортировать профиль",
             Self::ExportProfile => "Экспортировать профиль",
             Self::PowerPlan => "Схема питания",
-            Self::HelpBenchmark => "Как выполнить benchmark",
+            Self::HelpBenchmark => "Как записать игру",
             Self::HelpBenchmarkText => {
-                "Выберите игру и PresentMon executable. Укажите продолжительность и запустите захват от имени администратора. Затем импортируйте и проверьте реальный CSV."
+                "Запустите игру и выберите её в списке. Проверьте путь к PresentMon, задайте длительность и нажмите «Начать запись». Вернитесь в игру. После завершения нажмите «Проанализировать запись»."
             }
             Self::HelpMetrics => "Как читать показатели",
             Self::HelpMetricsText => {
-                "Average FPS показывает среднюю частоту кадров. 1% и 0.1% Low отражают худшие участки. P95/P99 frametime описывают хвост задержек, а variance показывает разброс."
+                "Средний FPS показывает, сколько кадров в секунду выводит игра. 1% Low и 0,1% Low помогают заметить просадки. P99 — время, за которое укладываются 99% кадров. Меньшее время обычно означает более плавную игру."
             }
-            Self::HelpOptimizer => "Почему применяется кандидат",
+            Self::HelpOptimizer => "Как выбирается схема питания",
             Self::HelpOptimizerText => {
-                "Кандидат предлагается только после обнаружения совместимого механизма. Значение, риск и исходное состояние должны быть проверены до применения."
+                "Для сравнения повторите одну сцену при одинаковой нагрузке. WinOpt проверит частоту кадров и задержки. Если замеры не подтверждают улучшение, оставьте исходную схему."
             }
-            Self::HelpRegistry => "Безопасность Registry",
+            Self::HelpRegistry => "Как вернуть исходное значение реестра",
             Self::HelpRegistryText => {
-                "Перед изменением сохраняются hive, key, value name, тип и точное значение. После apply выполняется проверка. Откат восстанавливает exact original state."
+                "Перед записью WinOpt сохраняет исходное значение и его тип, затем проверяет результат. Для отмены откройте «Восстановление» и проверьте незавершённые операции."
             }
-            Self::FrametimeGraph => "График frametime",
-            Self::P95Frametime => "P95 frametime",
-            Self::P99Frametime => "P99 frametime",
-            Self::FrametimeVariance => "Разброс frametime",
+            Self::FrametimeGraph => "Время кадра",
+            Self::P95Frametime => "Время кадра P95",
+            Self::P99Frametime => "Время кадра P99",
+            Self::FrametimeVariance => "Разброс времени кадра",
         }
     }
 
@@ -342,7 +342,7 @@ impl TextKey {
             }
             Self::HelpMetrics => "How to read metrics",
             Self::HelpMetricsText => {
-                "Average FPS measures mean frame rate. 1% and 0.1% Low expose weak sections. P95/P99 frametime describe tail latency and variance describes spread."
+                "Average FPS measures mean frame rate. 1% and 0.1% Low expose weak sections. P95/Время кадра P99 describe tail latency and variance describes spread."
             }
             Self::HelpOptimizer => "Why a candidate is proposed",
             Self::HelpOptimizerText => {
@@ -353,8 +353,8 @@ impl TextKey {
                 "Before apply, WinOpt stores hive, key, value name, type and exact value. Verification follows apply and rollback restores the exact original state."
             }
             Self::FrametimeGraph => "Frametime graph",
-            Self::P95Frametime => "P95 frametime",
-            Self::P99Frametime => "P99 frametime",
+            Self::P95Frametime => "Время кадра P95",
+            Self::P99Frametime => "Время кадра P99",
             Self::FrametimeVariance => "Frametime variance",
         }
     }

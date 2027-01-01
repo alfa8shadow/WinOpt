@@ -163,6 +163,36 @@ impl Runner {
 }
 
 impl Editor {
+    pub(crate) fn start_auto(
+        &mut self,
+        path: &str,
+        p: &PerformanceProfile,
+        db: &str,
+    ) -> io::Result<()> {
+        self.session = Some(Runner::start(path, p, true, Some(db))?);
+        self.status.clear();
+        Ok(())
+    }
+    pub(crate) fn stop_auto(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.pipe.take();
+        }
+    }
+    pub(crate) fn auto_status(&self, ru: bool) -> &str {
+        match &self.session {
+            Some(s) if s.pipe.is_none() => {
+                if ru {
+                    "Остановка…"
+                } else {
+                    "Stopping…"
+                }
+            }
+            Some(s) if s.state == State::Ended => State::Waiting.text(ru),
+            Some(s) => s.state.text(ru),
+            None => &self.status,
+        }
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.session.is_some()
     }

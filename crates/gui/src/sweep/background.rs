@@ -322,7 +322,7 @@ impl WinOptApp {
             "CPU changes are relative to the baseline. Reviewing a job does not change priority."
         });
         let mut needs_refresh = game.is_none_or(|g| g.started == 0);
-        let can_review = !self.capture_running && !self.busy();
+        let can_review = !self.capture_running && !self.busy() && !self.automatic_active();
         for job in jobs {
             let Some((index, row)) = self
                 .benchmark_processes
@@ -350,6 +350,7 @@ impl WinOptApp {
                     )
                     .clicked()
                 {
+                    self.manual = true;
                     self.sweep.choose_measured_job(index);
                     self.selected_section = Section::Optimizer;
                 }

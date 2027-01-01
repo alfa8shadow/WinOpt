@@ -205,18 +205,20 @@ fn command_belongs_to_executable(command: &str, expected_file_name: &std::ffi::O
         (&command[..separator], command[separator..].trim())
     };
 
-    Path::new(executable)
-        .file_name()
-        .is_some_and(|file_name| file_name.eq_ignore_ascii_case(expected_file_name))
-        && {
-            let arguments: Vec<_> = arguments.split_ascii_whitespace().collect();
-            arguments
+    Path::new(executable).file_name().is_some_and(|file_name| {
+        file_name.eq_ignore_ascii_case(expected_file_name)
+            || (expected_file_name.eq_ignore_ascii_case("WinOpt.exe")
+                && file_name.eq_ignore_ascii_case("winopt-gui.exe")
+                && arguments == format!("{BACKGROUND_ARGUMENT} {OWNERSHIP_ARGUMENT}"))
+    }) && {
+        let arguments: Vec<_> = arguments.split_ascii_whitespace().collect();
+        arguments
+            .iter()
+            .any(|argument| argument.eq_ignore_ascii_case(BACKGROUND_ARGUMENT))
+            && arguments
                 .iter()
-                .any(|argument| argument.eq_ignore_ascii_case(BACKGROUND_ARGUMENT))
-                && arguments
-                    .iter()
-                    .any(|argument| argument.eq_ignore_ascii_case(OWNERSHIP_ARGUMENT))
-        }
+                .any(|argument| argument.eq_ignore_ascii_case(OWNERSHIP_ARGUMENT))
+    }
 }
 
 #[cfg(test)]
@@ -225,18 +227,26 @@ mod tests {
 
     #[test]
     fn startup_command_quotes_executable_paths_with_spaces() {
-        let executable = Path::new(r"C:\Program Files\WinOpt\winopt-gui.exe");
+        let executable = Path::new(r"C:\Program Files\WinOpt\WinOpt.exe");
         assert_eq!(
             startup_command(executable),
-            r#""C:\Program Files\WinOpt\winopt-gui.exe" --background --winopt-startup-id=winopt-v1"#
+            r#""C:\Program Files\WinOpt\WinOpt.exe" --background --winopt-startup-id=winopt-v1"#
         );
     }
 
     #[test]
     fn ownership_check_accepts_only_the_same_executable_and_background_flag() {
-        let executable_name = std::ffi::OsStr::new("winopt-gui.exe");
+        let executable_name = std::ffi::OsStr::new("WinOpt.exe");
+        assert!(command_belongs_to_executable(
+            r#""C:\Apps\WinOpt\WinOpt.exe" --background --winopt-startup-id=winopt-v1"#,
+            executable_name
+        ));
         assert!(command_belongs_to_executable(
             r#""C:\Apps\WinOpt\winopt-gui.exe" --background --winopt-startup-id=winopt-v1"#,
+            executable_name
+        ));
+        assert!(!command_belongs_to_executable(
+            r#""C:\Apps\WinOpt\winopt-gui.exe" --diag --background --winopt-startup-id=winopt-v1"#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
@@ -244,15 +254,15 @@ mod tests {
             executable_name
         ));
         assert!(!command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\winopt-gui.exe" --help --winopt-startup-id=winopt-v1"#,
+            r#""C:\Apps\WinOpt\WinOpt.exe" --help --winopt-startup-id=winopt-v1"#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\winopt-gui.exe""#,
+            r#""C:\Apps\WinOpt\WinOpt.exe""#,
             executable_name
         ));
         assert!(!command_belongs_to_executable(
-            r#""C:\Apps\WinOpt\winopt-gui.exe" --background"#,
+            r#""C:\Apps\WinOpt\WinOpt.exe" --background"#,
             executable_name
         ));
     }

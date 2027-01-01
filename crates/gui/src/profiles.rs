@@ -89,18 +89,67 @@ impl Editor {
 impl WinOptApp {
     pub(super) fn profiles(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
-        self.heading(
-            ui,
-            self.localizer.text(TextKey::Profiles),
-            self.localizer.text(TextKey::ProfilesDescription),
-        );
+        self.introduction(ui, self.localizer.text(TextKey::ProfilesDescription));
         let tr = |a: &'static str, b: &'static str| if ru { a } else { b };
+        if self.automatic_active() {
+            ui.label(self.tr(
+                "Сейчас работает игровой режим. Перед сменой профиля остановите его.",
+                "Stop game mode before switching profiles.",
+            ));
+            if ui
+                .button(self.tr("К игровому режиму", "Open game mode"))
+                .clicked()
+            {
+                self.manual = false;
+                self.selected_section = Section::Optimizer;
+            }
+            return;
+        }
         let idle = !self.busy();
         let edit = &mut self.profile_editor;
         if let Some(session) = &mut edit.session {
             session.controls(ui, ru);
             return;
         }
+        ui.label(tr(
+            "Перетащите сюда приложение (.exe) для нового профиля или готовый профиль (.json).",
+            "Drop an application (.exe) for a new profile or an existing profile (.json) here.",
+        ));
+        if let Some(path) = ui
+            .ctx()
+            .input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            edit.temporary = false;
+            edit.reviewed = None;
+            edit.status.clear();
+            self.profile_approved = false;
+            if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+            {
+                edit.exe = path.display().to_string();
+                edit.name = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                edit.path.clear();
+                edit.plan.clear();
+            } else if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+            {
+                edit.path = path.display().to_string();
+                edit.preview(load_profile(&path), ru);
+            } else {
+                edit.status = tr(
+                    "Нужен файл .exe или .json.",
+                    "Choose an .exe or .json file.",
+                )
+                .into();
+            }
+        }
+        ui.heading(tr("Файл профиля", "Profile file"));
         ui.label(tr("Путь к файлу .json", "Path to .json file"));
         if ui.text_edit_singleline(&mut edit.path).changed() {
             self.profile_approved = false;
@@ -112,6 +161,16 @@ impl WinOptApp {
             self.profile_approved = false;
             edit.temporary = false;
             edit.preview(load_profile(edit.path.trim()), ru);
+        }
+        if edit.path.is_empty()
+            && ui
+                .button(tr("Подставить имя нового файла", "Suggest a new file name"))
+                .clicked()
+        {
+            match unix_ms() {
+                Ok(t) => edit.path = format!("winopt-profile-{t}.json"),
+                Err(e) => edit.status = e,
+            }
         }
         let json_path = Path::new(edit.path.trim())
             .extension()
@@ -142,6 +201,7 @@ impl WinOptApp {
                 }
             },
         );
+        ui.add_space(12.);
         let title = tr("Создать профиль программы", "Create application profile");
         egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
             ui.label(tr("Название профиля","Profile name"));
@@ -324,14 +384,8 @@ impl WinOptApp {
             };
             self.power_target_guid = guid;
             self.power_approved = true;
-            self.apply_power_plan_from_gui();
-            self.profile_editor.status = self.power_error.clone().unwrap_or_else(|| {
-                tr(
-                    "Схема проверена. Откат доступен в оптимизаторе.",
-                    "Power plan verified. Restore is available in Optimizer.",
-                )
-                .into()
-            });
+            edit.status.clear();
+            self.run_action(Some(Action::Power));
         }
     }
 }

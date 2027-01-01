@@ -70,29 +70,29 @@ launch, the application shows its main window instead of remaining invisible.
 ## Diagnostic CLI
 
 ```powershell
-cargo run -p winopt-diag
-cargo run -p winopt-diag -- --json
-cargo run -p winopt-diag -- --processes
-cargo run -p winopt-diag -- --power-status
-cargo run -p winopt-diag -- --benchmark .\capture.csv
-cargo run -p winopt-diag -- --benchmark .\capture.json --format json
-cargo run -p winopt-diag -- --restore-db .\winopt-transactions.db
+cargo run -p winopt-gui -- --diag
+cargo run -p winopt-gui -- --diag --json
+cargo run -p winopt-gui -- --diag --processes
+cargo run -p winopt-gui -- --diag --power-status
+cargo run -p winopt-gui -- --diag --benchmark .\capture.csv
+cargo run -p winopt-gui -- --diag --benchmark .\capture.json --format json
+cargo run -p winopt-gui -- --diag --restore-db .\winopt-transactions.db
 ```
 
 Controlled power-plan commands:
 
 ```powershell
-cargo run -p winopt-diag -- --power-status
-cargo run -p winopt-diag -- --power-set <GUID> --approved --database .\winopt.db
-cargo run -p winopt-diag -- --power-restore <transaction-id> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --power-status
+cargo run -p winopt-gui -- --diag --power-set <GUID> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --power-restore <transaction-id> --approved --database .\winopt.db
 ```
 
 Registry inspection and reversible registry writes:
 
 ```powershell
-cargo run -p winopt-diag -- --registry-status HKCU <key> <value>
-cargo run -p winopt-diag -- --registry-set HKCU <key> <value> dword <number> --approved --database .\winopt.db
-cargo run -p winopt-diag -- --registry-restore <transaction-id> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --registry-status HKCU <key> <value>
+cargo run -p winopt-gui -- --diag --registry-set HKCU <key> <value> dword <number> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --registry-restore <transaction-id> --approved --database .\winopt.db
 ```
 
 Every mutation command requires explicit `--approved`. Power-plan changes
@@ -106,7 +106,7 @@ PresentMon capture and experiment runs need an elevated shell where required
 by the installed PresentMon/ETW version:
 
 ```powershell
-cargo run -p winopt-diag -- --capture-presentmon `
+cargo run -p winopt-gui -- --diag --capture-presentmon `
   --executable "C:\Tools\PresentMon\PresentMon.exe" `
   --output .\capture.csv --process-name game.exe --timed 60
 ```
@@ -114,7 +114,7 @@ cargo run -p winopt-diag -- --capture-presentmon `
 A repeated experiment with an explicit candidate power plan:
 
 ```powershell
-cargo run -p winopt-diag -- --experiment-run `
+cargo run -p winopt-gui -- --diag --experiment-run `
   --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
   --timed 30 --repetitions 3 --settle-seconds 10 `
@@ -135,7 +135,7 @@ The CLI can test the existing power schemes returned by powercfg and
 select a measured winner:
 
 ```powershell
-cargo run -p winopt-diag -- --automatic-run --enabled --approved `
+cargo run -p winopt-gui -- --diag --automatic-run --enabled --approved `
   --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --database .\winopt.db `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10

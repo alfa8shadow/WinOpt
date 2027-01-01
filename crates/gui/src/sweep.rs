@@ -1,6 +1,6 @@
 use super::*;
 mod background;
-mod epp;
+pub(super) mod epp;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -567,7 +567,7 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     }
     let coverage = &r["coverage"];
     if coverage["duration_ok"] == false || coverage["consistent"] == false {
-        ui.colored_label(egui::Color32::YELLOW, if ru {
+        ui.colored_label(ui.visuals().warn_fg_color, if ru {
             "Длительность записи или метки кадров расходятся с измерениями. Повторите запись в той же сцене. Привязка нагрузки отключена."
         } else {
             "Capture duration or frame timestamps disagree with measurements. Repeat the same scene. Load matching is disabled."
@@ -749,8 +749,8 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
 }
 
 pub(super) fn runner() -> std::io::Result<Command> {
-    let exe = std::env::current_exe()?.with_file_name("winopt-diag.exe");
-    let cmd = Command::new(exe);
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("--diag");
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;

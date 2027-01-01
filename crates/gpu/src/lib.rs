@@ -26,6 +26,12 @@ pub struct GpuSample {
     pub utilization_percent: Option<u32>,
     pub memory: Option<GpuMemorySample>,
     pub temperature_celsius: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_mw: Option<u32>,
     pub unsupported_metrics: Vec<String>,
 }
 
@@ -193,6 +199,13 @@ fn probe_nvml_device(nvml: &Nvml, index: u32) -> Option<GpuSample> {
         utilization_percent,
         memory,
         temperature_celsius,
+        graphics_mhz: device
+            .clock_info(nvml_wrapper::enum_wrappers::device::Clock::Graphics)
+            .ok(),
+        memory_mhz: device
+            .clock_info(nvml_wrapper::enum_wrappers::device::Clock::Memory)
+            .ok(),
+        power_mw: device.power_usage().ok(),
         unsupported_metrics,
     })
 }
@@ -306,6 +319,9 @@ fn parse_wmi_adapters(value: &serde_json::Value) -> Vec<GpuSample> {
                 utilization_percent: None,
                 memory,
                 temperature_celsius: None,
+                graphics_mhz: None,
+                memory_mhz: None,
+                power_mw: None,
                 unsupported_metrics,
             })
         })
@@ -323,6 +339,9 @@ mod tests {
             utilization_percent: None,
             memory: None,
             temperature_celsius: None,
+            graphics_mhz: None,
+            memory_mhz: None,
+            power_mw: None,
             unsupported_metrics: vec![
                 "utilization_percent".to_owned(),
                 "temperature_celsius".to_owned(),
@@ -388,6 +407,9 @@ mod tests {
                     used_bytes: None,
                 }),
                 temperature_celsius: None,
+                graphics_mhz: None,
+                memory_mhz: None,
+                power_mw: None,
                 unsupported_metrics: vec![
                     "utilization_percent".to_owned(),
                     "temperature_celsius".to_owned(),
@@ -403,6 +425,9 @@ mod tests {
                 used_bytes: Some(4 * 1024 * 1024 * 1024),
             }),
             temperature_celsius: Some(65),
+            graphics_mhz: None,
+            memory_mhz: None,
+            power_mw: None,
             unsupported_metrics: Vec::new(),
         }];
 

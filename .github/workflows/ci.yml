@@ -26,6 +26,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - name: Verify standalone WinOpt release build
+        shell: pwsh
+        run: ./scripts/package-release.ps1
       - name: Install unzip for cargo-audit
         shell: pwsh
         run: |
@@ -36,6 +39,13 @@ jobs:
         with:
           tool: cargo-audit
       - run: cargo audit
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        with:
+          name: WinOpt-windows-x64
+          path: release/portable/WinOpt.exe
+          if-no-files-found: error
+          retention-days: 7
       - name: Persist resolved Cargo.lock on codex development branches
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/')
         shell: pwsh

@@ -10,8 +10,8 @@ mod target;
 
 use anyhow::{Context, Result, bail};
 
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, path::PathBuf};
 use sysinfo::{ProcessesToUpdate, System};
 use winopt_benchmark::{FpsRecord, PresentMonCapture, PresentMonFormat};
 use winopt_cpu::{CpuProbe, SysinfoCpuProbe};
@@ -41,8 +41,8 @@ fn cancelled() -> bool {
 fn cancel() {
     CANCELLED.store(true, std::sync::atomic::Ordering::Release);
 }
-fn main() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
+/// Run once in a dedicated process, before window, tray or logging setup.
+pub fn run(args: Vec<String>) -> Result<()> {
     if matches!(
         args.first().map(String::as_str),
         Some(
@@ -102,7 +102,7 @@ fn main() -> Result<()> {
         Some("--capture-presentmon") => capture_presentmon(&args[1..]),
         Some("--cancel-empty-intent") => {
             if args.len() != 4 || args[3] != "--approved" {
-                bail!("usage: winopt-diag --cancel-empty-intent <file> <id> --approved");
+                bail!("usage: WinOpt.exe --diag --cancel-empty-intent <file> <id> --approved");
             }
             Storage::cancel_empty_intent(&args[1], &args[2], unix_ms()?)?;
             println!("Empty intent cancelled. Windows settings unchanged.");
@@ -237,7 +237,7 @@ fn diagnostics_text() -> Result<()> {
 
 fn capture_presentmon(args: &[String]) -> Result<()> {
     let executable = option_value(args, "--executable")
-        .context("usage: winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv> [--process-name <game.exe>] [--process-id <pid>] [--timed <seconds>]")?;
+        .context("usage: WinOpt.exe --diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv> [--process-name <game.exe>] [--process-id <pid>] [--timed <seconds>]")?;
     let output = option_value(args, "--output")
         .context("--capture-presentmon requires --output <capture.csv>")?;
     if option_text(args, "--process-name").is_some() && option_text(args, "--process-id").is_some()
@@ -343,10 +343,9 @@ fn capture_presentmon(args: &[String]) -> Result<()> {
 }
 
 fn benchmark_report(args: &[String]) -> Result<()> {
-    let path = args
-        .first()
-        .map(PathBuf::from)
-        .context("usage: winopt-diag --benchmark <PresentMon.csv|json> [--format csv|json]")?;
+    let path = args.first().map(PathBuf::from).context(
+        "usage: WinOpt.exe --diag --benchmark <PresentMon.csv|json> [--format csv|json]",
+    )?;
     let mut format = None;
     let (mut pid, mut chain) = (None, None);
     let mut index = 1;
@@ -416,7 +415,7 @@ fn restore_report(args: &[String]) -> Result<()> {
     let path = args
         .first()
         .map(PathBuf::from)
-        .context("usage: winopt-diag --restore-db <existing-transaction-database>")?;
+        .context("usage: WinOpt.exe --diag --restore-db <existing-transaction-database>")?;
     if args.len() != 1 {
         bail!("--restore-db accepts exactly one database path");
     }
@@ -1176,7 +1175,7 @@ fn candidate_list() -> Result<()> {
 fn registry_status(args: &[String]) -> Result<()> {
     let hive = args
         .first()
-        .context("usage: winopt-diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>")?;
+        .context("usage: WinOpt.exe --diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>")?;
     let key = args
         .get(1)
         .context("registry-status requires a registry key")?;
@@ -1193,7 +1192,7 @@ fn registry_status(args: &[String]) -> Result<()> {
 fn registry_set(args: &[String]) -> Result<()> {
     let hive = args
         .first()
-        .context("usage: winopt-diag --registry-set <hive> <key> <value> <kind> <value> --approved --database <file>")?;
+        .context("usage: WinOpt.exe --diag --registry-set <hive> <key> <value> <kind> <value> --approved --database <file>")?;
     let key = args.get(1).context("registry-set requires a key")?;
     let value_name = args.get(2).context("registry-set requires a value name")?;
     let kind = args.get(3).context("registry-set requires a kind")?;
@@ -1242,7 +1241,7 @@ fn registry_set(args: &[String]) -> Result<()> {
 
 fn registry_restore(args: &[String]) -> Result<()> {
     let transaction_id = args.first().context(
-        "usage: winopt-diag --registry-restore <transaction-id> --approved --database <file>",
+        "usage: WinOpt.exe --diag --registry-restore <transaction-id> --approved --database <file>",
     )?;
     if !args.iter().any(|argument| argument == "--approved") {
         bail!("registry restoration requires --approved");
@@ -1293,7 +1292,7 @@ fn parse_registry_data(kind: &str, value: &str) -> Result<RegistryData, Registry
 fn profile_load(args: &[String]) -> Result<()> {
     let path = args
         .first()
-        .context("usage: winopt-diag --profile-load <profile.json>")?;
+        .context("usage: WinOpt.exe --diag --profile-load <profile.json>")?;
     let profile = load_profile(path)?;
     println!("{}", serde_json::to_string_pretty(&profile)?);
     Ok(())
@@ -1302,7 +1301,7 @@ fn profile_load(args: &[String]) -> Result<()> {
 fn profile_detect(args: &[String]) -> Result<()> {
     let directory = args
         .first()
-        .context("usage: winopt-diag --profile-detect <profile-directory>")?;
+        .context("usage: WinOpt.exe --diag --profile-detect <profile-directory>")?;
     let directory = PathBuf::from(directory);
     if !directory.is_dir() {
         bail!("profile directory does not exist: {}", directory.display());
@@ -1364,7 +1363,7 @@ fn profile_detect(args: &[String]) -> Result<()> {
 
 fn profile_apply(args: &[String]) -> Result<()> {
     let path = args.first().context(
-        "usage: winopt-diag --profile-apply <profile.json> --approved --database <file>",
+        "usage: WinOpt.exe --diag --profile-apply <profile.json> --approved --database <file>",
     )?;
     let profile = load_profile(path)?;
     if !args.iter().any(|argument| argument == "--approved") {
@@ -1402,9 +1401,9 @@ fn power_set_report(args: &[String]) -> Result<serde_json::Value> {
     change_plan(args, false)
 }
 fn change_plan(args: &[String], temporary: bool) -> Result<serde_json::Value> {
-    let target = args
-        .first()
-        .context("usage: winopt-diag --power-set <balanced|GUID> --approved --database <file>")?;
+    let target = args.first().context(
+        "usage: WinOpt.exe --diag --power-set <balanced|GUID> --approved --database <file>",
+    )?;
     let target = winopt_power::resolve_target(target);
     let approved = args.iter().any(|argument| argument == "--approved");
     let expected_current = option_text(args, "--expected-current");
@@ -1568,7 +1567,7 @@ fn power_restore(args: &[String]) -> Result<()> {
 
 fn power_restore_report(args: &[String]) -> Result<serde_json::Value> {
     let transaction_id = args.first().context(
-        "usage: winopt-diag --power-restore <transaction-id> --approved --database <file>",
+        "usage: WinOpt.exe --diag --power-restore <transaction-id> --approved --database <file>",
     )?;
     let approved = args.iter().any(|argument| argument == "--approved");
     let database = option_value(args, "--database")
@@ -1644,55 +1643,55 @@ fn print_help() -> Result<()> {
 
 fn usage() -> &'static str {
     "WinOpt commands:
-  winopt-diag                       Print live CPU, memory, hardware and OS information
-  winopt-diag --json                Print live diagnostics as JSON
-  winopt-diag --game-load --process-id <pid> [--gpu] [--expect-game <start-unix-s> <name>] [--timed <2..120>]
-  winopt-diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
-  winopt-diag --benchmark <file> [--process-id <pid>] [--swap-chain <address>]
-  winopt-diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
+  WinOpt.exe --diag                       Print live CPU, memory, hardware and OS information
+  WinOpt.exe --diag --json                Print live diagnostics as JSON
+  WinOpt.exe --diag --game-load --process-id <pid> [--gpu] [--expect-game <start-unix-s> <name>] [--timed <2..120>]
+  WinOpt.exe --diag --quick-check --presentmon <PresentMon.exe> --process-id <pid> [--expect-game <start-unix-s> <name>] [--capture-dir <dir>] [--timed <10..120>]
+  WinOpt.exe --diag --benchmark <file> [--process-id <pid>] [--swap-chain <address>]
+  WinOpt.exe --diag --capture-presentmon --executable <PresentMon.exe> --output <capture.csv>
                                     [--process-name <game.exe>|--process-id <pid>] [--timed <seconds>]
-  winopt-diag --compare-workload <file.json>  Compare paired metrics (read-only)
-  winopt-diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
-  winopt-diag --restore-db <file>   Inspect pending records in an existing database
-  winopt-diag --power-status        List Windows power plans and the active plan
-  winopt-diag --cpu-epp-trial <0..100> [--seconds 60] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> --approved --database <file>]
-  winopt-diag --cpu-epp-trial <0..100> --study --until-exit <pid> <start-unix-s> <name> --measure-presentmon <exe>
+  WinOpt.exe --diag --compare-workload <file.json>  Compare paired metrics (read-only)
+  WinOpt.exe --diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
+  WinOpt.exe --diag --restore-db <file>   Inspect pending records in an existing database
+  WinOpt.exe --diag --power-status        List Windows power plans and the active plan
+  WinOpt.exe --diag --cpu-epp-trial <0..100> [--seconds 60] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> --approved --database <file>]
+  WinOpt.exe --diag --cpu-epp-trial <0..100> --study --until-exit <pid> <start-unix-s> <name> --measure-presentmon <exe>
                                     [--max-fps-loss <0..10>] [--expected-ac <0..100> --approved --database <file>]
-  winopt-diag --power-set <balanced|GUID> --approved --database <file>
+  WinOpt.exe --diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction
-  winopt-diag --power-restore <transaction-id> --approved --database <file>
+  WinOpt.exe --diag --power-restore <transaction-id> --approved --database <file>
                                     Restore the original power plan from a transaction
-  winopt-diag --profiles             List built-in optimization profile definitions
-  winopt-diag --profile-load <file>  Import and inspect a JSON profile
-  winopt-diag --counters             Windows DPC, paging, disk queues and per-process GPU memory
-  winopt-diag --compare-activity <idle.json> <game.json>  Compare activity windows on one PC
-  winopt-diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
-  winopt-diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
-  winopt-diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--measure-presentmon <exe>] [--approved]
+  WinOpt.exe --diag --profiles             List built-in optimization profile definitions
+  WinOpt.exe --diag --profile-load <file>  Import and inspect a JSON profile
+  WinOpt.exe --diag --counters             Windows DPC, paging, disk queues and per-process GPU memory
+  WinOpt.exe --diag --compare-activity <idle.json> <game.json>  Compare activity windows on one PC
+  WinOpt.exe --diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
+  WinOpt.exe --diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
+  WinOpt.exe --diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--measure-presentmon <exe>] [--approved]
                                     Preview or temporarily lower a supported background job to BelowNormal
-  winopt-diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
-  winopt-diag --profile-detect <dir> Detect exact executable-path matches (read-only)
-  winopt-diag --profile-apply <file> --approved --database <file>
-  winopt-diag --processes            List running executable processes
-  winopt-diag --candidates           List discovered reversible optimization candidates
-  winopt-diag --presentmon-status [--executable <PresentMon.exe>]
-  winopt-diag --knowledge           List public optimization knowledge entries
-  winopt-diag --automatic-status [--enabled] [--policy conservative|low-risk|balanced]
-  winopt-diag --automatic-run --enabled --approved --presentmon <PresentMon.exe>
+  WinOpt.exe --diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
+  WinOpt.exe --diag --profile-detect <dir> Detect exact executable-path matches (read-only)
+  WinOpt.exe --diag --profile-apply <file> --approved --database <file>
+  WinOpt.exe --diag --processes            List running executable processes
+  WinOpt.exe --diag --candidates           List discovered reversible optimization candidates
+  WinOpt.exe --diag --presentmon-status [--executable <PresentMon.exe>]
+  WinOpt.exe --diag --knowledge           List public optimization knowledge entries
+  WinOpt.exe --diag --automatic-status [--enabled] [--policy conservative|low-risk|balanced]
+  WinOpt.exe --diag --automatic-run --enabled --approved --presentmon <PresentMon.exe>
                                     (--process-name <game.exe>|--process-id <pid>)
                                     --database <file> [--policy conservative|low-risk|balanced]
                                     [--max-fps-loss <0..10>] [--max-candidates <1..8>] [--timed <seconds>]
                                     [--repetitions <3..10>] [--settle-seconds <1..120>]
                                     [--capture-dir <directory>]
-  winopt-diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
+  WinOpt.exe --diag --experiment-run --presentmon <PresentMon.exe> (--process-name <game.exe>|--process-id <pid>)
                                     --candidate-power-plan <balanced|GUID> [--timed <seconds>] [--repetitions <3..10>]
                                     [--settle-seconds <1..120>] [--capture-dir <directory>]
                                     --approved [--database <file>]
-  winopt-diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>
-  winopt-diag --registry-set <hive> <key> <value> <dword|qword|sz|expand_sz|binary> <value>
+  WinOpt.exe --diag --registry-status <HKCU|HKLM|HKCR|HKU> <key> <value>
+  WinOpt.exe --diag --registry-set <hive> <key> <value> <dword|qword|sz|expand_sz|binary> <value>
                                       --approved --database <file>
-  winopt-diag --registry-restore <transaction-id> --approved --database <file>
-  winopt-diag --help                Show this help
+  WinOpt.exe --diag --registry-restore <transaction-id> --approved --database <file>
+  WinOpt.exe --diag --help                Show this help
 
 Power-plan commands change Windows state only with --approved; diagnostics remain read-only."
 }

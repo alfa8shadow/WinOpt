@@ -1,18 +1,20 @@
 # WinOpt CLI
 
+Launch WinOpt.exe without arguments for the desktop. Use the same binary for diagnostics. In PowerShell, pipe the output of the Windows GUI build, e.g. `.\WinOpt.exe --diag --json | Out-String`.
+
 All mutation commands require explicit approval.
 
 ```powershell
-cargo run -p winopt-diag
-cargo run -p winopt-diag -- --json
-cargo run -p winopt-diag -- --presentmon-status
-cargo run -p winopt-diag -- --processes
-cargo run -p winopt-diag -- --candidates
-cargo run -p winopt-diag -- --power-status
-cargo run -p winopt-diag -- --profile-detect .\profiles
-cargo run -p winopt-diag -- --benchmark .\capture.csv
-cargo run -p winopt-diag -- --automatic-status --enabled --policy balanced
-cargo run -p winopt-diag -- --automatic-run --enabled --approved `
+cargo run -p winopt-gui -- --diag
+cargo run -p winopt-gui -- --diag --json
+cargo run -p winopt-gui -- --diag --presentmon-status
+cargo run -p winopt-gui -- --diag --processes
+cargo run -p winopt-gui -- --diag --candidates
+cargo run -p winopt-gui -- --diag --power-status
+cargo run -p winopt-gui -- --diag --profile-detect .\profiles
+cargo run -p winopt-gui -- --diag --benchmark .\capture.csv
+cargo run -p winopt-gui -- --diag --automatic-status --enabled --policy balanced
+cargo run -p winopt-gui -- --diag --automatic-run --enabled --approved `
   --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --database .\winopt.db `
   --policy balanced --max-candidates 4 --timed 30 --repetitions 3 --settle-seconds 10
@@ -21,7 +23,7 @@ cargo run -p winopt-diag -- --automatic-run --enabled --approved `
 ## Game-profile detection
 
 Place versioned profile JSON files in a directory and run
-`winopt-diag --profile-detect <directory>`. WinOpt scans running processes
+`WinOpt.exe --diag --profile-detect <directory>`. WinOpt scans running processes
 and matches only exact full executable paths (case-insensitive). Invalid
 profiles are reported instead of being silently loaded. Detection is
 read-only: a match never applies a profile. Apply a selected profile
@@ -86,16 +88,16 @@ all-settings Windows optimizer.
 Power-plan changes:
 
 ```powershell
-cargo run -p winopt-diag -- --power-set <GUID> --approved --database .\winopt.db
-cargo run -p winopt-diag -- --power-restore <transaction-id> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --power-set <GUID> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --power-restore <transaction-id> --approved --database .\winopt.db
 ```
 
 Registry changes:
 
 ```powershell
-cargo run -p winopt-diag -- --registry-status HKCU <key> <value>
-cargo run -p winopt-diag -- --registry-set HKCU <key> <value> dword <number> --approved --database .\winopt.db
-cargo run -p winopt-diag -- --registry-restore <transaction-id> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --registry-status HKCU <key> <value>
+cargo run -p winopt-gui -- --diag --registry-set HKCU <key> <value> dword <number> --approved --database .\winopt.db
+cargo run -p winopt-gui -- --diag --registry-restore <transaction-id> --approved --database .\winopt.db
 ```
 
 ## Select a stream in a saved file
@@ -106,7 +108,7 @@ even if the game has since exited. The same filters are available under
 **Process and swap chain selection** on the desktop Benchmark page.
 
 ```powershell
-.\winopt-diag.exe --benchmark .\capture.csv --process-id <recorded-pid> --swap-chain "<SwapChainAddress>"
+.\WinOpt.exe --diag --benchmark .\capture.csv --process-id <recorded-pid> --swap-chain "<SwapChainAddress>"
 ```
 
 Omit the swap chain if the process has only one. Matching is case-insensitive.
@@ -124,14 +126,14 @@ return a nonzero help status. A compatible option list does not guarantee
 ETW access or any frames from the selected game.
 
 ```powershell
-cargo run -p winopt-diag -- --presentmon-status --executable "C:\Tools\PresentMon\PresentMon.exe"
+cargo run -p winopt-gui -- --diag --presentmon-status --executable "C:\Tools\PresentMon\PresentMon.exe"
 ```
 
 For recording, use an elevated PowerShell session, a fresh CSV path and
 the PID of the running game. WinOpt does not request elevation automatically.
 
 ```powershell
-cargo run -p winopt-diag -- --capture-presentmon `
+cargo run -p winopt-gui -- --diag --capture-presentmon `
   --executable "C:\Tools\PresentMon\PresentMon.exe" `
   --output .\capture.csv --process-id <pid> --timed 60
 ```
@@ -151,7 +153,7 @@ Run from an elevated PowerShell session. Choose the candidate GUID explicitly
 from `--power-status`; WinOpt does not select a power plan silently.
 
 ```powershell
-cargo run -p winopt-diag -- --experiment-run `
+cargo run -p winopt-gui -- --diag --experiment-run `
   --presentmon "C:\Tools\PresentMon\PresentMon.exe" `
   --process-name game.exe --candidate-power-plan <GUID> `
   --timed 30 --repetitions 3 --settle-seconds 10 `
@@ -204,7 +206,7 @@ $study = @('--cpu-epp-trial', '<candidate>', '--study',
   '--until-exit', '<pid>', '<start-unix-s>', '<game.exe>',
   '--measure-presentmon', 'C:\Tools\PresentMon\PresentMon.exe',
   '--max-fps-loss', '1')
-.\winopt-diag.exe @study
+.\WinOpt.exe --diag @study
 ```
 
 Check `original_ac`, the target, AC supply and Balanced status. To explicitly
@@ -212,7 +214,7 @@ authorize the series, replace the placeholder with that original value and
 supply a persistent journal. Use the same arguments as in the preview.
 
 ```powershell
-.\winopt-diag.exe @study --expected-ac <original_ac> --database .\winopt.db --approved
+.\WinOpt.exe --diag @study --expected-ac <original_ac> --database .\winopt.db --approved
 ```
 
 Return to the game within 15 seconds. Each capture follows five seconds

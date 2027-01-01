@@ -3643,6 +3643,7 @@ dependencies = [
  "tracing-subscriber",
  "tray-icon",
  "winopt-benchmark",
+ "winopt-diag",
  "winopt-gpu",
  "winopt-hardware",
  "winopt-i18n",

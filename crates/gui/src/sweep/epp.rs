@@ -41,6 +41,7 @@ impl Request {
 }
 
 pub(super) struct Panel {
+    verified: bool,
     target: u8,
     seconds: u64,
     until_exit: bool,
@@ -54,6 +55,7 @@ pub(super) struct Panel {
 impl Default for Panel {
     fn default() -> Self {
         Self {
+            verified: false,
             target: 15,
             seconds: 60,
             until_exit: false,
@@ -178,6 +180,7 @@ impl Panel {
             if request.study_budget.is_none()
                 && let Some(end) = restored(&request, old, bytes)
             {
+                self.verified = true;
                 let reason = end["reason"].as_str().unwrap_or_default();
                 if request.recorder.is_some()
                     && reason == "completed"
@@ -297,6 +300,45 @@ impl Panel {
 }
 
 impl Sweep {
+    fn launch_trial(&mut self, request: &Request, expected: Option<u8>) -> std::io::Result<()> {
+        runner().and_then(|mut cmd| {
+            request.configure(&mut cmd, expected);
+            self.start(cmd)
+        })
+    }
+    pub(crate) fn simple_start(
+        &mut self,
+        row: &ProcessRow,
+        db: String,
+        expected: Option<u8>,
+    ) -> std::io::Result<()> {
+        let request = Request {
+            study_budget: None,
+            target: 15,
+            seconds: 600,
+            database: db,
+            recorder: None,
+            process: Some((row.pid, row.started, row.name.clone())),
+        };
+        self.launch_trial(&request, expected)?;
+        self.epp.pending = Some((request, expected));
+        self.approved = false;
+        self.epp.verified = false;
+        Ok(())
+    }
+    pub(crate) fn simple_review(&self) -> Option<u8> {
+        self.epp.reviewed.as_ref().map(|(_, old)| *old)
+    }
+    pub(crate) fn simple_verified(&self) -> bool {
+        self.epp.verified
+    }
+    pub(crate) fn simple_status(&self) -> &str {
+        &self.status
+    }
+    pub(crate) fn simple_stop(&mut self) {
+        self.pipe.take();
+    }
+
     pub(super) fn epp_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -471,10 +513,7 @@ impl Sweep {
             .add_enabled(!capturing && !db.is_empty(), egui::Button::new(label))
             .clicked()
         {
-            let launch = runner().and_then(|mut cmd| {
-                request.configure(&mut cmd, expected);
-                self.start(cmd)
-            });
+            let launch = self.launch_trial(&request, expected);
             match launch {
                 Ok(()) => {
                     self.epp.pending = Some((request, expected));

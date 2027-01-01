@@ -102,7 +102,7 @@ fn create_icon() -> Result<Icon, String> {
         .map_err(|error| format!("could not create the WinOpt tray bitmap: {error}"))
 }
 
-fn create_icon_pixels(size: usize) -> Vec<u8> {
+pub(super) fn create_icon_pixels(size: usize) -> Vec<u8> {
     let mut pixels = vec![0_u8; size * size * 4];
     let radius = 6_i32;
 
@@ -123,7 +123,7 @@ fn create_icon_pixels(size: usize) -> Vec<u8> {
                 0
             };
             if dx == 0 || dy == 0 || dx * dx + dy * dy <= radius * radius {
-                set_pixel(&mut pixels, size, x, y, [105, 20, 45, 255]);
+                set_pixel(&mut pixels, size, x, y, [30, 34, 43, 255]);
             }
         }
     }
@@ -152,7 +152,7 @@ fn draw_line(pixels: &mut [u8], size: usize, start: (i32, i32), end: (i32, i32))
                     size,
                     x + offset_x,
                     y + offset_y,
-                    [255, 242, 245, 255],
+                    [255, 137, 105, 255],
                 );
             }
         }
