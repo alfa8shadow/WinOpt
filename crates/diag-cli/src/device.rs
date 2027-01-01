@@ -135,60 +135,20 @@ fn condition(before: Power, after: Power) -> &'static str {
     }
 }
 
-#[cfg(windows)]
-fn system_times() -> Option<[u64; 3]> {
-    let (idle, kernel, user) = winsafe::GetSystemTimes().ok()?;
-    Some([idle.into(), kernel.into(), user.into()])
-}
-
-// GetSystemTimes includes idle ticks in kernel time. Above 64 processors
-// the result only represents the caller's primary processor group.
-#[cfg(any(windows, test))]
-fn busy_percent(start: [u64; 3], end: [u64; 3]) -> Option<f32> {
-    let idle = end[0].checked_sub(start[0])?;
-    let kernel = end[1].checked_sub(start[1])?;
-    let user = end[2].checked_sub(start[2])?;
-    let total = kernel.checked_add(user)?;
-    if total == 0 || idle > kernel {
-        return None;
-    }
-    Some((100.0 * (total - idle) as f64 / total as f64) as f32)
-}
-
-#[test]
-fn kernel_ticks_include_idle() {
-    assert_eq!(busy_percent([5, 10, 1], [80, 90, 21]), Some(25.0));
-    assert_eq!(busy_percent([5, 10, 1], [5, 10, 1]), None);
-    assert_eq!(busy_percent([5, 10, 1], [2, 15, 2]), None);
-    assert_eq!(busy_percent([0; 3], [8, 7, 9]), None);
-}
-
 pub fn check() -> Result<Value> {
     let before = power();
     let mut system = System::new()?;
     system.refresh_cpu_usage();
-    #[cfg(windows)]
-    let ticks = system_times();
+    let mut counter = winopt_telemetry::CpuCounter::start();
     let start = Instant::now();
     std::thread::sleep(Duration::from_secs(1));
     system.refresh_cpu_usage();
     let elapsed = start.elapsed().as_secs_f64();
-    #[cfg(windows)]
-    let usage = ticks
-        .zip(system_times())
-        .and_then(|(a, b)| busy_percent(a, b));
+    let cpu = counter.sample(&system);
     system.refresh_memory();
     let total = system.total_memory();
     let available = system.available_memory();
-    let cpu = system.global_cpu_usage();
     let threads = system.cpus().len();
-    let cpu = (threads > 0 && (0.0..=100.0).contains(&cpu)).then_some(cpu);
-    #[cfg(windows)]
-    let cpu = if (1..=64).contains(&threads) {
-        usage.or(cpu.filter(|v| *v > 0.))
-    } else {
-        cpu
-    };
     let after = power();
     let topology = winopt_cpu::topology_summary().ok().map(|t| {
         json!({

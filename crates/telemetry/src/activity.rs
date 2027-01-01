@@ -82,6 +82,7 @@ pub fn observe_with_samples(
         );
     };
     refresh(&mut system);
+    let mut counter = super::CpuCounter::start();
     let initial: std::collections::BTreeSet<_> = system
         .processes()
         .values()
@@ -134,7 +135,9 @@ pub fn observe_with_samples(
         }
         history.push(Window {
             elapsed_s,
-            cpu_percent: system.global_cpu_usage(),
+            cpu_percent: counter
+                .sample(&system)
+                .ok_or_else(|| std::io::Error::other("CPU counter unavailable"))?,
             busiest_core_percent: system.cpus().iter().map(|c| c.usage()).fold(0., f32::max),
             available_bytes: system.available_memory(),
             total_bytes: system.total_memory(),

@@ -104,17 +104,16 @@ impl WinOptApp {
             .and_then(|s| s.frequency)
             .map_or_else(|| "—".into(), |mhz| format!("{mhz} MHz"));
         row(ui, self.tr("Частота CPU 0", "CPU 0 clock"), freq);
-        let values = cpu.map_or(&[][..], |c| c.per_core_usage_percent.as_slice());
+        let values = cpu.map_or(&[][..], |c| c.visible_threads());
         threads(ui, values, count);
-        if self.readings.len() >= 4
-            && self.readings.iter().rev().take(4).all(|s| {
-                s.telemetry.as_ref().is_ok_and(|t| {
-                    t.cpu.usage_percent == 0.
-                        && t.cpu.per_core_usage_percent.iter().all(|v| *v == 0.)
-                })
-            })
-        {
-            ui.colored_label(ui.visuals().warn_fg_color,self.tr("Счётчики CPU возвращают только нули","CPU counters report only zeros")).on_hover_text(self.tr("Проверьте доступность счётчиков производительности Windows. Значения показаны как получены.","Check Windows performance counter availability. Readings are shown as reported."));
+        if cpu.is_some() && values.is_empty() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                self.tr(
+                    "Загрузка отдельных потоков недоступна",
+                    "Individual thread readings unavailable",
+                ),
+            );
         }
         if detail {
             muted(
@@ -396,7 +395,7 @@ impl WinOptApp {
         let count = cpu.map_or(self.hardware.cpu.logical_processors, |c| {
             c.logical_processors
         });
-        let values = cpu.map_or(&[][..], |c| c.per_core_usage_percent.as_slice());
+        let values = cpu.map_or(&[][..], |c| c.visible_threads());
         let click = heading_link(
             ui,
             Section::Cpu,
@@ -421,13 +420,7 @@ impl WinOptApp {
                 .cpu
                 .physical_cores
                 .map_or_else(|| "—".into(), |n| n.to_string());
-            let zeros = self.readings.len() >= 4
-                && self.readings.iter().rev().take(4).all(|s| {
-                    s.telemetry.as_ref().is_ok_and(|t| {
-                        t.cpu.usage_percent == 0.
-                            && t.cpu.per_core_usage_percent.iter().all(|v| *v == 0.)
-                    })
-                });
+            let zeros = cpu.is_some() && values.is_empty();
             let response = self.metric(
                 ui,
                 self.tr("Загрузка", "Utilization"),
@@ -438,8 +431,8 @@ impl WinOptApp {
                 ui.painter()
                     .circle_filled(response.rect.center(), 3., ui.visuals().warn_fg_color);
                 response.on_hover_text(self.tr(
-                    "Счётчики CPU возвращают только нули",
-                    "CPU counters report only zeros",
+                    "Загрузка отдельных потоков недоступна",
+                    "Individual thread readings unavailable",
                 ));
             }
             for (label, v) in [

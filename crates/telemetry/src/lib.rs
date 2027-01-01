@@ -1,3 +1,5 @@
+mod counter;
+pub use counter::CpuCounter;
 use serde::{Deserialize, Serialize};
 use std::{
     thread,
@@ -10,6 +12,30 @@ pub struct CpuSample {
     pub usage_percent: f32,
     pub logical_processors: usize,
     pub per_core_usage_percent: Vec<f32>,
+}
+impl CpuSample {
+    /// An all-zero vector cannot explain non-zero aggregate CPU time.
+    /// Preserve the raw readings for diagnostics but never infer a distribution.
+    pub fn visible_threads(&self) -> &[f32] {
+        if self.usage_percent > 0. && self.per_core_usage_percent.iter().all(|v| *v == 0.) {
+            &[]
+        } else {
+            &self.per_core_usage_percent
+        }
+    }
+}
+#[test]
+fn distinguish_idle_from_missing_thread_counters() {
+    let mut cpu = CpuSample {
+        usage_percent: 0.,
+        logical_processors: 2,
+        per_core_usage_percent: vec![0., 0.],
+    };
+    assert_eq!(cpu.visible_threads().len(), 2);
+    cpu.usage_percent = 7.;
+    assert!(cpu.visible_threads().is_empty());
+    cpu.per_core_usage_percent[1] = 14.;
+    assert_eq!(cpu.visible_threads(), [0., 14.]);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +79,7 @@ pub enum TelemetryError {
 const DISK_STORAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct TelemetrySampler {
+    counter: CpuCounter,
     system: System,
     disks: Disks,
     last_disk_refresh: Instant,
@@ -81,6 +108,7 @@ impl TelemetrySampler {
             DiskRefreshKind::nothing().with_storage().with_io_usage(),
         )?;
         Ok(Self {
+            counter: CpuCounter::start(),
             system,
             disks,
             last_disk_refresh: now,
@@ -127,7 +155,10 @@ impl TelemetrySampler {
             return Err(TelemetryError::NoCpuData);
         }
 
-        let usage_percent = self.system.global_cpu_usage();
+        let usage_percent = self
+            .counter
+            .sample(&self.system)
+            .ok_or(TelemetryError::NoCpuData)?;
         if !usage_percent.is_finite() {
             return Err(TelemetryError::InvalidCpuUsage(usage_percent));
         }

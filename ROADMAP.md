@@ -4,6 +4,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Share Windows aggregate CPU time sampling across the dashboard, device check and activity windows. Suppress inconsistent all-zero thread bars in the GUI. Per-thread attribution still requires working Windows counters.
+
 - [x] Read-only CPU architecture, physical core count, visible logical processors, observed SMT and Intel hybrid flag. No per-core type inference or affinity writes.
 - [x] Optional load-aware background priority in focused sessions. Sample held process CPU times on the existing heartbeat, gate each selected job independently and reset on focus loss. Fixed mode and timed comparisons remain separate.
 - [ ] Validate the experimental 50% / 20% thread thresholds against unchanged and fixed priority in alternating repeatable runs. Record game frame tails, job completion time, helper overhead, power and thermal conditions. Do not enable by default without independent confirmation.
