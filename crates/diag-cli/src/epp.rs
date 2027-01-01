@@ -17,7 +17,7 @@ struct Options<'a> {
     process: Option<GameProcess>,
     proposed: u8,
     seconds: u64,
-    while_playing: bool,
+    untimed: bool,
     approval: Option<(u8, &'a str)>,
 }
 
@@ -34,6 +34,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let mut recorder = None;
     let (mut study, mut budget) = (false, None);
     let mut while_playing = false;
+    let mut until_stopped = false;
     let mut process = None;
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
@@ -92,6 +93,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             "--approved" if !approved => approved = true,
             "--cancel-on-eof" if !eof => eof = true,
             "--while-playing" if !while_playing => while_playing = true,
+            "--until-stopped" if !until_stopped => until_stopped = true,
             _ => anyhow::bail!("unexpected or repeated argument {flag}"),
         }
     }
@@ -104,6 +106,11 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         !while_playing || (process.is_some() && eof && recorder.is_none() && seconds.is_none()),
         "game sessions require a process and cancellation pipe, without a timer or measurement"
     );
+    ensure!(
+        !until_stopped || (eof && process.is_none() && recorder.is_none() && seconds.is_none()),
+        "untimed profiles require a cancellation pipe and no game, measurement or timer"
+    );
+    let untimed = while_playing || until_stopped;
     let seconds = seconds.unwrap_or(60);
     ensure!(
         (10..=600).contains(&seconds),
@@ -124,7 +131,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         process,
         proposed,
         seconds,
-        while_playing,
+        untimed,
         approval,
     })
 }
@@ -206,7 +213,7 @@ pub fn run(args: &[String]) -> Result<()> {
         process,
         proposed,
         seconds,
-        while_playing,
+        untimed,
         approval,
     } = parse(args)?;
     if let Some(exe) = recorder {
@@ -222,7 +229,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .as_ref()
         .map(|p| (p.pid, p.started, p.name.as_str()));
     let still_running = || process.as_ref().is_none_or(|p| p.verify().is_ok());
-    let timer = (!while_playing).then_some(seconds);
+    let timer = (!untimed).then_some(seconds);
     let Some((expected, path)) = approval else {
         if let Some(budget) = study_budget {
             println!(
@@ -309,14 +316,14 @@ pub fn run(args: &[String]) -> Result<()> {
                 return;
             }
             let duration = Duration::from_secs(seconds);
-            while while_playing || start.elapsed() < duration {
+            while untimed || start.elapsed() < duration {
                 for _ in 0..4 {
                     if cancelled() {
                         reason = "cancelled";
                         return;
                     }
                     std::thread::sleep(
-                        if while_playing {Duration::from_millis(250)}else{Duration::from_millis(250).min(duration.saturating_sub(start.elapsed()))},
+                        if untimed {Duration::from_millis(250)}else{Duration::from_millis(250).min(duration.saturating_sub(start.elapsed()))},
                     );
                 }
                 if !still_running() {
@@ -380,9 +387,19 @@ fn preview_and_approval_are_distinct() {
             "15 --until-exit 2 3 game.exe --while-playing --cancel-on-eof"
         ))
         .unwrap()
-        .while_playing
+        .untimed
     );
+    assert!(
+        parse(&args("80 --until-stopped --cancel-on-eof"))
+            .unwrap()
+            .untimed
+    );
+    assert!(!parse(&args("80")).unwrap().untimed);
     for s in [
+        "80 --until-stopped",
+        "80 --until-stopped --cancel-on-eof --seconds 60",
+        "80 --until-stopped --cancel-on-eof --until-exit 2 3 game.exe",
+        "80 --until-stopped --cancel-on-eof --until-stopped",
         "15 --while-playing --cancel-on-eof",
         "15 --until-exit 2 3 game.exe --while-playing",
         "15 --until-exit 2 3 game.exe --while-playing --cancel-on-eof --seconds 60",

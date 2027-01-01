@@ -93,8 +93,8 @@ impl WinOptApp {
         let tr = |a: &'static str, b: &'static str| if ru { a } else { b };
         if self.automatic_active() {
             ui.label(self.tr(
-                "Сейчас работает игровой режим. Перед сменой профиля остановите его.",
-                "Stop game mode before switching profiles.",
+                "Сначала выключите активный профиль в разделе «Оптимизация».",
+                "Stop optimization before switching profiles.",
             ));
             if ui
                 .button(self.tr("К игровому режиму", "Open game mode"))

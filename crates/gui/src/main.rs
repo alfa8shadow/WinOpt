@@ -932,8 +932,8 @@ impl WinOptApp {
         self.introduction(ui, self.tr("Выберите игру для записи или перетащите сюда готовый файл PresentMon (.csv или .json).","Choose a running game or drop a PresentMon capture here (.csv or .json)."));
         if self.automatic_active() {
             ui.label(self.tr(
-                "Для новой записи остановите игровой режим в оптимизации.",
-                "Stop game mode before starting a new capture.",
+                "Для новой записи выключите активный профиль в разделе «Оптимизация».",
+                "Stop optimization before starting a new capture.",
             ));
         }
         if !self.capture_running
@@ -1528,6 +1528,50 @@ impl WinOptApp {
         ));
     }
 
+    #[cfg(windows)]
+    fn startup_control(&mut self, ui: &mut egui::Ui) {
+        let russian = self.localizer.language() == Language::Russian;
+        let can_change_startup = self.tray.is_some() || self.startup_enabled;
+        let mut desired = self.startup_enabled;
+        let label = if russian {
+            "Запускать WinOpt вместе с Windows (в свёрнутом виде)"
+        } else {
+            "Start WinOpt with Windows (hidden in the tray)"
+        };
+        if ui
+            .add_enabled(can_change_startup, egui::Checkbox::new(&mut desired, label))
+            .changed()
+        {
+            match startup::set_enabled(desired) {
+                Ok(status) => {
+                    self.startup_enabled = status.enabled;
+                    self.startup_status_text =
+                        status.warning(self.localizer.language() == Language::Russian);
+                }
+                Err(error) => {
+                    self.startup_enabled = startup::status()
+                        .map(|status| status.enabled)
+                        .unwrap_or(false);
+                    self.startup_status_text = Some(error);
+                }
+            }
+        }
+
+        if let Some(status) = &self.startup_status_text {
+            if status.contains("os error 5") {
+                ui.colored_label(ui.visuals().warn_fg_color,self.tr("Windows запретила доступ к автозапуску. Вы можете запускать WinOpt вручную.","Windows denied startup access. You can still start WinOpt manually.")).on_hover_text(status);
+            } else {
+                ui.colored_label(ui.visuals().warn_fg_color, status);
+            }
+        }
+        if self.tray.is_none() {
+            ui.label(if russian {
+                "Автозапуск недоступен, пока не удалось создать значок системного трея."
+            } else {
+                "Startup cannot be enabled until the system-tray icon can be created."
+            });
+        }
+    }
     fn settings(&mut self, ui: &mut egui::Ui) {
         let russian_ui = self.localizer.language() == Language::Russian;
         if self.prefs.expert {
@@ -1591,8 +1635,8 @@ impl WinOptApp {
             ui.heading(self.tr("Параметр реестра", "Registry setting"));
             if self.automatic_active() {
                 ui.label(self.tr(
-                    "Остановите игровой режим перед изменением реестра.",
-                    "Stop game mode before editing the registry.",
+                    "Перед изменением реестра выключите активный профиль оптимизации.",
+                    "Stop optimization before editing the registry.",
                 ));
             } else {
                 let tr = |ru, en| if russian_ui { ru } else { en };
@@ -1672,46 +1716,7 @@ impl WinOptApp {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
 
-            let can_change_startup = self.tray.is_some() || self.startup_enabled;
-            let mut desired = self.startup_enabled;
-            let label = if russian {
-                "Запускать WinOpt вместе с Windows (в свёрнутом виде)"
-            } else {
-                "Start WinOpt with Windows (hidden in the tray)"
-            };
-            if ui
-                .add_enabled(can_change_startup, egui::Checkbox::new(&mut desired, label))
-                .changed()
-            {
-                match startup::set_enabled(desired) {
-                    Ok(status) => {
-                        self.startup_enabled = status.enabled;
-                        self.startup_status_text =
-                            status.warning(self.localizer.language() == Language::Russian);
-                    }
-                    Err(error) => {
-                        self.startup_enabled = startup::status()
-                            .map(|status| status.enabled)
-                            .unwrap_or(false);
-                        self.startup_status_text = Some(error);
-                    }
-                }
-            }
-
-            if let Some(status) = &self.startup_status_text {
-                if status.contains("os error 5") {
-                    ui.colored_label(ui.visuals().warn_fg_color,self.tr("Windows запретила доступ к автозапуску. Вы можете запускать WinOpt вручную.","Windows denied startup access. You can still start WinOpt manually.")).on_hover_text(status);
-                } else {
-                    ui.colored_label(ui.visuals().warn_fg_color, status);
-                }
-            }
-            if self.tray.is_none() {
-                ui.label(if russian {
-                    "Автозапуск недоступен, пока не удалось создать значок системного трея."
-                } else {
-                    "Startup cannot be enabled until the system-tray icon can be created."
-                });
-            }
+            self.startup_control(ui);
         }
 
         #[cfg(not(windows))]

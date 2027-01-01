@@ -4,6 +4,11 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Verify that an older recovery journal cannot overwrite a newer conflicting EPP value in a separate database with an injected provider.
+
+- [x] Support untimed work, performance, gaming and energy-saving AC profiles with optional one-shot timers, verified resume and separate Windows sign-in control.
+- [x] Inject failures at all six EPP read boundaries for an energy-saving session and check retained snapshots and write counts.
+
 - [x] Offer gaming and timed AC CPU presets with automatic journal management, optional sliders and inline help.
 
 - [x] Package GUI, diagnostics and the Intel PresentMon 2.6.1 console in one Windows x64 file. Verify standalone recorder capabilities and cleanup in Windows CI.

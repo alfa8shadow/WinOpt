@@ -318,6 +318,138 @@ mod tests {
     }
 
     #[test]
+    fn read_failure_at_each_boundary_of_energy_saving_session() {
+        struct Fault {
+            inner: Fake,
+            reads: u8,
+            fail_at: u8,
+        }
+        impl Provider for Fault {
+            fn read(&mut self) -> Result<u8, RestoreError> {
+                self.reads += 1;
+                if self.reads == self.fail_at {
+                    Err(RestoreError::Unverified)
+                } else {
+                    self.inner.read()
+                }
+            }
+            fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+                self.inner.write(value)
+            }
+        }
+        // Original, pre-write guard, readback, both rollback guards, final readback.
+        for fail_at in 1..=6 {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut provider = Fault {
+                inner: Fake {
+                    value: 33,
+                    writes: vec![],
+                    fail_first: false,
+                },
+                reads: 0,
+                fail_at,
+            };
+            let t = Trial {
+                id: "saving",
+                original: 33,
+                proposed: 80,
+                started_ms: 1,
+            };
+            let outcome = t.execute(
+                &mut db,
+                &mut provider,
+                || true,
+                || assert!(fail_at >= 4),
+                || 2,
+            );
+            assert!(outcome.is_err());
+            let expected: &[u8] = match fail_at {
+                1 | 2 => &[],
+                4 | 5 => &[80],
+                _ => &[80, 33],
+            };
+            assert_eq!(provider.inner.writes, expected);
+            let pending = db.pending_transactions().unwrap();
+            if fail_at >= 4 {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].snapshots[0].original_value, json!(33));
+                assert_eq!(pending[0].state, TransactionState::Failed);
+            } else {
+                assert!(pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stale_journal_cannot_undo_a_different_profiles_change() {
+        // Simulate two interrupted runs in different journals against the same AC setting.
+        fn interrupted(old: u8, new: u8) -> Storage {
+            let mut db = Storage::open_in_memory().unwrap();
+            let old = json!(old);
+            let new = json!(new);
+            db.create_change(
+                &winopt_rollback::TransactionIntent {
+                    transaction_id: "session".into(),
+                    created_at_unix_ms: 1,
+                    description: "CPU profile".into(),
+                },
+                KEY,
+                &old,
+                &new,
+            )
+            .unwrap();
+            db.record_setting_operation(
+                "session",
+                SettingOperationInput {
+                    setting_id: KEY,
+                    original_value: &old,
+                    proposed_value: &new,
+                    applied_value: Some(&new),
+                    status: "applied_verified",
+                    recorded_at_unix_ms: 2,
+                },
+            )
+            .unwrap();
+            db.mark_verified("session", 2).unwrap();
+            db
+        }
+        fn recover(db: &mut Storage, provider: &mut Fake) -> Result<Value, RestoreError> {
+            let record = db.get_transaction("session")?.unwrap();
+            db.begin_saved_restore(&record, 3)?;
+            let op = &record.operations[0];
+            let values = (&op.original_value, &op.proposed_value);
+            finish_log(
+                db,
+                "session",
+                KEY,
+                values,
+                4,
+                vec![],
+                restore(values.0, values.1, provider),
+            )
+        }
+        let mut earlier = interrupted(40, 15);
+        let mut later = interrupted(15, 80);
+        let mut provider = Fake {
+            value: 80,
+            writes: vec![],
+            fail_first: false,
+        };
+        assert!(matches!(
+            recover(&mut earlier, &mut provider),
+            Err(RestoreError::Conflict)
+        ));
+        assert!(provider.writes.is_empty());
+        assert_eq!(recover(&mut later, &mut provider).unwrap(), json!(15));
+        assert_eq!(provider.writes, [15]);
+        assert!(later.pending_transactions().unwrap().is_empty());
+        let unresolved = earlier.pending_transactions().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].operations[0].status, "restore_conflict");
+        assert_eq!(unresolved[0].snapshots[0].original_value, json!(40));
+    }
+
+    #[test]
     fn abrupt_exit_preserves_reviewable_trial() {
         use std::{env, fs, process};
         const CHILD: &str = "WINOPT_TEST_ABRUPT_EPP";

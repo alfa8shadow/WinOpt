@@ -19,26 +19,35 @@ fn rule() -> io::Result<PathBuf> {
 pub(super) fn journal() -> io::Result<PathBuf> {
     Ok(Preferences::path()?.with_file_name("automatic.db"))
 }
-fn rule_value(old: u8, target: u8) -> Value {
-    json!({"rule":"games-balanced-ac-v2","original":old,"target":target})
+fn rule_value(old: u8, plan: Plan) -> Value {
+    json!({"rule":"profile-balanced-ac-v3","mode":plan.mode.key(),"original":old,"target":plan.target})
 }
-
 fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
     let v: Value = serde_json::from_slice(data).ok()?;
     let old = u8::try_from(v["original"].as_u64()?).ok()?;
-    let mut plan = Mode::Games.preset();
-    plan.target = u8::try_from(v["target"].as_u64()?).ok()?;
-    let legacy = json!({"rule":"games-balanced-ac-v1","original":old,"target":15});
-    (plan.valid()
-        && old > plan.target
-        && old <= 100
-        && (v == legacy || v == rule_value(old, plan.target)))
-    .then_some((old, plan))
+    let target = u8::try_from(v["target"].as_u64()?).ok()?;
+    let legacy = v == json!({"rule":"games-balanced-ac-v1","original":old,"target":15})
+        || v == json!({"rule":"games-balanced-ac-v2","original":old,"target":target});
+    let mode = if legacy {
+        Mode::Games
+    } else {
+        Mode::ALL.into_iter().find(|mode| v["mode"] == mode.key())?
+    };
+    let plan = Plan {
+        target,
+        ..mode.preset()
+    };
+    (plan.valid() && old <= 100 && plan.improves(old) && (legacy || v == rule_value(old, plan)))
+        .then_some((old, plan))
 }
-fn save_rule(rule_data: Option<(u8, u8)>) -> io::Result<()> {
+fn save_rule(rule_data: Option<(u8, Plan)>) -> io::Result<()> {
     let path = rule()?;
-    if let Some((old, target)) = rule_data {
-        preferences::write_file(&path, &serde_json::to_vec(&rule_value(old, target))?)
+    if let Some((old, plan)) = rule_data {
+        let data = serde_json::to_vec(&rule_value(old, plan))?;
+        if !plan.remember || read_rule(&data) != Some((old, plan)) {
+            return Err(io::Error::other("invalid profile"));
+        }
+        preferences::write_file(&path, &data)
     } else {
         match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -154,7 +163,7 @@ impl Worker {
 fn eligibility(plan: Plan, v: &Value) -> Result<u8, Status> {
     if v["preview"] != true
         || v["measured"] != false
-        || v["seconds"] != plan.seconds()
+        || v.get("seconds") != Some(&json!(plan.seconds()))
         || v["proposed_ac"] != plan.target
         || v.get("until_exit") != Some(&Value::Null)
     {
@@ -167,7 +176,7 @@ fn eligibility(plan: Plan, v: &Value) -> Result<u8, Status> {
         return Err(Status::Battery);
     }
     match v["original_ac"].as_u64() {
-        Some(n) if n <= u64::from(plan.target) => Err(Status::Already),
+        Some(n) if n <= 100 && !plan.improves(n as u8) => Err(Status::Already),
         Some(n) if n <= 100 => Ok(n as u8),
         _ => Err(Status::Unavailable),
     }
@@ -186,13 +195,13 @@ fn inspect(plan: Plan) -> Result<u8, Status> {
     }
     let out = sweep::runner()
         .and_then(|mut cmd| {
-            cmd.args([
-                "--cpu-epp-trial",
-                &plan.target.to_string(),
-                "--seconds",
-                &plan.seconds().to_string(),
-            ])
-            .output()
+            cmd.args(["--cpu-epp-trial", &plan.target.to_string()]);
+            if let Some(seconds) = plan.seconds() {
+                cmd.arg("--seconds").arg(seconds.to_string());
+            } else {
+                cmd.args(["--until-stopped", "--cancel-on-eof"]);
+            }
+            cmd.output()
         })
         .map_err(|_| Status::Unavailable)?;
     if !out.status.success() {
@@ -207,10 +216,8 @@ fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
     if plan.automatic() != game.is_some() {
         return false;
     }
-    let (identity, seconds) = match game {
-        Some(p) => (json!([p.pid, p.started, p.name]), Value::Null),
-        None => (Value::Null, json!(plan.seconds())),
-    };
+    let identity = game.map_or(Value::Null, |p| json!([p.pid, p.started, p.name]));
+    let seconds = json!(plan.seconds());
     v["trial"].as_str().is_some_and(|s| !s.is_empty())
         && v["applied_ac"] == plan.target
         && v["measured"] == false
@@ -220,8 +227,22 @@ fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
 fn restored(first: &Value, last: &Value, old: u8) -> bool {
     last["trial"] == first["trial"] && last["restored_ac_epp"] == old && last["reason"].is_string()
 }
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    Done,
+    PowerChanged,
+}
+fn session_end(plan: Plan, last: &Value) -> io::Result<End> {
+    match last["reason"].as_str() {
+        Some("power_changed") if plan.minutes == 0 => Ok(End::PowerChanged),
+        Some("process_lost") if plan.automatic() => Ok(End::Done),
+        Some("completed") if plan.minutes > 0 => Ok(End::Done),
+        Some("cancelled" | "power_changed" | "output_closed") => Ok(End::Done),
+        _ => Err(io::Error::other("unexpected profile termination")),
+    }
+}
 impl Worker {
-    fn apply(&self, old: u8, game: Option<(&ProcessRow, &'static str)>) -> io::Result<()> {
+    fn apply(&self, old: u8, game: Option<(&ProcessRow, &'static str)>) -> io::Result<End> {
         let db = journal()?;
         if let Some(dir) = db.parent() {
             fs::create_dir_all(dir)?;
@@ -239,18 +260,24 @@ impl Worker {
         .arg(db);
         if let Some((p, _)) = game {
             cmd.args([
-                "--while-playing",
                 "--until-exit",
                 &p.pid.to_string(),
                 &p.started.to_string(),
                 &p.name,
             ]);
+        }
+        if let Some(seconds) = self.plan.seconds() {
+            cmd.arg("--seconds").arg(seconds.to_string());
         } else {
-            cmd.arg("--seconds").arg(self.plan.seconds().to_string());
+            cmd.arg(if game.is_some() {
+                "--while-playing"
+            } else {
+                "--until-stopped"
+            });
         }
         self.state(Status::Starting)?;
         if self.cancelled() {
-            return Ok(());
+            return Ok(End::Done);
         }
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -274,7 +301,7 @@ impl Worker {
             if !restored(&first, &last, old) || lines.next().is_some() {
                 return Err(invalid());
             }
-            Ok(())
+            session_end(self.plan, &last)
         })();
         drop(pipe);
         let status = child.wait()?;
@@ -296,8 +323,35 @@ impl Worker {
             value
         };
         if !automatic {
-            self.apply(old, None).map_err(|_| Status::Interrupted)?;
-            return Ok(Status::Restored);
+            let mut check = resume.is_some();
+            loop {
+                if self.cancelled() {
+                    return Ok(Status::Idle);
+                }
+                if check {
+                    if winopt_diag::detect_ac_power_status() != Some(true) {
+                        self.state(Status::Battery)
+                            .map_err(|_| Status::Unavailable)?;
+                        while winopt_diag::detect_ac_power_status() != Some(true) {
+                            if !matches!(
+                                self.rx.recv_timeout(Duration::from_secs(8)),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            ) {
+                                return Ok(Status::Idle);
+                            }
+                        }
+                    }
+                    match inspect(self.plan) {
+                        Ok(v) if v == old => {}
+                        Ok(_) | Err(Status::Already) => return Err(Status::Changed),
+                        Err(e) => return Err(e),
+                    }
+                }
+                match self.apply(old, None).map_err(|_| Status::Interrupted)? {
+                    End::Done => return Ok(Status::Restored),
+                    End::PowerChanged => check = true,
+                }
+            }
         }
         let mut system = System::new().map_err(|_| Status::Unavailable)?;
         let mut previous = None;
@@ -341,15 +395,21 @@ impl Worker {
             };
             if let Some((game, title)) = active {
                 let id = (game.pid, game.started);
-                if previous != Some(id) {
+                if winopt_diag::detect_ac_power_status() != Some(true) {
+                    state = Status::Battery;
+                } else if previous != Some(id) {
                     match inspect(self.plan) {
                         Ok(v) if v == old => {
                             if self.cancelled() {
                                 return Ok(Status::Idle);
                             }
-                            self.apply(old, Some((&game, title)))
+                            let end = self
+                                .apply(old, Some((&game, title)))
                                 .map_err(|_| Status::Interrupted)?;
-                            previous = Some(id);
+                            if self.plan.minutes > 0 {
+                                return Ok(Status::Restored);
+                            }
+                            previous = (end == End::Done).then_some(id);
                             last = None;
                             state = Status::WatchingAgain;
                         }
@@ -397,13 +457,14 @@ impl Pilot {
         pilot
     }
     fn launch(&mut self, ctx: &egui::Context, plan: Plan, resume: Option<u8>) {
-        if self.running() || !plan.valid() {
+        if self.running() || !plan.valid() || (self.saved && resume.is_none()) {
             return;
         }
         let (tx, events) = mpsc::channel();
         let (control, rx) = mpsc::channel();
         let automatic = plan.automatic();
         self.current = plan;
+        self.draft = plan;
         let worker = Worker {
             plan,
             tx,
@@ -500,8 +561,8 @@ impl WinOptApp {
         use Status::*;
         let (r, e) = match self.pilot.status {
             Idle => (
-                "Проверка питания и настройка процессора на 10 минут.",
-                "Check power and adjust CPU settings for 10 minutes.",
+                "Проверка питания и настройка процессора без таймера.",
+                "Check power and adjust CPU settings without a timer.",
             ),
             Checking => (
                 "Проверяем питание и настройки Windows…",
@@ -525,7 +586,8 @@ impl WinOptApp {
                     title.map(str::to_owned).unwrap_or_else(|| self
                         .pilot
                         .current
-                        .duration(self.localizer.language() == Language::Russian)),
+                        .title(self.localizer.language() == Language::Russian)
+                        .to_owned()),
                     self.tr(
                         "Режим производительности включён",
                         "Performance mode is active"
@@ -553,12 +615,12 @@ impl WinOptApp {
                 "Balanced plan required. Current plan unchanged.",
             ),
             Already => (
-                "Процессор уже настроен на производительность. Изменения не нужны.",
-                "CPU already favors performance. No changes needed.",
+                "Текущая настройка уже соответствует цели профиля.",
+                "Current setting already meets the profile goal.",
             ),
             Changed => (
-                "Настройки изменились. Выключите авторежим и включите его снова.",
-                "Settings changed. Turn automatic mode off and back on.",
+                "Настройки изменились. Выключите профиль и включите его снова.",
+                "Settings changed. Turn the profile off and back on.",
             ),
             Unavailable => (
                 "Не удалось проверить параметры питания. Проверьте доступ к схеме питания и журналу восстановления.",
@@ -585,8 +647,11 @@ impl WinOptApp {
         ui.spacing_mut().item_spacing = egui::vec2(16., 6.);
         let ru = self.localizer.language() == Language::Russian;
         let tr = |r, e| if ru { r } else { e };
-        let enabled = self.pilot.saved;
-        let busy = self.pilot.running();
+        let enabled = self.pilot.current.automatic()
+            && (self.pilot.saved
+                || (self.pilot.running()
+                    && !matches!(self.pilot.status, Status::Checking | Status::Review(_))));
+        let busy = self.pilot.running() || self.pilot.saved;
         let auto = self.pilot.job.as_ref().is_some_and(|j| j.automatic);
         let available = !self.capture_running
             && !self.busy()
@@ -648,6 +713,7 @@ impl WinOptApp {
                         ui.ctx(),
                         Plan {
                             target: 15,
+                            remember: false,
                             ..Mode::Work.preset()
                         },
                         None,
@@ -728,20 +794,24 @@ impl WinOptApp {
             egui::Frame::new().inner_margin(12).show(ui, |ui| {
                 ui.set_width((ctx.screen_rect().width()-90.).clamp(200.,480.));
                 ui.spacing_mut().item_spacing.y=12.;
-                let duration = if auto {tr("Автоматически","Automatic").to_owned()} else {plan.duration(ru)};
+                let duration=plan.duration(ru);
                 ui.label(RichText::new(format!("{} · {duration}",plan.title(ru))).font(design::bold(20.)));
                 egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-190.).max(80.)).show(ui, |ui| {
-                    ui.label(tr("При питании от сети Windows будет отдавать приоритет скорости процессора для всех программ.","On AC power, Windows will favor CPU performance for all apps."));
+                    ui.label(if plan.mode==Mode::Save{tr("При питании от сети процессор будет экономить энергию во всех программах. Задачи могут выполняться медленнее.","On AC power the CPU will favor energy savings for all apps. Tasks may take longer.")}else{tr("При питании от сети Windows будет отдавать приоритет скорости процессора для всех программ.","On AC power, Windows will favor CPU performance for all apps.")});
                     ui.horizontal_wrapped(|ui| {
                         design::muted(ui,format!("{} · {old} → {}",tr("Энергосбережение процессора","CPU energy preference"),plan.target));
                         presets::explain(ui,tr("Чем меньше число, тем важнее скорость и тем меньше Windows экономит энергию. Это не процент загрузки.","Lower values favor speed over energy savings. This is not CPU usage."));
                     });
                     if auto {
-                        ui.label(tr("WinOpt запомнит выбор и будет проверять запуск игр каждые 8 секунд, в том числе в трее. После выхода из игры или перехода на батарею вернётся исходное значение.","WinOpt remembers this choice and checks for games every 8 seconds, including in the tray. The original value returns on game exit or battery power."));
-                    } else {
-                        ui.label(tr("Исходное значение вернётся по таймеру, при переходе на батарею или остановке профиля.","The original value returns when the timer ends, you switch to battery power or stop the profile."));
+                        ui.label(tr("WinOpt ищет игры раз в 8 секунд. При выходе из игры исходное значение вернётся.","WinOpt checks for games every 8 seconds and restores the original value on game exit."));
                     }
-                    ui.colored_label(ui.visuals().warn_fg_color,tr("Возможны нагрев и шум вентиляторов. Прирост FPS не гарантирован.","Heat and fan noise may increase. FPS gains are not guaranteed."));
+                    if plan.remember {
+                        ui.label(tr("При каждом запуске WinOpt профиль возобновится после проверки исходной настройки.","WinOpt will resume the profile after checking your original setting at each launch."));
+                    }
+                    ui.label(tr("При отключении профиля, переходе на батарею или выходе из WinOpt вернём исходное значение.","Turning off the profile, switching to battery or quitting WinOpt restores the original value."));
+                    if plan.mode!=Mode::Save {
+                        ui.colored_label(ui.visuals().warn_fg_color,tr("Возможны нагрев и шум вентиляторов. Прирост FPS не гарантирован.","Heat and fan noise may increase. FPS gains are not guaranteed."));
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     let p=design::colors(ui);
@@ -753,12 +823,12 @@ impl WinOptApp {
         if cancel || dialog.should_close() {
             self.pilot.stop();
         } else if accept {
-            if auto && save_rule(Some((old, plan.target))).is_err() {
+            if plan.remember && save_rule(Some((old, plan))).is_err() {
                 self.pilot.stop();
                 self.pilot.status = Status::SaveError;
                 return;
             }
-            self.pilot.saved = auto;
+            self.pilot.saved = plan.remember;
             self.restore_report = None;
             if let Ok(path) = journal() {
                 self.restore_database_path = path.display().to_string();
@@ -840,7 +910,7 @@ mod tests {
     }
     #[test]
     fn require_confirmed_power_and_improvement() {
-        let mut p = json!({"preview":true,"measured":false,"seconds":600,"until_exit":null,"proposed_ac":15,"original_ac":33,"balanced_active":true,"ac_power":true});
+        let mut p = json!({"preview":true,"measured":false,"seconds":null,"until_exit":null,"proposed_ac":15,"original_ac":33,"balanced_active":true,"ac_power":true});
         assert_eq!(eligibility(Plan::default(), &p), Ok(33));
         p["ac_power"] = Value::Null;
         assert_eq!(eligibility(Plan::default(), &p), Err(Status::Battery));
@@ -853,7 +923,7 @@ mod tests {
     #[test]
     fn require_matching_trial_and_restore() {
         let a =
-            json!({"trial":"a","measured":false,"applied_ac":15,"seconds":600,"until_exit":null});
+            json!({"trial":"a","measured":false,"applied_ac":15,"seconds":null,"until_exit":null});
         assert!(receipt(
             Plan {
                 target: 15,
@@ -875,7 +945,14 @@ mod tests {
     #[test]
     fn game_rules_preserve_only_supported_slider_values() {
         for target in 0..=100 {
-            let data = rule_value(50, target).to_string();
+            let data = rule_value(
+                50,
+                Plan {
+                    target,
+                    ..Plan::default()
+                },
+            )
+            .to_string();
             let parsed = read_rule(data.as_bytes());
             if (5..=35).contains(&target) && target % 5 == 0 {
                 assert_eq!(
@@ -893,15 +970,39 @@ mod tests {
             }
         }
         for old in [0, 20, 25, 101] {
-            assert_eq!(read_rule(rule_value(old, 25).to_string().as_bytes()), None);
+            assert_eq!(
+                read_rule(
+                    rule_value(
+                        old,
+                        Plan {
+                            target: 25,
+                            ..Plan::default()
+                        }
+                    )
+                    .to_string()
+                    .as_bytes()
+                ),
+                None
+            );
         }
-        let mut extended = rule_value(50, 25);
+        let mut extended = rule_value(
+            50,
+            Plan {
+                target: 25,
+                ..Plan::default()
+            },
+        );
         extended["seconds"] = json!(180);
         assert_eq!(read_rule(extended.to_string().as_bytes()), None);
     }
     #[test]
     fn preview_and_receipt_match_selected_profile() {
-        let plan = Mode::Boost.preset();
+        let plan = Plan {
+            minutes: 3,
+            remember: false,
+            target: 10,
+            ..Mode::Boost.preset()
+        };
         let mut preview = json!({"preview":true,"measured":false,"seconds":180,"until_exit":null,"proposed_ac":10,"original_ac":33,"balanced_active":true,"ac_power":true});
         assert_eq!(eligibility(plan, &preview), Ok(33));
         preview["seconds"] = json!(600);
@@ -930,5 +1031,60 @@ mod tests {
         assert!(!receipt(plan, &a, Some(&game)));
         a["until_exit"][1] = json!(456);
         assert!(!receipt(games, &a, Some(&game)));
+    }
+
+    #[test]
+    fn profiles_are_untimed_and_direction_checked_on_resume() {
+        for mode in Mode::ALL {
+            let plan = mode.preset();
+            assert_eq!(plan.seconds(), None);
+            assert!(plan.valid() && plan.remember);
+            assert_eq!(
+                read_rule(rule_value(50, plan).to_string().as_bytes()),
+                Some((50, plan))
+            );
+            assert_eq!(
+                read_rule(rule_value(plan.target, plan).to_string().as_bytes()),
+                None
+            );
+            assert!(!Plan { minutes: 1, ..plan }.valid());
+        }
+        let save = Mode::Save.preset();
+        assert!(!save.improves(90));
+        assert!(!Mode::Work.preset().improves(10));
+        let mut receipt_data =
+            json!({"trial":"a","measured":false,"applied_ac":80,"seconds":null,"until_exit":null});
+        assert!(receipt(save, &receipt_data, None));
+        receipt_data["seconds"] = json!(60);
+        assert!(!receipt(save, &receipt_data, None));
+        assert_eq!(
+            read_rule(br#"{"rule":"games-balanced-ac-v2","original":33,"target":15}"#),
+            Some((33, Plan::default()))
+        );
+    }
+
+    #[test]
+    fn only_untimed_sessions_resume_after_verified_power_change() {
+        let plan = Mode::Work.preset();
+        let done = json!({"reason":"power_changed"});
+        assert_eq!(session_end(plan, &done).unwrap(), End::PowerChanged);
+        assert_eq!(
+            session_end(
+                Plan {
+                    minutes: 3,
+                    remember: false,
+                    ..plan
+                },
+                &done
+            )
+            .unwrap(),
+            End::Done
+        );
+        assert!(session_end(plan, &json!({"reason":"completed"})).is_err());
+        assert!(session_end(plan, &json!({"reason":"unknown"})).is_err());
+        assert_eq!(
+            session_end(plan, &json!({"reason":"cancelled"})).unwrap(),
+            End::Done
+        );
     }
 }

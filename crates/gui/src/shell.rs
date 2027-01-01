@@ -183,7 +183,10 @@ impl WinOptApp {
                 for (page, text) in [
                     (
                         Optimizer,
-                        self.tr("Настроить игровой режим", "Set up game mode"),
+                        self.tr(
+                            "Выбрать профиль оптимизации",
+                            "Choose an optimization profile",
+                        ),
                     ),
                     (
                         Latency,

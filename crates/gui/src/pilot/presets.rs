@@ -5,17 +5,20 @@ pub(super) enum Mode {
     Games,
     Work,
     Boost,
+    Save,
 }
 
 impl Mode {
     fn title(self, ru: bool) -> &'static str {
         match (self, ru) {
+            (Self::Save, true) => "Энергосбережение",
+            (Self::Save, false) => "Energy saving",
             (Self::Games, true) => "Игры",
             (Self::Games, false) => "Gaming",
             (Self::Work, true) => "Работа",
             (Self::Work, false) => "Work",
-            (Self::Boost, true) => "Быстрый старт",
-            (Self::Boost, false) => "Quick boost",
+            (Self::Boost, true) => "Максимальная производительность",
+            (Self::Boost, false) => "Maximum performance",
         }
     }
     fn description(self, ru: bool) -> &'static str {
@@ -31,21 +34,36 @@ impl Mode {
                 "A moderate setting for editing photos, building projects and other tasks."
             }
             (Self::Boost, true) => {
-                "На короткое время отдаёт больше приоритета скорости процессора."
+                "Самый высокий приоритет скорости. Возможен дополнительный нагрев."
             }
-            (Self::Boost, false) => "Favors processor performance for a short task.",
+            (Self::Boost, false) => "Highest speed preference. May increase heat.",
+            (Self::Save, true) => {
+                "Процессор экономит энергию. Тяжёлые задачи могут занять больше времени."
+            }
+            (Self::Save, false) => "Favors lower power consumption. Heavy tasks may take longer.",
+        }
+    }
+    pub(super) const ALL: [Self; 4] = [Self::Games, Self::Work, Self::Boost, Self::Save];
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Games => "games",
+            Self::Work => "work",
+            Self::Boost => "boost",
+            Self::Save => "save",
         }
     }
     pub(super) fn preset(self) -> Plan {
-        let (target, minutes) = match self {
-            Self::Games => (15, 10),
-            Self::Work => (25, 10),
-            Self::Boost => (10, 3),
+        let target = match self {
+            Self::Games => 15,
+            Self::Work => 25,
+            Self::Boost => 5,
+            Self::Save => 80,
         };
         Plan {
             mode: self,
             target,
-            minutes,
+            minutes: 0,
+            remember: true,
         }
     }
 }
@@ -54,6 +72,7 @@ pub(super) struct Plan {
     pub(super) mode: Mode,
     pub(super) target: u8,
     pub(super) minutes: u8,
+    pub(super) remember: bool,
 }
 impl Default for Plan {
     fn default() -> Self {
@@ -61,10 +80,18 @@ impl Default for Plan {
     }
 }
 impl Plan {
-    pub(super) fn seconds(self) -> u64 {
-        u64::from(self.minutes) * 60
+    pub(super) fn seconds(self) -> Option<u64> {
+        (self.minutes > 0).then_some(u64::from(self.minutes) * 60)
     }
     pub(super) fn duration(self, ru: bool) -> String {
+        if self.minutes == 0 {
+            return if ru {
+                "Без таймера"
+            } else {
+                "No timer"
+            }
+            .into();
+        }
         format!("{} {}", self.minutes, if ru { "мин" } else { "min" })
     }
     pub(super) fn automatic(self) -> bool {
@@ -74,9 +101,22 @@ impl Plan {
         self.mode.title(ru)
     }
     pub(super) fn valid(self) -> bool {
-        (5..=35).contains(&self.target)
+        let range = if self.mode == Mode::Save {
+            60..=95
+        } else {
+            5..=35
+        };
+        range.contains(&self.target)
             && self.target.is_multiple_of(5)
-            && (1..=10).contains(&self.minutes)
+            && self.minutes <= 10
+            && !(self.remember && self.minutes > 0)
+    }
+    pub(super) fn improves(self, old: u8) -> bool {
+        if self.mode == Mode::Save {
+            old < self.target
+        } else {
+            old > self.target
+        }
     }
 }
 
@@ -142,37 +182,20 @@ impl WinOptApp {
                 }
                 design::muted(ui, mode.description(ru));
             };
-            let modes = [Mode::Games, Mode::Work, Mode::Boost];
-            if ui.available_width() >= 620. {
-                ui.columns(3, |columns| {
-                    for (column, mode) in columns.iter_mut().zip(modes) {
+            let count = match ui.available_width() {
+                w if w >= 1080. => 4,
+                w if w >= 556. => 2,
+                _ => 1,
+            };
+            for row in Mode::ALL.chunks(count) {
+                ui.columns(count, |columns| {
+                    for (column, &mode) in columns.iter_mut().zip(row) {
                         item(column, mode);
                     }
                 });
-            } else {
-                for mode in modes {
-                    item(ui, mode);
-                }
             }
         });
         ui.separator();
-        let summary = if plan.automatic() {
-            tr(
-                "WinOpt запомнит выбор и будет ждать игру, пока работает в трее.",
-                "WinOpt remembers your choice and watches for games while running in the tray.",
-            )
-            .to_owned()
-        } else {
-            format!(
-                "{} {}.",
-                tr(
-                    "Вернём исходную настройку через",
-                    "Original setting returns after"
-                ),
-                plan.duration(ru)
-            )
-        };
-        ui.label(summary);
         if plan.automatic() {
             ui.horizontal_wrapped(|ui|{
                 ui.label(tr("Распознавание игр","Game detection"));
@@ -183,28 +206,28 @@ impl WinOptApp {
             egui::CollapsingHeader::new(tr("Настроить профиль", "Customize profile"))
                 .id_salt("preset-tuning")
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(tr(
-                            "Приоритет скорости процессора",
-                            "CPU performance preference",
-                        ));
-                        explain(ui, tr("Сдвиньте вправо, чтобы процессор быстрее реагировал на нагрузку. Он может расходовать больше энергии и сильнее нагреваться.", "Move right to favor faster CPU response under load. This may increase power use and heat."));
+                    let saving=plan.mode==Mode::Save;
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(if saving {tr("Экономия энергии","Energy savings")}else{tr("Приоритет скорости процессора","CPU performance preference")});
+                        explain(ui,if saving {tr("Правее — процессор экономит больше энергии, но может медленнее справляться с задачами.","Move right to favor lower power use at the cost of speed.")}else{tr("Сдвиньте вправо, чтобы процессор быстрее реагировал на нагрузку. Он может расходовать больше энергии и сильнее нагреваться.","Move right to favor faster CPU response under load. This may increase power use and heat.")});
                     });
-                    let mut level = (40 - plan.target) / 5;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 185.).clamp(85., 340.);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(tr("Умеренный", "Moderate"));
-                        ui.add(egui::Slider::new(&mut level, 1..=7).show_value(false));
-                        ui.label(tr("Высокий", "High"));
+                    let mut level=if saving {(plan.target-60)/5}else{(35-plan.target)/5};
+                    ui.spacing_mut().slider_width=(ui.available_width()-185.).clamp(85.,340.);
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(tr("Меньше","Less"));
+                        ui.add(egui::Slider::new(&mut level,0..=if saving{7}else{6}).show_value(false));
+                        ui.label(tr("Больше","More"));
                     });
-                    plan.target = 40 - level * 5;
-                    if !plan.automatic() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(tr("Длительность", "Duration"));
-                            ui.add(
-                                egui::Slider::new(&mut plan.minutes, 1..=10)
-                                    .suffix(tr(" мин", " min")),
-                            );
+                    plan.target=if saving {60+level*5}else{35-level*5};
+                    let mut timed=plan.minutes>0;
+                    if ui.checkbox(&mut timed,tr("Таймер отключения","Turn off on a timer")).changed(){
+                        plan.minutes=if timed {10}else{0};
+                        if timed {plan.remember=false;}
+                    }
+                    if timed {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(tr("Длительность","Duration"));
+                            ui.add(egui::Slider::new(&mut plan.minutes,1..=10).suffix(tr(" мин"," min")));
                         });
                     }
                     if ui
@@ -218,6 +241,38 @@ impl WinOptApp {
                     }
                 });
         });
+        if plan.minutes == 0 {
+            ui.add_enabled(
+                !locked,
+                egui::Checkbox::new(
+                    &mut plan.remember,
+                    tr(
+                        "Возобновлять профиль при запуске WinOpt",
+                        "Resume profile when WinOpt starts",
+                    ),
+                ),
+            );
+            #[cfg(windows)]
+            self.startup_control(ui);
+            ui.label(if plan.automatic() {
+                tr(
+                    "Работает до выхода из игры. Затем WinOpt ждёт следующую игру.",
+                    "Runs until the game exits, then waits for another game.",
+                )
+            } else {
+                tr(
+                    "Без таймера. Работает до выключения профиля или выхода из WinOpt.",
+                    "No timer. Runs until you turn it off or quit WinOpt.",
+                )
+            });
+        } else {
+            let when = if plan.automatic() {
+                tr("На одну игру, максимум", "One game, up to")
+            } else {
+                tr("Отключение через", "Turn off after")
+            };
+            ui.label(format!("{when} {}.", plan.duration(ru)));
+        }
         if !locked {
             self.pilot.draft = plan;
             if original != plan
@@ -229,13 +284,13 @@ impl WinOptApp {
         design::muted(
             ui,
             tr(
-                "Профиль действует на весь компьютер при питании от сети. Возможны нагрев и шум вентиляторов.",
-                "Applies to the whole PC on AC power. Heat and fan noise may increase.",
+                "Для всего компьютера при питании от сети. При переходе на батарею вернём исходное значение.",
+                "Applies system-wide on AC power. Battery power restores the original value.",
             ),
         );
         ui.horizontal_wrapped(|ui| {
             let label = if locked {
-                tr("Выключить", "Turn off")
+                tr("Выключить и восстановить", "Turn off and restore")
             } else {
                 tr("Включить профиль", "Enable profile")
             };

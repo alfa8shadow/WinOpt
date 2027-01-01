@@ -322,8 +322,8 @@ impl WinOptApp {
             self.optimizer(ui);
         } else if self.capture_running {
             ui.label(self.tr(
-                "Завершите запись в бенчмарке перед запуском игрового режима.",
-                "Finish benchmark capture before starting game mode.",
+                "Перед включением профиля завершите запись в бенчмарке.",
+                "Finish benchmark capture before enabling a profile.",
             ));
             if ui.button(self.tr("К записи", "Open capture")).clicked() {
                 self.selected_section = Section::Benchmark;
