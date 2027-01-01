@@ -57,7 +57,7 @@ fn save_rule(rule_data: Option<(u8, Plan)>) -> io::Result<()> {
 }
 
 // Only game clients. Library folders also contain launchers, installers and crash reporters.
-fn game_name(exe: &str) -> Option<&'static str> {
+pub(super) fn game_name(exe: &str) -> Option<&'static str> {
     let path = exe.replace('/', "\\").to_lowercase();
     let (_, name) = path.rsplit_once('\\')?;
     Some(match name {

@@ -4,6 +4,10 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Open read-only process and frame checks, paired EPP captures and repeat studies directly from a preset. Keep review tied to the selected process instance, setting, recording method and journal.
+- [x] Compare duration-weighted core, available RAM and game I/O in distinct intervals around long frames versus other intervals. Exclude ambiguous timing and incomplete I/O.
+- [x] Report sampling worker CPU and peak memory separately in the process load report when the full window is available.
+
 - [x] Verify that an older recovery journal cannot overwrite a newer conflicting EPP value in a separate database with an injected provider.
 
 - [x] Support untimed work, performance, gaming and energy-saving AC profiles with optional one-shot timers, verified resume and separate Windows sign-in control.

@@ -203,7 +203,7 @@ impl WinOptApp {
                 ] {
                     if page != self.selected_section && ui.button(text).clicked() {
                         self.selected_section = page;
-                        if page == Optimizer {
+                        if page == Optimizer && !self.busy() {
                             self.manual = false;
                             self.custom_app = false;
                         }
@@ -355,7 +355,10 @@ impl WinOptApp {
                                     )
                                 });
                                 if response.clicked() {
-                                    if s == Section::Optimizer && !self.auto.running() {
+                                    if s == Section::Optimizer
+                                        && !self.auto.running()
+                                        && !self.busy()
+                                    {
                                         self.manual = false;
                                         self.custom_app = false;
                                     }

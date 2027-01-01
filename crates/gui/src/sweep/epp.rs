@@ -1,5 +1,7 @@
+mod guided;
 mod study;
 use super::{Output, ProcessRow, Sweep, egui, runner};
+pub(super) use guided::Guided;
 use serde_json::Value;
 
 #[derive(Clone, PartialEq, Eq)]

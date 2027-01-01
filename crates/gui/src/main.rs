@@ -925,6 +925,38 @@ impl WinOptApp {
         }
     }
 
+    fn process_picker(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button(self.tr("Обновить список процессов", "Refresh running processes"))
+            .clicked()
+        {
+            self.refresh_benchmark_processes();
+        }
+        let hint = self.tr("Название игры или PID", "Game name or PID");
+        ui.add(egui::TextEdit::singleline(&mut self.process_filter).hint_text(hint));
+        let query = self.process_filter.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for (index, process) in self.benchmark_processes.iter().enumerate() {
+                    if !query.is_empty()
+                        && !process.name.to_lowercase().contains(&query)
+                        && process.pid.to_string() != query
+                    {
+                        continue;
+                    }
+                    let selected = self.benchmark_selected_process == Some(index);
+                    if ui
+                        .selectable_label(selected, format!("{}  ·  {}", process.name, process.pid))
+                        .on_hover_text(&process.executable)
+                        .clicked()
+                    {
+                        self.sweep.reset_background();
+                        self.benchmark_selected_process = Some(index);
+                    }
+                }
+            });
+    }
     fn benchmark(&mut self, ui: &mut egui::Ui) {
         if !self.loaded_apps && self.pending.is_none() {
             self.refresh_benchmark_processes();
@@ -992,36 +1024,7 @@ impl WinOptApp {
                 "PresentMon capture process is elevated.",
             ));
         }
-        if ui
-            .button(self.tr("Обновить список процессов", "Refresh running processes"))
-            .clicked()
-        {
-            self.refresh_benchmark_processes();
-        }
-        let hint = self.tr("Название игры или PID", "Game name or PID");
-        ui.add(egui::TextEdit::singleline(&mut self.process_filter).hint_text(hint));
-        let query = self.process_filter.trim().to_lowercase();
-        egui::ScrollArea::vertical()
-            .max_height(180.0)
-            .show(ui, |ui| {
-                for (index, process) in self.benchmark_processes.iter().enumerate() {
-                    if !query.is_empty()
-                        && !process.name.to_lowercase().contains(&query)
-                        && process.pid.to_string() != query
-                    {
-                        continue;
-                    }
-                    let selected = self.benchmark_selected_process == Some(index);
-                    if ui
-                        .selectable_label(selected, format!("{}  ·  {}", process.name, process.pid))
-                        .on_hover_text(&process.executable)
-                        .clicked()
-                    {
-                        self.sweep.reset_background();
-                        self.benchmark_selected_process = Some(index);
-                    }
-                }
-            });
+        self.process_picker(ui);
         if let Some(process) = self
             .benchmark_selected_process
             .and_then(|i| self.benchmark_processes.get(i))
@@ -1289,7 +1292,18 @@ impl WinOptApp {
 
     fn optimizer(&mut self, ui: &mut egui::Ui) {
         let russian_ui = self.localizer.language() == Language::Russian;
-        self.introduction(ui, self.localizer.text(TextKey::OptimizerDescription));
+        if self.benchmark_selected_process.is_none() {
+            self.introduction(ui, self.localizer.text(TextKey::OptimizerDescription));
+        } else if !self.busy()
+            && self.sweep.check_open()
+            && ui
+                .button(self.tr("К проверке профиля", "Back to profile test"))
+                .clicked()
+        {
+            self.manual = false;
+            self.custom_app = false;
+            return;
+        }
         egui::CollapsingHeader::new(self.localizer.text(TextKey::HelpOptimizer))
             .default_open(false)
             .show(ui, |ui| {

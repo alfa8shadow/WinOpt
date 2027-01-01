@@ -123,11 +123,16 @@ fn report(activity: &Activity, game: &GameProcess, helper: u32) -> Result<Value>
         .collect();
     io.sort_unstable_by_key(|p| (std::cmp::Reverse(p.io_bytes), p.pid, p.started_unix_s));
     io.truncate(5);
+    // The helper lives across the whole observation. Partial data is not a zero-cost result.
+    let sampler = activity
+        .processes
+        .iter()
+        .find(|p| p.pid == helper && p.samples == activity.system.len());
     Ok(json!({
         "total_ram_bytes":total,"available_at_most_10_percent_s":low_s,
         "longest_low_memory_s":longest,"top_other_io":io,
         "status":"game_load","pid":game.pid,"game_name":game.name,"game_started_unix_s":game.started,
-        "duration_s":previous,"game":target,"top_other_cpu":others,
+        "duration_s":previous,"sampler":sampler,"game":target,"top_other_cpu":others,
         "logical_cpus":activity.logical_cpus,"peak_core_percent":core_peak,
         "core_at_least_90_s":core_busy_s,"min_available_bytes":min_available,
         "note":"Sampled process load only. No FPS, latency or stall attribution."
@@ -246,6 +251,11 @@ mod tests {
         };
         let result = report(&data, &game, 43).unwrap();
         assert_eq!(result["top_other_cpu"][0]["pid"], 45);
+        assert_eq!(result["sampler"]["pid"], 43);
+        assert_eq!(result["sampler"]["window_cpu_percent"], 12.);
+        data.processes[1].samples = 1;
+        assert!(report(&data, &game, 43).unwrap()["sampler"].is_null());
+        data.processes[1].samples = 2;
         assert_eq!(result["core_at_least_90_s"], 1.);
         assert!(result.get("fps").is_none());
         data.system[0].available_bytes = 409;

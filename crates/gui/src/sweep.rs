@@ -1,5 +1,6 @@
 use super::*;
 mod background;
+mod contrast;
 pub(super) mod epp;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
@@ -19,6 +20,7 @@ pub(super) struct Sweep {
     gpu_limits: bool,
     background: background::Picker,
     epp: epp::Panel,
+    guided: epp::Guided,
     report: Option<serde_json::Value>,
     budget: u8,
     candidates: u8,
@@ -34,6 +36,7 @@ impl Default for Sweep {
             gpu_limits: false,
             background: Default::default(),
             epp: Default::default(),
+            guided: Default::default(),
             report: None,
             budget: 1,
             candidates: 1,
@@ -60,6 +63,12 @@ impl WinOptApp {
         };
         let ru = self.localizer.language() == Language::Russian;
         let result = worker.join();
+        if self.sweep.guided.running() {
+            self.sweep
+                .guided
+                .finish(result.ok().and_then(Result::ok), cancelled, ru);
+            return;
+        }
         if self.sweep.epp.running() {
             self.sweep.status =
                 self.sweep
@@ -72,6 +81,15 @@ impl WinOptApp {
                 self.sweep
                     .background
                     .finish(result.ok().and_then(Result::ok), cancelled, ru);
+            return;
+        }
+        if cancelled && matches!(self.sweep.mode, Run::Quick | Run::Load) {
+            self.sweep.status = self
+                .tr(
+                    "Замер отменён. Настройки не изменены.",
+                    "Measurement cancelled. No settings changed.",
+                )
+                .into();
             return;
         }
         self.sweep.status = match result {
@@ -548,12 +566,32 @@ fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     let Some(name) = game["name"].as_str() else {
         return;
     };
-    let cpu = game["window_cpu_percent"].as_f64().unwrap_or_default();
-    let ram = game["peak_ram_bytes"].as_f64().unwrap_or_default() / 1048576.;
-    let io = game["io_bytes"].as_f64().unwrap_or_default() / 1048576.;
-    let available = r["min_available_bytes"].as_f64().unwrap_or_default() / 1073741824.;
-    let busy = r["core_at_least_90_s"].as_f64().unwrap_or_default();
-    let duration = r["duration_s"].as_f64().unwrap_or_default();
+    let (
+        Some(cpu),
+        Some(ram_bytes),
+        Some(io_bytes),
+        Some(available_bytes),
+        Some(busy),
+        Some(duration),
+    ) = (
+        game["window_cpu_percent"].as_f64(),
+        game["peak_ram_bytes"].as_f64(),
+        game["io_bytes"].as_f64(),
+        r["min_available_bytes"].as_f64(),
+        r["core_at_least_90_s"].as_f64(),
+        r["duration_s"].as_f64(),
+    )
+    else {
+        ui.label(if ru {
+            "Неполный отчёт о нагрузке. Повторите замер."
+        } else {
+            "Incomplete load report. Repeat the measurement."
+        });
+        return;
+    };
+    let ram = ram_bytes / 1048576.;
+    let io = io_bytes / 1048576.;
+    let available = available_bytes / 1073741824.;
     ui.strong(format!("{name} · PID {} · CPU {cpu:.1}%", r["pid"]));
     ui.label(if ru {
         format!("Пик памяти {ram:.0} МиБ · ввод-вывод {io:.1} МиБ · минимум доступной памяти {available:.1} ГиБ")
@@ -630,9 +668,33 @@ fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
             if let (Some(name), Some(percent)) =
                 (row["name"].as_str(), row["window_cpu_percent"].as_f64())
             {
-                ui.label(format!("{name} · PID {} · {percent:.1}%", row["pid"]));
+                let label = if row["pid"] == std::process::id() {
+                    if ru {
+                        "Интерфейс WinOpt"
+                    } else {
+                        "WinOpt interface"
+                    }
+                } else {
+                    name
+                };
+                ui.label(format!("{label} · PID {} · {percent:.1}%", row["pid"]));
             }
         }
+    }
+    let sampler = &r["sampler"];
+    if let (Some(cpu), Some(bytes)) = (
+        sampler["window_cpu_percent"].as_f64(),
+        sampler["peak_ram_bytes"].as_f64(),
+    ) {
+        let label = if ru {
+            "Измеритель WinOpt"
+        } else {
+            "WinOpt sampler"
+        };
+        let unit = if ru { "МиБ" } else { "MiB" };
+        ui.small(format!("{label} · CPU {cpu:.2}% · {:.1} {unit}",bytes/1048576.)).on_hover_text(if ru{
+            "Средняя нагрузка на процессор и пик памяти процесса замера. Интерфейс учитывается отдельно."
+        }else{"Average CPU usage and peak memory of the sampling process. The interface is separate."});
     }
     ui.small(if ru {
         "Этот замер не определяет FPS, задержку или причину фриза."
@@ -648,7 +710,7 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
         return;
     }
     let coverage = &r["coverage"];
-    if coverage["duration_ok"] == false || coverage["consistent"] == false {
+    if coverage["duration_ok"] != true || coverage["consistent"] != true {
         ui.colored_label(ui.visuals().warn_fg_color, if ru {
             "Длительность записи или метки кадров расходятся с измерениями. Повторите запись в той же сцене. Привязка нагрузки отключена."
         } else {
@@ -666,13 +728,16 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     } else {
         "Long-frame episodes"
     };
-    ui.strong(format!(
-        "PID {} · {:.1} FPS · 1% Low {:.1} · {label} {}",
-        r["pid"],
-        s["average_fps"].as_f64().unwrap_or_default(),
-        s["one_percent_low_fps"].as_f64().unwrap_or_default(),
-        t["pacing"]["episodes"]
-    ));
+    if let (Some(fps), Some(low), Some(count)) = (
+        s["average_fps"].as_f64(),
+        s["one_percent_low_fps"].as_f64(),
+        t["pacing"]["episodes"].as_u64(),
+    ) {
+        ui.strong(format!(
+            "PID {} · {fps:.1} FPS · 1% Low {low:.1} · {label} {count}",
+            r["pid"]
+        ));
+    }
     let unit = if ru { "мс" } else { "ms" };
     if let Some(p99) = s["p99_frametime_ms"].as_f64() {
         ui.label(if ru {
@@ -754,7 +819,7 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     if let Some(path) = r["capture"].as_str() {
         ui.small(path);
     }
-    if r["foreground"]["consistent"] == false {
+    if r["foreground"]["consistent"] != true {
         ui.label(if ru {
             "Игра потеряла фокус или активное окно неизвестно. Для сопоставления нагрузки с кадрами повторите запись без переключения окон."
         } else {
@@ -764,13 +829,18 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     let Some(spikes) = r["spikes"].as_array().filter(|v| !v.is_empty()) else {
         return;
     };
-    if r["alignment_slack_s"].is_null() {
+    if !r["alignment_slack_s"]
+        .as_f64()
+        .is_some_and(|s| (0.0..=1.0).contains(&s))
+        || r["foreground"]["consistent"] != true
+    {
         ui.label(if ru {
             "Не удалось сопоставить время кадров и нагрузки."
         } else {
             "Frame and load timelines could not be aligned."
         });
     } else {
+        contrast::show(ui, &r["load_contrast"], ru);
         ui.label(if ru {
             "Нагрузка около длинных кадров. Совпадение не доказывает причину."
         } else {
@@ -785,15 +855,12 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
     .show(ui, |ui| {
         for row in spikes {
             let spike = &row["spike"];
-            let time = spike["timestamp_seconds"].as_f64().unwrap_or_default();
-            let ms = spike["frametime_ms"].as_f64().unwrap_or_default();
+            let (Some(time),Some(ms))=(spike["timestamp_seconds"].as_f64(),spike["frametime_ms"].as_f64()) else{continue;};
             let units = if ru { ("с", "мс") } else { ("s", "ms") };
             ui.strong(format!("{time:.2} {} · {ms:.1} {}", units.0, units.1));
             for w in row["windows"].as_array().into_iter().flatten() {
-                let core = w["busy_core_percent"].as_f64().unwrap_or_default();
-                let ram = w["available_bytes"].as_f64().unwrap_or_default() / 1073741824.;
-                let from = w["from_s"].as_f64().unwrap_or_default();
-                let to = w["to_s"].as_f64().unwrap_or_default();
+                let (Some(core),Some(available),Some(from),Some(to))=(w["busy_core_percent"].as_f64(),w["available_bytes"].as_f64(),w["from_s"].as_f64(),w["to_s"].as_f64()) else {continue;};
+                let ram=available/1073741824.;
                 let mut line = if ru {
                     format!("{from:.1}–{to:.1} с · ядро {core:.0}% · свободно {ram:.1} ГиБ")
                 } else {
@@ -843,6 +910,9 @@ pub(super) fn runner() -> std::io::Result<Command> {
     Ok(cmd)
 }
 impl Sweep {
+    pub(super) fn check_open(&self) -> bool {
+        self.guided.open
+    }
     fn start(&mut self, mut cmd: Command) -> std::io::Result<()> {
         let mut child = cmd
             .arg("--cancel-on-eof")

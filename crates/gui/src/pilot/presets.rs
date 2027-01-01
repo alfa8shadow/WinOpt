@@ -156,6 +156,11 @@ impl WinOptApp {
         } else {
             self.pilot.draft
         };
+        if !locked
+            && self.show_profile_check(ui, plan.title(ru), plan.target, plan.mode == Mode::Save)
+        {
+            return;
+        }
         let original = plan;
         ui.spacing_mut().item_spacing.y = 10.;
         ui.label(RichText::new(tr("Выберите профиль", "Choose a profile")).font(design::bold(19.)));
@@ -317,6 +322,17 @@ impl WinOptApp {
                 } else {
                     self.pilot.launch(ui.ctx(), plan, None);
                 }
+            }
+            if !locked
+                && ui
+                    .add_enabled(
+                        ready && !self.pilot.running(),
+                        egui::Button::new(tr("Проверить в игре", "Test in game"))
+                            .min_size(egui::vec2(140., 36.)),
+                    )
+                    .clicked()
+            {
+                self.open_profile_check();
             }
             if self.pilot.status != Status::Idle {
                 ui.label(self.pilot_message());

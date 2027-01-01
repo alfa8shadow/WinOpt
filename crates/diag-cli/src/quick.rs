@@ -1,4 +1,5 @@
 //! One diagnostic capture. No power changes and no persistent process history.
+mod contrast;
 use super::{cancelled, option_text, option_value, target::GameProcess};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -266,6 +267,23 @@ pub fn run(args: &[String]) -> Result<()> {
         frames[frames.len() - 1].timestamp_seconds,
     )
     .filter(|_| coverage.usable() && focus.valid());
+    let contrast = slack.and_then(|s| {
+        // The details list contains only the ten worst frames. Keep every
+        // qualifying frame out of the reference group, including smaller spikes.
+        let threshold = timings.pacing.threshold_ms?;
+        let times: Vec<_> = frames
+            .iter()
+            .filter(|f| f.frame_time_ms >= threshold)
+            .map(|f| f.timestamp_seconds)
+            .collect();
+        contrast::compare(
+            &load,
+            &times,
+            frames[0].timestamp_seconds,
+            frames[frames.len() - 1].timestamp_seconds,
+            s,
+        )
+    });
     let spikes: Vec<_> = timings
         .pacing
         .worst
@@ -281,7 +299,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(
             &json!({"status":"quick_check","pid":pid,"game_name":target.name,"game_started_unix_s":target.started,
-        "capture":output,"coverage":coverage,"foreground":focus.report(),"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,
+        "capture":output,"coverage":coverage,"foreground":focus.report(),"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,"load_contrast":contrast,
         "note":"Approximate one-second sampling. Process I/O counters include cached and non-disk activity. Overlap does not establish cause."})
         )?
     );

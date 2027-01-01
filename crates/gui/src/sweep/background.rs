@@ -407,7 +407,10 @@ fn quick_jobs(report: &Value, game: &ProcessRow, rows: &[ProcessRow]) -> Vec<(us
             })
             .collect();
     }
-    if report["alignment_slack_s"].as_f64().is_none()
+    if report["foreground"]["consistent"] != true
+        || !report["alignment_slack_s"]
+            .as_f64()
+            .is_some_and(|s| (0.0..=1.0).contains(&s))
         || report["coverage"]["duration_ok"] != true
         || report["coverage"]["consistent"] != true
     {
@@ -603,13 +606,16 @@ mod tests {
         };
         let mut report = serde_json::json!({
             "pid":10,"game_started_unix_s":55,"game_name":"GAME.EXE","alignment_slack_s":0.1,
-            "coverage":{"consistent":true,"duration_ok":true},
+            "coverage":{"consistent":true,"duration_ok":true},"foreground":{"consistent":true},
             "spikes":[{"windows":[window(20,66,"7z.exe",3.),window(20,66,"7z.exe",9.),
                 window(21,78,"ffmpeg.exe",17.),window(21,77,"7z.exe",15.),
                 {"top_other_io":{"pid":21,"name":"ffmpeg.exe","started_unix_s":77}}]}]
         });
         assert_eq!(quick_jobs(&report, &game, &jobs), vec![(0, 9.)]);
         assert!(quick_jobs(&report, &row(10, 56, "game.exe"), &jobs).is_empty());
+        report["foreground"]["consistent"] = serde_json::json!(false);
+        assert!(quick_jobs(&report, &game, &jobs).is_empty());
+        report["foreground"]["consistent"] = serde_json::json!(true);
         let load = serde_json::json!({"status":"game_load","pid":10,"game_started_unix_s":55,"game_name":"game.exe",
             "top_other_cpu":[{"pid":20,"started_unix_s":66,"name":"7z.exe","window_cpu_percent":3.},
                 {"pid":21,"started_unix_s":78,"name":"ffmpeg.exe","window_cpu_percent":8.}]});

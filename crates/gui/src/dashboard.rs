@@ -846,7 +846,7 @@ impl WinOptApp {
                     );
                     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
                     if response.clicked() {
-                        if s == Section::Optimizer {
+                        if s == Section::Optimizer && !self.busy() {
                             self.manual = false;
                             self.custom_app = false;
                         }
