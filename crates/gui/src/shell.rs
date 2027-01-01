@@ -145,6 +145,7 @@ impl Section {
 impl WinOptApp {
     fn title(&self, s: Section) -> &'static str {
         match s {
+            Section::Optimizer => self.tr("Оптимизация", "Optimization"),
             Section::Dashboard => self.tr("Обзор системы", "System overview"),
             Section::Storage => self.tr("Диски и сеть", "Disks and network"),
             Section::Latency => self.tr("Диагностика", "Diagnostics"),
@@ -163,7 +164,7 @@ impl WinOptApp {
  Hardware=>self.tr("Здесь собраны характеристики компьютера. Чтобы увидеть, как меняется нагрузка во время работы, вернитесь к обзору.","These are your computer specifications. Return to Overview for live readings."),
  Latency=>self.tr("Запустите игру и нажмите «Измерить нагрузку за 15 секунд». Сохраните исходный замер, измените один параметр и повторите ту же сцену.","Run your game and measure activity for 15 seconds. Save a baseline, change one setting and repeat the same scene."),
  Benchmark=>self.tr("Выберите игру и начните запись. Пройдите одну и ту же сцену до и после изменения. Затем сравните частоту кадров и редкие просадки. Готовую запись можно перетащить в окно.","Select the game and start capture. Repeat the same scene before and after a change. Compare FPS and dips. You can also drop a capture here."),
- Optimizer=>self.tr("На обзоре включите «Автоматически в играх». Для игры вне списка выберите программу здесь. Для сравнения схем сначала выберите процесс в бенчмарке, затем откройте ручную настройку.","Enable automatic game mode in Overview or select another app here. To compare plans, first select a process in Benchmark, then open manual controls."),
+ Optimizer=>self.tr("Выберите профиль и нажмите «Включить профиль». Для игры вне списка откройте «Своя программа». Для сравнения схем используйте «Замеры и настройки».","Select a preset and choose Enable profile. For other games use Custom app. Compare power plans under Tests and settings."),
  Profiles=>self.tr("Профиль запоминает программу и схему питания. Перетащите файл программы сюда или выберите её в бенчмарке. Сохранение профиля не меняет Windows.","Profiles store an app and a power plan. Drop the app here or select it in Benchmark. Saving a profile does not change Windows."),
  Settings=>self.tr("На ноутбуке опрос видеокарты может расходовать заряд. Его можно выключить или увеличить интервал обновления. Автозапуск открывает WinOpt в трее.","GPU polling may use battery power. Turn it off or increase the update interval. Startup opens WinOpt in the tray."),
  History=>self.tr("Здесь видны последние измерения. При паузе или смене частоты обновления начинается новая серия.","These are recent readings. Pausing or changing the update interval starts a new series."),
@@ -201,6 +202,7 @@ impl WinOptApp {
                         self.selected_section = page;
                         if page == Optimizer {
                             self.manual = false;
+                            self.custom_app = false;
                         }
                         ui.close_menu();
                     }
@@ -350,6 +352,10 @@ impl WinOptApp {
                                     )
                                 });
                                 if response.clicked() {
+                                    if s == Section::Optimizer && !self.auto.running() {
+                                        self.manual = false;
+                                        self.custom_app = false;
+                                    }
                                     self.selected_section = s;
                                 }
                                 if compact {
@@ -436,6 +442,8 @@ impl WinOptApp {
                     let space = ui.available_size_before_wrap().x;
                     if space > 241. {
                         ui.add_space(space - 241.);
+                    } else if space < 226. {
+                        ui.end_row();
                     }
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = p.rail;
                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1_f32, p.control);

@@ -848,6 +848,7 @@ impl WinOptApp {
                     if response.clicked() {
                         if s == Section::Optimizer {
                             self.manual = false;
+                            self.custom_app = false;
                         }
                         next = Some(s);
                     }

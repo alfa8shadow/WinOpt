@@ -287,28 +287,38 @@ impl WinOptApp {
         });
     }
     pub(super) fn optimization_page(&mut self, ui: &mut Ui) {
-        if self.pilot.running() || self.pilot.saved() {
-            self.pilot_bar(ui);
-            ui.label(self.tr(
-                "Для ручного выбора игры сначала отключите автоматический режим.",
-                "Turn off automatic mode before selecting an app manually.",
-            ));
-            return;
-        }
-        let locked = self.auto.running() || self.busy();
+        let active = self.pilot.running() || self.pilot.saved();
+        let locked = active || self.auto.running() || self.busy();
         ui.add_enabled_ui(!locked, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let guided = self.tr("Игровой режим", "Game mode");
-                let manual = self.tr(
-                    "Замеры и ручная настройка",
-                    "Measurements and manual controls",
-                );
-                ui.selectable_value(&mut self.manual, false, guided);
-                ui.selectable_value(&mut self.manual, true, manual);
+                let mode = if active {
+                    0
+                } else if self.manual {
+                    2
+                } else if self.custom_app || self.auto.running() {
+                    1
+                } else {
+                    0
+                };
+                for (i, title) in [
+                    self.tr("Готовые профили", "Presets"),
+                    self.tr("Своя программа", "Custom app"),
+                    self.tr("Замеры и настройки", "Tests and settings"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if ui.selectable_label(mode == i, title).clicked() {
+                        self.manual = i == 2;
+                        self.custom_app = i == 1;
+                    }
+                }
             });
         });
         ui.add_space(12.);
-        if self.manual {
+        if active {
+            self.preset_page(ui);
+        } else if self.manual {
             self.optimizer(ui);
         } else if self.capture_running {
             ui.label(self.tr(
@@ -318,8 +328,10 @@ impl WinOptApp {
             if ui.button(self.tr("К записи", "Open capture")).clicked() {
                 self.selected_section = Section::Benchmark;
             }
-        } else {
+        } else if self.custom_app || self.auto.running() {
             self.simple_page(ui);
+        } else {
+            self.preset_page(ui);
         }
     }
     pub(super) fn simple_page(&mut self, ui: &mut Ui) {
