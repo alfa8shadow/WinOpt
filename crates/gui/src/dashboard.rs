@@ -140,32 +140,66 @@ impl WinOptApp {
             }
         }
     }
-    fn graphics(&self, ui: &mut Ui, i: usize, detail: bool) {
+    fn gpu_status(&self) -> (&'static str, Option<&str>) {
+        if !self.prefs.live_gpu {
+            return (
+                self.tr("Опрос выключен · Настроить", "Polling disabled · Settings"),
+                None,
+            );
+        }
+        match self.latest().and_then(|s| s.gpu.as_ref()) {
+            Some(GpuProbeResult::Unavailable { reason }) => (
+                self.tr(
+                    "Не удалось получить данные видеокарты",
+                    "Could not read GPU data",
+                ),
+                Some(reason),
+            ),
+            Some(GpuProbeResult::Unsupported { reason }) => (
+                self.tr(
+                    "Опрос видеокарты не поддерживается",
+                    "GPU monitoring is unsupported",
+                ),
+                Some(reason),
+            ),
+            Some(GpuProbeResult::Available(_)) => {
+                (self.tr("Нет данных адаптера", "No adapter data"), None)
+            }
+            None => (self.empty(), None),
+        }
+    }
+    fn graphics(&self, ui: &mut Ui, i: usize) {
         let color = colors(ui).blue;
         let gpu = self.latest().and_then(|s| adapter(s, i));
-        let reason = match self.latest().and_then(|s| s.gpu.as_ref()) {
-            Some(
-                GpuProbeResult::Unavailable { reason } | GpuProbeResult::Unsupported { reason },
-            ) => reason.as_str(),
-            Some(GpuProbeResult::Available(_)) => self.tr("Нет данных адаптера", "No adapter data"),
-            None => self.empty(),
-        };
+        let (reason, diagnostic) = self.gpu_status();
         title(ui, Section::Gpu, self.tr("Видеокарта", "Graphics"), color);
+        let Some(gpu) = gpu else {
+            ui.label(reason);
+            if let Some(message) = diagnostic {
+                ui.collapsing(
+                    self.tr("Технические подробности", "Technical details"),
+                    |ui| {
+                        ui.add(Label::new(message).wrap());
+                    },
+                );
+            }
+            return;
+        };
         reading(
             ui,
-            gpu.map_or(reason, |g| &g.name),
-            gpu.and_then(|g| g.utilization_percent).map(|v| v as f32),
+            &gpu.name,
+            gpu.utilization_percent.map(|v| v as f32),
             color,
         );
-        self.chart(ui, if detail { 190. } else { 122. }, color, |s| {
+        self.chart(ui, 190., color, |s| {
             let a = adapter(s, i)?;
-            (a.name == gpu?.name).then_some(a.utilization_percent? as f32)
+            (a.name == gpu.name).then_some(a.utilization_percent? as f32)
         });
-        let mem = gpu.and_then(|g| g.memory.as_ref());
+        let mem = gpu.memory.as_ref();
         row(
             ui,
             self.tr("Температура", "Temperature"),
-            gpu.and_then(|g| g.temperature_celsius)
+            gpu.temperature_celsius
                 .map_or_else(|| "—".into(), |n| format!("{n} °C")),
         );
         row(
@@ -188,30 +222,16 @@ impl WinOptApp {
             }),
             color,
         );
-        if let Some(g) = gpu {
-            if detail {
-                muted(ui, format!("{:?}", g.vendor));
-                if !g.unsupported_metrics.is_empty() {
-                    muted(
-                        ui,
-                        format!(
-                            "{} · {}",
-                            self.tr("Недоступно", "Unsupported"),
-                            g.unsupported_metrics.join(", ")
-                        ),
-                    );
-                }
-            } else if g.utilization_percent.is_none() {
-                muted(
-                    ui,
-                    self.tr(
-                        "Драйвер не сообщает загрузку",
-                        "Driver does not report usage",
-                    ),
-                );
-            }
-        } else if detail {
-            muted(ui, reason);
+        muted(ui, format!("{:?}", gpu.vendor));
+        if !gpu.unsupported_metrics.is_empty() {
+            muted(
+                ui,
+                format!(
+                    "{} · {}",
+                    self.tr("Недоступно", "Unsupported"),
+                    gpu.unsupported_metrics.join(", ")
+                ),
+            );
         }
     }
     fn ram(&self, ui: &mut Ui, detail: bool) {
@@ -516,17 +536,7 @@ impl WinOptApp {
             _ => 0,
         };
         let gpu = self.latest().and_then(|s| adapter(s, index));
-        let reason = if !self.prefs.live_gpu {
-            self.tr("Опрос выключен · Настроить", "Polling disabled · Settings")
-        } else {
-            match self.latest().and_then(|s| s.gpu.as_ref()) {
-                Some(
-                    GpuProbeResult::Unavailable { reason } | GpuProbeResult::Unsupported { reason },
-                ) => reason.as_str(),
-                Some(_) => self.tr("Нет данных адаптера", "No adapter data"),
-                None => self.empty(),
-            }
-        };
+        let (reason, _) = self.gpu_status();
         let click = heading_link(
             ui,
             Section::Gpu,
@@ -900,7 +910,7 @@ impl WinOptApp {
             _ => 0,
         };
         for i in 0..count.max(1) {
-            self.graphics(ui, i, true);
+            self.graphics(ui, i);
             ui.add_space(16.);
         }
     }
