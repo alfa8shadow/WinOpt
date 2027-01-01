@@ -1675,7 +1675,7 @@ fn usage() -> &'static str {
   WinOpt.exe --diag --compare-activity <idle.json> <game.json>  Compare activity windows on one PC
   WinOpt.exe --diag --activity <seconds>   CPU, memory and process I/O over 2..600 seconds
   WinOpt.exe --diag --link-test <IPv4> [count]  ICMP RTT, variation and unanswered probes
-  WinOpt.exe --diag --background-trial <game-pid> <background-pid> <background.exe> --while-focused --expect-starts <game-start> <job-start> --cancel-on-eof [--approved]
+  WinOpt.exe --diag --background-trial <game-pid> <background-pid> <background.exe> --while-focused [--also-job <pid> <start> <exe>] --expect-starts <game-start> <job-start> --cancel-on-eof [--approved]
   WinOpt.exe --diag --background-trial <game-pid> <background-pid> <background.exe> [--seconds 60] [--measure-presentmon <exe>] [--approved]
                                     Preview or temporarily lower a supported background job to BelowNormal
   WinOpt.exe --diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]

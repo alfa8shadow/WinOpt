@@ -1,6 +1,7 @@
 use super::{Output, ProcessRow, Sweep, egui, runner};
 use crate::{Diagnostics, Section, WinOptApp};
 use serde_json::Value;
+use winopt_optimizer::MAX_FOCUS_JOBS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection {
@@ -8,6 +9,7 @@ struct Selection {
     game_start: u64,
     job: u32,
     job_start: u64,
+    extra: [(u32, u64); MAX_FOCUS_JOBS - 1],
     seconds: u32,
 }
 impl Selection {
@@ -17,13 +19,43 @@ impl Selection {
             game_start: game.started,
             job: job.pid,
             job_start: job.started,
+            extra: Default::default(),
             seconds,
         }
+    }
+    fn ids(self) -> impl Iterator<Item = u32> {
+        std::iter::once(self.job).chain(
+            self.extra
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .filter(|pid| *pid != 0),
+        )
+    }
+    fn closed(self, end: &Value) -> bool {
+        let (Some(restored), Some(exited)) = (end["restored"].as_array(), end["exited"].as_array())
+        else {
+            return false;
+        };
+        let ids = restored.iter().chain(exited);
+        restored.len() + exited.len() == self.ids().count()
+            && self.ids().all(|pid| ids.clone().any(|id| *id == pid))
+            && end["event"]
+                == if restored.is_empty() {
+                    "job_exited"
+                } else {
+                    "restored_verified"
+                }
     }
     fn matches_preview(self, r: &Value, approved: bool) -> bool {
         r["event"] == "preview"
             && r["game_pid"] == self.game
             && r["job_pid"] == self.job
+            && (self.seconds != 0
+                || r["job_pids"].as_array().is_some_and(|ids| {
+                    ids.iter()
+                        .map(|v| v.as_u64())
+                        .eq(self.ids().map(|id| Some(u64::from(id))))
+                }))
             && r["seconds"] == self.seconds
             && r["approved"] == approved
             && r["original"] == "Normal"
@@ -38,6 +70,7 @@ pub(super) enum JobView {
 
 pub(super) struct Picker {
     index: Option<usize>,
+    checked: Vec<usize>,
     measured: bool,
     focused: bool,
     recorder: String,
@@ -50,6 +83,7 @@ impl Default for Picker {
     fn default() -> Self {
         Self {
             index: None,
+            checked: Vec::new(),
             measured: false,
             focused: false,
             recorder: String::new(),
@@ -181,12 +215,14 @@ impl Picker {
             (true, true, true) => "Отмена. Дождитесь проверки восстановления.".into(),
             (false, true, true) => "Cancelling. Wait for restore verification.".into(),
             (true, true, false) if selection.seconds == 0 => format!(
-                "Слежение за игрой · PID {}. Фоновая задача {} уступает процессор только при активном окне игры.",
-                selection.game, selection.job
+                "Слежение за игрой · PID {}. Выбрано задач: {}. Приоритет снижается только при активном окне игры.",
+                selection.game,
+                selection.ids().count()
             ),
             (false, true, false) if selection.seconds == 0 => format!(
-                "Watching game PID {}. Job {} yields CPU priority only while the game is in focus.",
-                selection.game, selection.job
+                "Watching game PID {}. Selected jobs: {}. Priority drops only while the game is in focus.",
+                selection.game,
+                selection.ids().count()
             ),
             (true, true, false) => format!(
                 "Проба приоритета · PID {} · до {} с",
@@ -249,10 +285,13 @@ impl Picker {
                     && selected.matches_preview(preview, true)
                     && started["event"] == "trial_started" =>
             {
-                if selected.seconds == 0 && end["event"] == "restored_verified" {
+                if selected.seconds == 0 {
+                    if !selected.closed(end) { return failure.into(); }
                     let Some(count) = end["activations"].as_u64() else { return failure.into() };
-                    return if ru { format!("Сеанс завершён. Обычный приоритет проверен. Снижений приоритета: {count}.") }
-                        else {format!("Session ended. Normal priority verified. Priority reductions: {count}.")};
+                    let exited = end["exited"].as_array().map_or(0,Vec::len);
+                    let verified = selected.ids().count() - exited;
+                    return if ru { format!("Сеанс завершён. Обычный приоритет проверен у {verified} задач. Завершились: {exited}. Снижений приоритета: {count}.") }
+                        else {format!("Session ended. Normal priority verified for {verified} jobs. Exited: {exited}. Priority reductions: {count}.")};
                 }
                 match (ru, end["event"].as_str()) {
                     (true, Some("restored_verified")) => "Приоритет восстановлен и проверен.",
@@ -583,23 +622,67 @@ impl Sweep {
             }
             found = true;
             let label = diagnostics.job_label(row, ru);
-            if ui
+            let changed = if guided {
+                let mut selected = self.background.checked.contains(&index);
+                let enabled = row.started != 0
+                    && (selected || self.background.checked.len() < MAX_FOCUS_JOBS);
+                let changed = ui
+                    .add_enabled(enabled, egui::Checkbox::new(&mut selected, label))
+                    .on_hover_text(&row.executable)
+                    .changed();
+                if changed {
+                    if selected {
+                        self.background.checked.push(index);
+                    } else {
+                        self.background.checked.retain(|i| *i != index);
+                    }
+                }
+                changed
+            } else if ui
                 .selectable_label(self.background.index == Some(index), label)
                 .on_hover_text(&row.executable)
                 .clicked()
             {
                 self.background.index = Some(index);
+                true
+            } else {
+                false
+            };
+            if changed {
                 self.background.reviewed = None;
                 self.status.clear();
             }
         }
         if !found {
-            ui.label(if ru{"Нет задач 7-Zip, HandBrakeCLI или FFmpeg. Обновите список и снова выберите игру."}else{"No 7-Zip, HandBrakeCLI or FFmpeg jobs. Refresh the process list and reselect the game."});
+            ui.label(if ru{"Нет задач 7-Zip, WinRAR, HandBrakeCLI или FFmpeg. Обновите список и снова выберите игру."}else{"No 7-Zip, WinRAR, HandBrakeCLI or FFmpeg jobs. Refresh the process list and reselect the game."});
+            return;
         }
-        let Some(job) = self.background.index.and_then(|i| processes.get(i)) else {
+        let indices = if guided {
+            let count = self.background.checked.len();
+            ui.small(if ru {
+                format!("Выбрано задач: {count} из {MAX_FOCUS_JOBS}")
+            } else {
+                format!("Selected jobs: {count} of {MAX_FOCUS_JOBS}")
+            });
+            self.background.checked.as_slice()
+        } else {
+            self.background.index.as_slice()
+        };
+        let Some(jobs) = indices
+            .iter()
+            .map(|&i| processes.get(i))
+            .collect::<Option<Vec<_>>>()
+        else {
             return;
         };
-        if job.pid == game.pid || !winopt_optimizer::supports_background_trial(&job.name) {
+        let Some(&job) = jobs.first() else { return };
+        if jobs.len() > MAX_FOCUS_JOBS
+            || jobs.iter().any(|row| {
+                row.pid == game.pid
+                    || row.started == 0
+                    || !winopt_optimizer::supports_background_trial(&row.name)
+            })
+        {
             return;
         }
         if !guided
@@ -619,7 +702,7 @@ impl Sweep {
             self.status.clear();
         }
         if self.background.focused {
-            ui.small(if ru {"Без таймера. Если переключиться на другое окно, задача вернётся к обычному приоритету. При возврате в игру приоритет снова снизится. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Returning to the game lowers it again. Closing the game ends this session."});
+            ui.small(if ru {"Без таймера. При переключении окна восстановится обычный приоритет. При возврате в игру приоритет снова снизится. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Returning to the game lowers it again. Closing the game ends this session."});
         } else {
             if ui
                 .add(
@@ -662,7 +745,7 @@ impl Sweep {
                 return;
             }
         }
-        let selection = Selection::new(
+        let mut selection = Selection::new(
             game,
             job,
             if self.background.focused {
@@ -671,6 +754,9 @@ impl Sweep {
                 self.background.seconds
             },
         );
+        for (slot, row) in selection.extra.iter_mut().zip(&jobs[1..]) {
+            *slot = (row.pid, row.started);
+        }
         let apply = self.background.reviewed == Some(selection);
         let button = match (ru, apply) {
             (true, false) => "Проверить без изменений",
@@ -683,10 +769,12 @@ impl Sweep {
             (false, true) => "Temporarily lower priority",
         };
         if apply && self.background.focused {
-            ui.strong(format!(
-                "{} · PID {} · Normal → BelowNormal",
-                job.name, job.pid
-            ));
+            for row in &jobs {
+                ui.strong(format!(
+                    "{} · PID {} · Normal → BelowNormal",
+                    row.name, row.pid
+                ));
+            }
             ui.label(if ru {"После остановки проверьте сообщение о восстановлении. Не завершайте PowerShell принудительно."} else {"Check the restore message after stopping. Do not force-close PowerShell."});
         } else if apply {
             ui.strong(format!(
@@ -717,6 +805,12 @@ impl Sweep {
                     .arg(selection.job_start.to_string());
                 if self.background.focused {
                     cmd.arg("--while-focused");
+                    for row in &jobs[1..] {
+                        cmd.arg("--also-job")
+                            .arg(row.pid.to_string())
+                            .arg(row.started.to_string())
+                            .arg(&row.name);
+                    }
                 } else {
                     cmd.arg("--seconds").arg(selection.seconds.to_string());
                 }
@@ -785,6 +879,7 @@ mod tests {
             job: 11,
             game_start: 5,
             job_start: 6,
+            extra: Default::default(),
             seconds: 60,
         };
         let mut picker = Picker {
@@ -822,6 +917,7 @@ mod tests {
             job: 101,
             game_start: 1,
             job_start: 2,
+            extra: Default::default(),
             seconds: 60,
         };
         let event = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
@@ -833,8 +929,26 @@ mod tests {
         assert!(!focused.matches_preview(&event, false));
         let mut focus_event = event;
         focus_event["seconds"] = 0.into();
+        focus_event["job_pids"] = serde_json::json!([101]);
         assert!(focused.matches_preview(&focus_event, false));
         assert!(!s.matches_preview(&focus_event, false));
+        let mut batch = focused;
+        batch.extra[0] = (105, 6);
+        assert!(!batch.matches_preview(&focus_event, false));
+        focus_event["job_pids"] = serde_json::json!([101, 105]);
+        assert!(batch.matches_preview(&focus_event, false));
+        assert!(!focused.matches_preview(&focus_event, false));
+        let mut end =
+            serde_json::json!({"event":"restored_verified","restored":[105],"exited":[101]});
+        assert!(batch.closed(&end));
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!([101]),
+            serde_json::json!([105, 105]),
+        ] {
+            end["restored"] = invalid;
+            assert!(!batch.closed(&end));
+        }
     }
     #[test]
     #[cfg(windows)]
@@ -845,6 +959,7 @@ mod tests {
             job: 101,
             game_start: 1,
             job_start: 2,
+            extra: Default::default(),
             seconds: 60,
         };
         let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});

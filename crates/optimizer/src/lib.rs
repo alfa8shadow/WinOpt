@@ -5,8 +5,18 @@ pub use input::{InputGuard, InputTiming};
 use serde::{Deserialize, Serialize};
 use winopt_benchmark::{BlockComparison, ComparisonDesign, Condition};
 
+pub const MAX_FOCUS_JOBS: usize = 4;
+
 /// These jobs can tolerate lower CPU scheduling priority when not time-critical.
-pub const BACKGROUND_JOBS: &[&str] = &["7z.exe", "7za.exe", "handbrakecli.exe", "ffmpeg.exe"];
+pub const BACKGROUND_JOBS: &[&str] = &[
+    "7z.exe",
+    "7za.exe",
+    "7zg.exe",
+    "winrar.exe",
+    "rar.exe",
+    "handbrakecli.exe",
+    "ffmpeg.exe",
+];
 pub fn supports_background_trial(name: &str) -> bool {
     BACKGROUND_JOBS
         .iter()

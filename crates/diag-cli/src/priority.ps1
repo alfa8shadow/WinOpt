@@ -16,15 +16,23 @@ function Read-TrialPriority($JobProcess) {
     return $JobProcess.PriorityClass.ToString()
 }
 function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bool]$Approved) {
-    $original = Read-TrialPriority $JobProcess
-    if ($original -ne 'Normal') { throw 'Only Normal priority jobs are supported' }
+    $jobs = @($JobProcess)
+    $JobProcess = $jobs[0]
+    $original = 'Normal'
     $proposed = 'BelowNormal'
+    $ids = @()
+    foreach ($item in $jobs) {
+        if ($item.Id -eq $GameProcess.Id -or $ids -contains $item.Id -or $item.HasExited -or
+            (Read-TrialPriority $item) -ne $original) { throw 'Expected distinct, running Normal priority jobs' }
+        $ids += $item.Id
+    }
+    if ($GameProcess.HasExited -or ($Seconds -ne 0 -and $jobs.Count -ne 1)) { throw 'Invalid session' }
     [Console]::WriteLine((@{event='preview'; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
-        job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
+        job_pids=$ids; job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
         approved=$Approved} | ConvertTo-Json -Compress))
     if (-not $Approved) { return }
     if ($Seconds -eq 0) {
-        Invoke-FocusSession $GameProcess $JobProcess $StopSignal
+        Invoke-FocusSession $GameProcess $jobs $StopSignal
         return
     }
     if ($StopSignal.IsCompleted -or $GameProcess.HasExited -or $JobProcess.HasExited -or
@@ -58,7 +66,7 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
         [Console]::WriteLine((@{event=$outcome; reason=$reason} | ConvertTo-Json -Compress))
     }
 }
-# Only the confirmed background process changes. Hold both process handles
+# Only confirmed background processes change. Hold their process handles
 # across focus changes and retire the session on any priority conflict.
 function Read-FocusSignal($Pipe) {
     $byte = [byte[]]@(0)
@@ -68,58 +76,83 @@ function Read-FocusSignal($Pipe) {
     if (-not $read.Wait(3000) -or $read.Result -ne 1) { return -1 }
     return [int]$byte[0]
 }
-function Invoke-FocusSession($GameProcess, $JobProcess, $Pipe) {
-    $expected = 'Normal'
+function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
+    $expected = @{}
+    foreach ($item in $Jobs) { $expected[$item.Id] = 'Normal' }
     $changes = 0
     $reason = 'cancelled'
     [Console]::WriteLine('{"event":"trial_started"}')
     try {
         while ($true) {
             if ($GameProcess.HasExited) { $reason='game_exited'; break }
-            if ($JobProcess.HasExited) { $reason='job_exited'; break }
             $signal = Read-FocusSignal $Pipe
             if ($signal -notin 0,1) { break }
-            if ($GameProcess.HasExited -or $JobProcess.HasExited) { break }
-            if ((Read-TrialPriority $JobProcess) -ne $expected) {
-                $reason = 'external_change'
-                throw 'Priority changed outside WinOpt'
-            }
             $target = if ($signal -eq 1) { 'BelowNormal' } else { 'Normal' }
-            if ($target -ne $expected) {
-                $JobProcess.PriorityClass = $target
-                $expected = $target
-                if ((Read-TrialPriority $JobProcess) -ne $expected) { throw 'Priority verification failed' }
-                if ($target -eq 'BelowNormal') { $changes++ }
+            $active = 0
+            foreach ($item in $Jobs) {
+                if ($GameProcess.HasExited) { $reason='game_exited'; break }
+                if ($item.HasExited) { continue }
+                $active++
+                if ((Read-TrialPriority $item) -ne $expected[$item.Id]) {
+                    $expected.Remove($item.Id)
+                    throw ('Priority changed outside WinOpt: PID ' + $item.Id)
+                }
+                if ($target -ne $expected[$item.Id]) {
+                    $item.PriorityClass = $target
+                    $expected[$item.Id] = $target
+                    if ((Read-TrialPriority $item) -ne $target) { throw 'Priority verification failed' }
+                    if ($target -eq 'BelowNormal') { $changes++ }
+                }
             }
+            if ($GameProcess.HasExited) { $reason='game_exited'; break }
+            if ($active -eq 0) { $reason='job_exited'; break }
             Start-Sleep -Milliseconds 500
         }
     } finally {
-        $outcome = 'job_exited'
-        if (-not $JobProcess.HasExited) {
-            $current = Read-TrialPriority $JobProcess
-            if ($expected -eq 'BelowNormal' -and $current -eq $expected -and $reason -ne 'external_change') {
-                $JobProcess.PriorityClass = 'Normal'
-                $current = Read-TrialPriority $JobProcess
+        # Isolate rollback failures: one conflicting task must never strand another.
+        $failed = @()
+        $restored = @()
+        $exited = @()
+        foreach ($item in $Jobs) {
+            try {
+                if ($item.HasExited) { $exited += $item.Id; continue }
+                $current = Read-TrialPriority $item
+                if ($expected[$item.Id] -eq 'BelowNormal' -and $current -eq 'BelowNormal') {
+                    $item.PriorityClass = 'Normal'
+                    $current = Read-TrialPriority $item
+                }
+                if ($current -ne 'Normal') { throw 'Priority conflict or restore failed' }
+                $restored += $item.Id
+            } catch {
+                $failed += $item.Id
             }
-            if ($current -ne 'Normal') { throw 'Priority conflict or restore failed' }
-            $outcome = 'restored_verified'
         }
-        [Console]::WriteLine((@{event=$outcome; reason=$reason; activations=$changes} | ConvertTo-Json -Compress))
+        if ($failed.Count -gt 0) { throw ('Check priority for PID: ' + ($failed -join ', ')) }
+        $outcome = if ($restored.Count -eq 0) { 'job_exited' } else { 'restored_verified' }
+        [Console]::WriteLine((@{event=$outcome; reason=$reason; activations=$changes;
+            restored=$restored; exited=$exited} | ConvertTo-Json -Compress))
     }
 }
-$game = Get-TrialProcess $env:WINOPT_GAME_ID $env:WINOPT_GAME_START
-$job = Get-TrialProcess $env:WINOPT_JOB_ID $env:WINOPT_JOB_START
-if ($game.Id -eq $job.Id -or [IO.Path]::GetFileName($job.MainModule.FileName) -ine $env:WINOPT_JOB_NAME) {
-    throw 'The selected executable does not match the requested job'
+function Get-BackgroundJob($GameProcess, $Number, $Started, $Name) {
+    $candidate = Get-TrialProcess $Number $Started
+    if ($GameProcess.Id -eq $candidate.Id -or [IO.Path]::GetFileName($candidate.MainModule.FileName) -ine $Name) {
+        throw 'The selected executable does not match the requested job'
+    }
+    $instance = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $candidate.Id)
+    $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+        throw 'The background process must belong to this user'
+    }
+    return $candidate
 }
-$instance = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $job.Id)
-$owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
-if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-    throw 'The background process must belong to this user'
+$game = Get-TrialProcess $env:WINOPT_GAME_ID $env:WINOPT_GAME_START
+$selected = @(Get-BackgroundJob $game $env:WINOPT_JOB_ID $env:WINOPT_JOB_START $env:WINOPT_JOB_NAME)
+foreach ($extra in (ConvertFrom-Json -InputObject $env:WINOPT_EXTRA_JOBS)) {
+    $selected += Get-BackgroundJob $game $extra.pid $extra.started $extra.name
 }
 $inputPipe = [Console]::OpenStandardInput()
 $stop = $inputPipe
 if ([int]$env:WINOPT_DURATION -ne 0) {
     $stop = $inputPipe.ReadAsync([byte[]]@(0),0,1)
 }
-Invoke-Trial $game $job $stop $env:WINOPT_DURATION ($env:WINOPT_APPROVED -eq 'yes')
+Invoke-Trial $game $selected $stop $env:WINOPT_DURATION ($env:WINOPT_APPROVED -eq 'yes')

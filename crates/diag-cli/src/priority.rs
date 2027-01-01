@@ -1,4 +1,4 @@
-//! Explicit, process-scoped CPU scheduling trial for a single background job.
+//! Explicit, process-scoped CPU scheduling trial for selected background jobs.
 mod measurement;
 use super::{cancelled, target::GameProcess};
 use anyhow::{Context, Result, bail};
@@ -8,13 +8,14 @@ use std::{
     time::Duration,
 };
 
-use winopt_optimizer::{BACKGROUND_JOBS, supports_background_trial};
+use winopt_optimizer::{BACKGROUND_JOBS, MAX_FOCUS_JOBS, supports_background_trial};
 const SCRIPT: &str = include_str!("priority.ps1");
 
 struct Trial {
     game: u32,
     job: u32,
     name: String,
+    extra: Vec<(u32, u64, String)>,
     seconds: u32,
     approved: bool,
     expected: Option<(u64, u64)>,
@@ -39,6 +40,7 @@ impl Trial {
         if !supports_background_trial(&name) {
             bail!("supported background jobs: {}", BACKGROUND_JOBS.join(", "));
         }
+        let mut extra = Vec::new();
         let mut seconds = None;
         let mut focused = false;
         let mut approved = false;
@@ -48,6 +50,34 @@ impl Trial {
         let mut it = flags.iter();
         while let Some(flag) = it.next() {
             match flag.as_str() {
+                "--also-job" => {
+                    let pid = it
+                        .next()
+                        .context("missing additional PID")?
+                        .parse::<u32>()?;
+                    let start = it
+                        .next()
+                        .context("missing additional start")?
+                        .parse::<u64>()?;
+                    let exe = it
+                        .next()
+                        .context("missing additional executable")?
+                        .to_ascii_lowercase();
+                    if extra.len() >= MAX_FOCUS_JOBS - 1
+                        || pid <= 4
+                        || pid == std::process::id()
+                        || pid == game
+                        || pid == job
+                        || start == 0
+                        || !supports_background_trial(&exe)
+                        || extra.iter().any(|(id, _, _)| *id == pid)
+                    {
+                        bail!(
+                            "select distinct supported jobs with known start times, up to {MAX_FOCUS_JOBS} total"
+                        );
+                    }
+                    extra.push((pid, start, exe));
+                }
                 "--while-focused" if !focused => focused = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
@@ -72,6 +102,9 @@ impl Trial {
                 _ => bail!("unknown or duplicate option {flag}"),
             }
         }
+        if !focused && !extra.is_empty() {
+            bail!("additional jobs require --while-focused");
+        }
         if focused
             && (seconds.is_some() || presentmon.is_some() || expected.is_none() || !cancel_on_eof)
         {
@@ -88,6 +121,7 @@ impl Trial {
         }
         Ok(Self {
             presentmon,
+            extra,
             game,
             job,
             name,
@@ -127,6 +161,14 @@ pub fn run(args: &[String]) -> Result<()> {
     {
         bail!("process changed since selection; refresh the process list");
     }
+    let mut extra = Vec::new();
+    for (pid, start, name) in &trial.extra {
+        let other = GameProcess::resolve(Some(name), Some(*pid))?;
+        if other.started != *start {
+            bail!("background job changed since selection; refresh the process list");
+        }
+        extra.push(serde_json::json!({"pid":pid,"started":start,"name":name}));
+    }
     let mut command = worker()?;
     // Never interpolate user input into the script. Closing stdin signals
     // cancellation, including if this process exits unexpectedly.
@@ -139,6 +181,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .env("WINOPT_GAME_START", game.started.to_string())
         .env("WINOPT_JOB_ID", job.pid.to_string())
         .env("WINOPT_JOB_START", job.started.to_string())
+        .env("WINOPT_EXTRA_JOBS", serde_json::to_string(&extra)?)
         .env("WINOPT_JOB_NAME", &trial.name)
         .env("WINOPT_DURATION", trial.seconds.to_string())
         .env("WINOPT_APPROVED", if trial.approved { "yes" } else { "no" })
@@ -214,6 +257,28 @@ mod tests {
         )
     }
     #[test]
+    fn multiple_jobs_are_limited_to_distinct_explicit_focus_targets() {
+        let base = "101 102 7zG.exe --while-focused --expect-starts 1 2 --cancel-on-eof";
+        let three = format!("{base} --also-job 103 3 WinRAR.exe --also-job 104 4 rar.exe");
+        let four = format!("{three} --also-job 105 5 ffmpeg.exe");
+        let t = parse(&four).unwrap();
+        assert_eq!(t.extra.len(), 3);
+        assert!(!t.approved);
+        assert!(parse(&format!("{four} --also-job 106 6 7za.exe")).is_err());
+        for bad in [
+            "101 1 7z.exe",
+            "102 3 rar.exe",
+            "103 9 ffmpeg.exe",
+            "105 0 rar.exe",
+            "105 2 explorer.exe",
+            "105 2",
+            "4 1 7z.exe",
+        ] {
+            assert!(parse(&format!("{three} --also-job {bad}")).is_err());
+        }
+        assert!(parse("101 102 rar.exe --also-job 103 2 7z.exe").is_err());
+    }
+    #[test]
     fn trial_is_preview_unless_explicit_and_bounded() {
         let t = parse("101 102 7z.exe").unwrap();
         assert!(!t.approved);
@@ -262,6 +327,57 @@ mod tests {
             assert!(parse(invalid).is_err());
         }
     }
+    #[test]
+    #[cfg(windows)]
+    fn group_checks_every_job_and_isolates_restore_failures() {
+        let (functions, _) = SCRIPT.split_once("$game = Get-TrialProcess").unwrap();
+        let fixture = r#"
+        function New-TestJob([int]$Number) {
+            $p=[pscustomobject]@{Id=$Number;ProcessName='test';PriorityClass='Normal';HasExited=$false;Reads=0}
+            $p | Add-Member -MemberType ScriptMethod -Name Refresh -Value { $this.Reads++ }
+            return $p
+        }
+        $game=[pscustomobject]@{Id=11;HasExited=$false}
+        $a=New-TestJob 12
+        $b=New-TestJob 13
+        $pair=@($a,$b)
+        $b.PriorityClass='Idle'
+        $failed=$false
+        try {Invoke-Trial $game $pair ([IO.MemoryStream]::new([byte[]]@(1))) 0 $true} catch {$failed=$true}
+        if (-not $failed -or $a.Reads -ne 1 -or $a.PriorityClass -ne 'Normal') {throw 'partial preflight'}
+        $b.PriorityClass='Normal'
+        function Start-Sleep {param($Milliseconds) $a.PriorityClass='Idle'}
+        $failed=$false
+        try {Invoke-Trial $game $pair ([IO.MemoryStream]::new([byte[]]@(1,0))) 0 $true} catch {$failed=$true}
+        if (-not $failed -or $a.PriorityClass -ne 'Idle' -or $b.PriorityClass -ne 'Normal') {throw 'isolated rollback failed'}
+        $a.PriorityClass='Normal'
+        $states = [Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $a.HasExited=$true; $states.Add($b.PriorityClass)}
+        Invoke-Trial $game $pair ([IO.MemoryStream]::new([byte[]]@(1,0,1))) 0 $true
+        if (($states -join ',') -ne 'BelowNormal,Normal,BelowNormal' -or $b.PriorityClass -ne 'Normal') {throw 'remaining job stopped'}
+        "#;
+        let output = worker()
+            .unwrap()
+            .arg(format!("{functions}\n{fixture}"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = String::from_utf8_lossy(&output.stdout);
+        let events: Vec<serde_json::Value> = out
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(events[0]["job_pids"], serde_json::json!([12, 13]));
+        let end = events.last().unwrap();
+        assert_eq!(end["restored"], serde_json::json!([13]));
+        assert_eq!(end["exited"], serde_json::json!([12]));
+    }
+
     #[test]
     #[cfg(windows)]
     fn helper_changes_only_its_own_priority_and_restores_on_pipe_close() {

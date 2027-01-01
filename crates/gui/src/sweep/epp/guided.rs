@@ -115,7 +115,7 @@ impl WinOptApp {
             return true;
         }
         if background {
-            ui.label(tr("Выберите игру, затем задачу, которая может работать медленнее. Пока окно игры активно, Windows будет реже отдавать процессор этой задаче при конкуренции за ресурсы. Схема питания и приоритет самой игры сохранятся.", "Choose the game, then a job that can run slower. When the game has focus and tasks compete for CPU time, Windows gives the job lower priority. Game priority and power settings stay unchanged."));
+            ui.label(tr("Выберите игру, затем отметьте до четырёх фоновых задач, которые могут работать медленнее. Пока окно игры активно, Windows будет реже отдавать процессор этим задачам при конкуренции за ресурсы. Схема питания и приоритет самой игры сохранятся.", "Choose the game, then up to four jobs that can run slower. When the game has focus and tasks compete for CPU time, Windows gives those jobs lower priority. Game priority and power settings stay unchanged."));
             if !self.sweep.status.is_empty() {
                 ui.strong(&self.sweep.status);
             }
