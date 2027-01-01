@@ -29,7 +29,7 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
     if ($GameProcess.HasExited -or ($Seconds -ne 0 -and $jobs.Count -ne 1)) { throw 'Invalid session' }
     [Console]::WriteLine((@{event='preview'; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
         job_pids=$ids; job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
-        approved=$Approved} | ConvertTo-Json -Compress))
+        adaptive=($env:WINOPT_ADAPTIVE -eq 'yes'); approved=$Approved} | ConvertTo-Json -Compress))
     if (-not $Approved) { return }
     if ($Seconds -eq 0) {
         Invoke-FocusSession $GameProcess $jobs $StopSignal
@@ -68,9 +68,9 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
 }
 # Only confirmed background processes change. Hold their process handles
 # across focus changes and retire the session on any priority conflict.
-function Read-FocusSignal($Pipe) {
+function Read-FocusSignal($Pipe, $Request) {
     $byte = [byte[]]@(0)
-    [Console]::WriteLine('focus?')
+    [Console]::WriteLine($Request)
     [Console]::Out.Flush()
     $read = $Pipe.ReadAsync($byte,0,1)
     if (-not $read.Wait(3000) -or $read.Result -ne 1) { return -1 }
@@ -85,12 +85,28 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
     try {
         while ($true) {
             if ($GameProcess.HasExited) { $reason='game_exited'; break }
-            $signal = Read-FocusSignal $Pipe
-            if ($signal -notin 0,1) { break }
-            $target = if ($signal -eq 1) { 'BelowNormal' } else { 'Normal' }
+            $adaptive = $env:WINOPT_ADAPTIVE -eq 'yes'
+            $request = 'focus?'
+            if ($adaptive) {
+                $GameProcess.Refresh()
+                $ticks = @($GameProcess.TotalProcessorTime.Ticks)
+                foreach ($sampleProcess in $Jobs) {
+                    $sampleProcess.Refresh()
+                    if ($sampleProcess.HasExited) { $ticks += 0 }
+                    else { $ticks += $sampleProcess.TotalProcessorTime.Ticks }
+                }
+                $request = 'cpu? ' + ($ticks -join ' ')
+            }
+            $signal = Read-FocusSignal $Pipe $request
+            if ($signal -lt 0 -or $signal -ge (1 -shl $Jobs.Count) -or
+                (-not $adaptive -and $signal -gt 1)) { break }
+            $index = 0
             $active = 0
             foreach ($item in $Jobs) {
                 if ($GameProcess.HasExited) { $reason='game_exited'; break }
+                $bit = if ($adaptive) { 1 -shl $index } else { 1 }
+                $index++
+                $target = if (($signal -band $bit) -ne 0) { 'BelowNormal' } else { 'Normal' }
                 if ($item.HasExited) { continue }
                 $active++
                 if ((Read-TrialPriority $item) -ne $expected[$item.Id]) {

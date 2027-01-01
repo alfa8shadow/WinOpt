@@ -208,11 +208,16 @@ fn device_check_returns_only_summary_fields_and_rejects_writes() {
     assert_eq!(data["schema"], "winopt-device-v1");
     assert!(data["ram_bytes"].as_u64().unwrap() > 0);
     assert!(data["logical_processors"].as_u64().unwrap() > 0);
+    let topology = &data["cpu_topology"];
+    assert_eq!(topology["logical_processors"], data["logical_processors"]);
+    assert!(topology["architecture"].is_string());
+    assert_eq!(topology.as_object().unwrap().len(), 5);
     let allowed = [
         "schema",
         "cpu_interval_s",
         "cpu_percent",
         "logical_processors",
+        "cpu_topology",
         "ram_bytes",
         "available_bytes",
         "external_supply",

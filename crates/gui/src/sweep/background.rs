@@ -9,6 +9,7 @@ struct Selection {
     game_start: u64,
     job: u32,
     job_start: u64,
+    adaptive: bool,
     extra: [(u32, u64); MAX_FOCUS_JOBS - 1],
     seconds: u32,
 }
@@ -19,6 +20,7 @@ impl Selection {
             game_start: game.started,
             job: job.pid,
             job_start: job.started,
+            adaptive: false,
             extra: Default::default(),
             seconds,
         }
@@ -56,6 +58,7 @@ impl Selection {
                         .map(|v| v.as_u64())
                         .eq(self.ids().map(|id| Some(u64::from(id))))
                 }))
+            && r["adaptive"].as_bool().unwrap_or(false) == self.adaptive
             && r["seconds"] == self.seconds
             && r["approved"] == approved
             && r["original"] == "Normal"
@@ -73,6 +76,7 @@ pub(super) struct Picker {
     checked: Vec<usize>,
     measured: bool,
     focused: bool,
+    adaptive: bool,
     recorder: String,
     expand: bool,
     seconds: u32,
@@ -86,6 +90,7 @@ impl Default for Picker {
             checked: Vec::new(),
             measured: false,
             focused: false,
+            adaptive: false,
             recorder: String::new(),
             expand: false,
             seconds: 60,
@@ -702,7 +707,14 @@ impl Sweep {
             self.status.clear();
         }
         if self.background.focused {
-            ui.small(if ru {"Без таймера. При переключении окна восстановится обычный приоритет. При возврате в игру приоритет снова снизится. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Returning to the game lowers it again. Closing the game ends this session."});
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut self.background.adaptive, if ru {"Только при нагрузке на процессор (эксперимент)"} else {"Only under CPU load (experimental)"}).changed() {
+                    self.background.reviewed = None;
+                    self.status.clear();
+                }
+                ui.label("?").on_hover_text(if ru {"Игра и задача должны использовать хотя бы половину потока каждая два замера подряд. Четыре замера ниже 20% у любой из них возвращают обычный приоритет. Интервал около 0,5 с. Это не гарантия прироста FPS."} else {"Both game and job must use at least half a CPU thread for two samples. Four samples below 20% for either restore normal priority. Samples are about 0.5 s apart. FPS gains are not guaranteed."});
+            });
+            ui.small(if ru {"Без таймера. При переключении окна вернётся обычный приоритет. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Closing the game ends the session."});
         } else {
             if ui
                 .add(
@@ -754,6 +766,7 @@ impl Sweep {
                 self.background.seconds
             },
         );
+        selection.adaptive = self.background.focused && self.background.adaptive;
         for (slot, row) in selection.extra.iter_mut().zip(&jobs[1..]) {
             *slot = (row.pid, row.started);
         }
@@ -805,6 +818,9 @@ impl Sweep {
                     .arg(selection.job_start.to_string());
                 if self.background.focused {
                     cmd.arg("--while-focused");
+                    if selection.adaptive {
+                        cmd.arg("--adaptive-cpu");
+                    }
                     for row in &jobs[1..] {
                         cmd.arg("--also-job")
                             .arg(row.pid.to_string())
@@ -881,6 +897,7 @@ mod tests {
             job_start: 6,
             extra: Default::default(),
             seconds: 60,
+            adaptive: false,
         };
         let mut picker = Picker {
             measured: true,
@@ -919,6 +936,7 @@ mod tests {
             job_start: 2,
             extra: Default::default(),
             seconds: 60,
+            adaptive: false,
         };
         let event = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
         assert!(s.matches_preview(&event, false));
@@ -931,6 +949,15 @@ mod tests {
         focus_event["seconds"] = 0.into();
         focus_event["job_pids"] = serde_json::json!([101]);
         assert!(focused.matches_preview(&focus_event, false));
+        let adaptive = Selection {
+            adaptive: true,
+            ..focused
+        };
+        assert!(!adaptive.matches_preview(&focus_event, false));
+        focus_event["adaptive"] = true.into();
+        assert!(adaptive.matches_preview(&focus_event, false));
+        assert!(!focused.matches_preview(&focus_event, false));
+        focus_event["adaptive"] = false.into();
         assert!(!s.matches_preview(&focus_event, false));
         let mut batch = focused;
         batch.extra[0] = (105, 6);
@@ -961,6 +988,7 @@ mod tests {
             job_start: 2,
             extra: Default::default(),
             seconds: 60,
+            adaptive: false,
         };
         let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
         let output = |v: String| {

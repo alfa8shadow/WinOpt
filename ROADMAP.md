@@ -4,6 +4,11 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Read-only CPU architecture, physical core count, visible logical processors, observed SMT and Intel hybrid flag. No per-core type inference or affinity writes.
+- [x] Optional load-aware background priority in focused sessions. Sample held process CPU times on the existing heartbeat, gate each selected job independently and reset on focus loss. Fixed mode and timed comparisons remain separate.
+- [ ] Validate the experimental 50% / 20% thread thresholds against unchanged and fixed priority in alternating repeatable runs. Record game frame tails, job completion time, helper overhead, power and thermal conditions. Do not enable by default without independent confirmation.
+- [ ] Combine verified CPU policies with individual presets only after testing independent rollback, AC/DC transitions and per-workload regressions.
+
 - [x] Offer an opt-in foreground-aware session for up to four selected background jobs from Games, including WinRAR and graphical 7-Zip. Check every process before applying changes and isolate rollback failures. Verify Normal → BelowNormal while playing, restore on focus loss or pipe closure and stop on conflicts. Exercise transitions on the Windows test helper itself.
 
 - [x] Check power, battery, CPU and RAM on demand from Diagnostics or `WinOpt.exe --diag --device-check` without collecting process names or device identifiers.

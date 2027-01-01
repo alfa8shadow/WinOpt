@@ -79,6 +79,39 @@ fn display(ui: &mut egui::Ui, v: &Value, ru: bool) {
         .as_f64()
         .map_or_else(|| missing.to_owned(), |n| format!("{n:.1}%"));
     design::row(ui, tr("Загрузка процессора", "CPU usage"), cpu);
+    let topology = &v["cpu_topology"];
+    let arch = topology["architecture"].as_str().unwrap_or(missing);
+    let cores = topology["physical_cores"]
+        .as_u64()
+        .map_or_else(|| "—".into(), |n| n.to_string());
+    let threads = v["logical_processors"]
+        .as_u64()
+        .map_or_else(|| "—".into(), |n| n.to_string());
+    design::row(
+        ui,
+        tr(
+            "Архитектура · ядра / потоки",
+            "Architecture · cores / threads",
+        ),
+        format!("{arch} · {cores} / {threads}"),
+    );
+    if let Some(smt) = topology["smt_observed"].as_bool() {
+        design::row(
+            ui,
+            "SMT / Hyper-Threading",
+            if smt {
+                tr("Обнаружено", "Detected")
+            } else {
+                tr("Не обнаружено", "Not detected")
+            },
+        );
+    }
+    if topology["intel_hybrid"] == true {
+        ui.small(tr(
+            "Гибридный Intel. Распределением потоков управляет Windows.",
+            "Hybrid Intel. Windows manages thread placement.",
+        ));
+    }
     if let (Some(a), Some(t)) = (v["available_bytes"].as_f64(), v["ram_bytes"].as_f64()) {
         let unit = tr("ГиБ", "GiB");
         design::row(

@@ -153,6 +153,7 @@ pub fn check() -> Result<Value> {
         "schema":"winopt-device-v1",
         "cpu_interval_s":elapsed,
         "cpu_percent":(threads>0 && (0.0..=100.0).contains(&cpu)).then_some(cpu),
+        "cpu_topology":winopt_cpu::CpuTopology::detect(threads),
         "logical_processors":(threads>0).then_some(threads),
         "ram_bytes":(total>0).then_some(total),
         "available_bytes":(total>0 && available<=total).then_some(available),

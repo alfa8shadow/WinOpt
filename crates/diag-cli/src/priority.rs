@@ -1,4 +1,5 @@
 //! Explicit, process-scoped CPU scheduling trial for selected background jobs.
+mod demand;
 mod measurement;
 use super::{cancelled, target::GameProcess};
 use anyhow::{Context, Result, bail};
@@ -18,6 +19,7 @@ struct Trial {
     extra: Vec<(u32, u64, String)>,
     seconds: u32,
     approved: bool,
+    adaptive: bool,
     expected: Option<(u64, u64)>,
     presentmon: Option<PathBuf>,
 }
@@ -43,6 +45,7 @@ impl Trial {
         let mut extra = Vec::new();
         let mut seconds = None;
         let mut focused = false;
+        let mut adaptive = false;
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
@@ -79,6 +82,7 @@ impl Trial {
                     extra.push((pid, start, exe));
                 }
                 "--while-focused" if !focused => focused = true,
+                "--adaptive-cpu" if !adaptive => adaptive = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
                 "--expect-starts" if expected.is_none() => {
@@ -101,6 +105,9 @@ impl Trial {
                 }
                 _ => bail!("unknown or duplicate option {flag}"),
             }
+        }
+        if adaptive && !focused {
+            bail!("adaptive CPU requires --while-focused");
         }
         if !focused && !extra.is_empty() {
             bail!("additional jobs require --while-focused");
@@ -127,6 +134,7 @@ impl Trial {
             name,
             seconds: if focused { 0 } else { seconds },
             approved,
+            adaptive,
             expected,
         })
     }
@@ -177,6 +185,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     command
         .arg(SCRIPT)
+        .env("WINOPT_ADAPTIVE", if trial.adaptive { "yes" } else { "no" })
         .env("WINOPT_GAME_ID", game.pid.to_string())
         .env("WINOPT_GAME_START", game.started.to_string())
         .env("WINOPT_JOB_ID", job.pid.to_string())
@@ -196,7 +205,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if trial.seconds == 0 && trial.approved {
         let mut child = command.stdout(Stdio::piped()).spawn()?;
-        let result = supervise(&mut child, game.pid);
+        let result = supervise(
+            &mut child,
+            game.pid,
+            trial.adaptive.then_some(1 + trial.extra.len()),
+        );
         drop(child.stdin.take());
         let status = child.wait()?;
         result?;
@@ -224,18 +237,25 @@ pub fn run(args: &[String]) -> Result<()> {
 
 // The helper requests one fresh reading at a time. Never queue stale
 // foreground decisions or forward heartbeats into the GUI's output buffer.
-fn supervise(child: &mut std::process::Child, pid: u32) -> Result<()> {
+fn supervise(child: &mut std::process::Child, pid: u32, jobs: Option<usize>) -> Result<()> {
+    let mut gate = demand::Gate::default();
+    let start = std::time::Instant::now();
     use std::io::{BufRead, BufReader, Write};
     let reader = BufReader::new(child.stdout.take().context("missing helper output")?);
     let mut output = std::io::stdout().lock();
     for line in reader.lines() {
         let line = line?;
-        if line == "focus?" {
+        if line == "focus?" || line.starts_with("cpu? ") {
             if cancelled() {
                 drop(child.stdin.take());
             } else if let Some(pipe) = &mut child.stdin {
                 let active = super::focus::foreground(pid) == Some(true);
-                pipe.write_all(&[u8::from(active)])?;
+                let mask = match jobs {
+                    Some(count) => gate.decide(&line, count, active, start.elapsed())?,
+                    None if line == "focus?" => u8::from(active),
+                    None => bail!("unexpected CPU request"),
+                };
+                pipe.write_all(&[mask])?;
             }
         } else {
             writeln!(output, "{line}")?;
@@ -299,6 +319,13 @@ mod tests {
         assert!(measured.presentmon.is_some());
         let session = "101 102 7z.exe --while-focused --expect-starts 1 2 --cancel-on-eof";
         assert_eq!(parse(session).unwrap().seconds, 0);
+        assert!(
+            parse(&format!("{session} --adaptive-cpu"))
+                .unwrap()
+                .adaptive
+        );
+        assert!(parse("101 102 7z.exe --adaptive-cpu").is_err());
+        assert!(parse(&format!("{session} --adaptive-cpu --adaptive-cpu")).is_err());
         assert!(!parse(session).unwrap().approved);
         assert!(parse(&format!("{session} --approved")).unwrap().approved);
         for extra in [
@@ -376,6 +403,43 @@ mod tests {
         let end = events.last().unwrap();
         assert_eq!(end["restored"], serde_json::json!([13]));
         assert_eq!(end["exited"], serde_json::json!([12]));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn adaptive_worker_routes_masks_and_restores_on_disconnect() {
+        let (functions, _) = SCRIPT.split_once("$game = Get-TrialProcess").unwrap();
+        let fixture = r#"
+        $game = [Diagnostics.Process]::GetCurrentProcess()
+        $job = [pscustomobject]@{Id=0;HasExited=$false;PriorityClass='Normal';TotalProcessorTime=[TimeSpan]::Zero}
+        $job | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $other = [Diagnostics.Process]::GetCurrentProcess()
+        $other.PriorityClass = 'Normal'
+        $mockGame = [pscustomobject]@{Id=1;HasExited=$false;TotalProcessorTime=$game.TotalProcessorTime}
+        $mockGame | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $states = [Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $states.Add($job.PriorityClass + '/' + (Read-TrialPriority $other))}
+        Invoke-Trial $mockGame @($job,$other) ([IO.MemoryStream]::new([byte[]]@(1,2,0,3))) 0 $true
+        if (($states -join ',') -ne 'BelowNormal/Normal,Normal/BelowNormal,Normal/Normal,BelowNormal/BelowNormal') {throw 'wrong mask'}
+        if ($job.PriorityClass -ne 'Normal' -or (Read-TrialPriority $other) -ne 'Normal') {throw 'missing restore'}
+        "#;
+        let output = worker()
+            .unwrap()
+            .env("WINOPT_ADAPTIVE", "yes")
+            .arg(format!("{functions}\n{fixture}"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .matches("cpu? ")
+                .count(),
+            5
+        );
     }
 
     #[test]
