@@ -1,7 +1,7 @@
 //! A temporary AC-only trial. The caller owns the WinOpt writer lock.
 use super::restore::{RestoreError, finish_log};
 use serde_json::{Value, json};
-use winopt_power::epp::KEY;
+use winopt_power::{boost, epp::KEY};
 use winopt_storage::{SettingOperationInput, Storage};
 
 pub(super) trait Provider {
@@ -31,10 +31,15 @@ pub(super) fn restore(
     provider: &mut impl Provider,
 ) -> Result<Value, RestoreError> {
     let (a, b) = values(old, new)?;
+    restore_setting(provider, a, b)?;
+    Ok(json!(a))
+}
+
+fn restore_setting(provider: &mut dyn Provider, a: u8, b: u8) -> Result<(), RestoreError> {
     for _ in 0..2 {
         let current = provider.read()?;
         if current == a {
-            return Ok(json!(a));
+            return Ok(());
         }
         if current != b {
             return Err(RestoreError::Conflict);
@@ -44,7 +49,58 @@ pub(super) fn restore(
     if provider.read()? != a {
         return Err(RestoreError::Unverified);
     }
-    Ok(json!(a))
+    Ok(())
+}
+
+pub(super) struct Boost;
+impl Provider for Boost {
+    fn read(&mut self) -> Result<u8, RestoreError> {
+        Ok(boost::read()?)
+    }
+    fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+        Ok(boost::write(value)?)
+    }
+}
+
+pub(super) fn pair_values(old: &Value, new: &Value) -> Result<([u8; 2], [u8; 2]), RestoreError> {
+    let parse =
+        |v: &Value| serde_json::from_value::<[u8; 2]>(v.clone()).map_err(|_| RestoreError::Invalid);
+    let a = parse(old)?;
+    let b = parse(new)?;
+    if a == b || a[0] > 100 || b[0] > 100 || a[1] > 6 || b[1] > 2 {
+        return Err(RestoreError::Invalid);
+    }
+    Ok((a, b))
+}
+
+pub(super) fn restore_pair(
+    old: &Value,
+    new: &Value,
+    epp: &mut dyn Provider,
+    boost: &mut dyn Provider,
+    boost_attempted: bool,
+) -> Result<Value, RestoreError> {
+    let (a, b) = pair_values(old, new)?;
+    // A partial apply can leave either value unchanged. Never overwrite an
+    // external edit, but still compensate the other setting independently.
+    let boost_result = if boost_attempted {
+        restore_setting(boost, a[1], b[1])
+    } else {
+        boost.read().and_then(|v| {
+            if v == a[1] {
+                Ok(())
+            } else {
+                Err(RestoreError::Conflict)
+            }
+        })
+    };
+    let epp_result = restore_setting(epp, a[0], b[0]);
+    boost_result?;
+    epp_result?;
+    if boost.read()? != a[1] {
+        return Err(RestoreError::Conflict);
+    }
+    Ok(old.clone())
 }
 
 pub struct Trial<'a> {
@@ -72,41 +128,104 @@ impl Trial<'_> {
         hold: impl FnOnce(),
         now: impl Fn() -> u64,
     ) -> Result<(), RestoreError> {
+        self.execute_profile(db, provider, allowed, hold, now, None)
+    }
+
+    /// The caller must own the same writer lock as for a single EPP trial.
+    /// Both original values are durably prepared before either can change.
+    pub fn run_with_boost(
+        &self,
+        db: &mut Storage,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+        boost: Option<(u8, u8)>,
+    ) -> Result<(), RestoreError> {
+        match boost {
+            None => self.run(db, allowed, hold, now),
+            Some((a, b)) => self.execute_profile(
+                db,
+                &mut Windows,
+                allowed,
+                hold,
+                now,
+                Some((a, b, &mut Boost)),
+            ),
+        }
+    }
+
+    fn execute_profile(
+        &self,
+        db: &mut Storage,
+        provider: &mut impl Provider,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+        mut boost: Option<(u8, u8, &mut dyn Provider)>,
+    ) -> Result<(), RestoreError> {
         let id = self.id;
-        let old = json!(self.original);
-        let new = json!(self.proposed);
-        values(&old, &new)?;
-        if !allowed() || provider.read()? != self.original {
+        let (key, old, new, name) = if let Some((a, b, _)) = &boost {
+            let old = json!([self.original, a]);
+            let new = json!([self.proposed, b]);
+            pair_values(&old, &new)?;
+            (boost::KEY, old, new, "[EPP, Boost]")
+        } else {
+            let old = json!(self.original);
+            let new = json!(self.proposed);
+            values(&old, &new)?;
+            (KEY, old, new, "EPP")
+        };
+        let mut unchanged = || -> Result<bool, RestoreError> {
+            if let Some((a, _, p)) = &mut boost
+                && p.read()? != *a
+            {
+                return Ok(false);
+            }
+            Ok(provider.read()? == self.original)
+        };
+        if !allowed() || !unchanged()? {
             return Err(RestoreError::Conflict);
         }
         db.create_change(
             &winopt_rollback::TransactionIntent {
                 transaction_id: id.into(),
                 created_at_unix_ms: self.started_ms,
-                description: format!(
-                    "Temporary Balanced AC processor EPP {} to {}",
-                    self.original, self.proposed
-                ),
+                description: format!("Temporary Balanced AC processor {name} {old} to {new}"),
             },
-            KEY,
+            key,
             &old,
             &new,
         )?;
-        let check = provider.read();
-        if !matches!(check,Ok(n) if n==self.original) || !allowed() {
+        let check = unchanged();
+        if !matches!(check, Ok(true)) || !allowed() {
             db.cancel_before_write(id, now())?;
             check?;
             return Err(RestoreError::Conflict);
         }
+        let mut boost_attempted = false;
         let result = (|| -> Result<std::thread::Result<()>, RestoreError> {
-            provider.write(self.proposed)?;
+            if self.original != self.proposed {
+                provider.write(self.proposed)?;
+            }
             if provider.read()? != self.proposed {
                 return Err(RestoreError::Unverified);
+            }
+            if let Some((a, b, p)) = &mut boost {
+                if p.read()? != *a || !allowed() {
+                    return Err(RestoreError::Conflict);
+                }
+                if a != b {
+                    boost_attempted = true;
+                    p.write(*b)?;
+                }
+                if p.read()? != *b || provider.read()? != self.proposed {
+                    return Err(RestoreError::Unverified);
+                }
             }
             db.record_setting_operation(
                 id,
                 SettingOperationInput {
-                    setting_id: KEY,
+                    setting_id: key,
                     original_value: &old,
                     proposed_value: &new,
                     applied_value: Some(&new),
@@ -128,8 +247,11 @@ impl Trial<'_> {
             .map(|e| e.to_string())
             .into_iter()
             .collect();
-        let recovered = restore(&old, &new, provider);
-        finish_log(db, id, KEY, (&old, &new), now(), errors, recovered)?;
+        let recovered = match boost {
+            Some((_, _, p)) => restore_pair(&old, &new, provider, p, boost_attempted),
+            None => restore(&old, &new, provider),
+        };
+        finish_log(db, id, key, (&old, &new), now(), errors, recovered)?;
         if let Err(payload) = result? {
             std::panic::resume_unwind(payload);
         }
@@ -564,5 +686,122 @@ mod tests {
         assert!(values(&json!(101), &json!(0)).is_err());
         assert!(values(&json!(10), &json!(10)).is_err());
         assert!(fake.writes.is_empty());
+    }
+
+    fn fake(value: u8, fail_first: bool) -> Fake {
+        Fake {
+            value,
+            writes: vec![],
+            fail_first,
+        }
+    }
+
+    #[test]
+    fn pair_journal_covers_partial_apply_and_failed_readback() {
+        for (fail_epp, fail_boost) in [(true, false), (false, true), (false, false)] {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut epp = fake(40, fail_epp);
+            let mut boost = fake(6, fail_boost);
+            let trial = Trial {
+                id: "pair",
+                original: 40,
+                proposed: 25,
+                started_ms: 1,
+            };
+            let result = trial.execute_profile(
+                &mut db,
+                &mut epp,
+                || true,
+                || assert!(!fail_epp && !fail_boost),
+                || 2,
+                Some((6, 1, &mut boost)),
+            );
+            assert_eq!(result.is_err(), fail_epp || fail_boost);
+            assert_eq!(epp.writes, [25, 40]);
+            if fail_epp {
+                assert!(boost.writes.is_empty());
+            } else {
+                assert_eq!(boost.writes, [1, 6]);
+            }
+            let record = db.get_transaction("pair").unwrap().unwrap();
+            assert_eq!(record.snapshots[0].original_value, json!([40, 6]));
+            assert_eq!(record.operations[0].proposed_value, json!([25, 1]));
+            assert_eq!(record.operations[0].setting_id, boost::KEY);
+            assert_eq!(record.state, TransactionState::RolledBack);
+        }
+    }
+
+    #[test]
+    fn compound_profile_skips_identical_values_and_checks_approval_between_writes() {
+        for (old_epp, old_boost, cancel) in [(25, 2, false), (40, 1, false), (40, 2, true)] {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut epp = fake(old_epp, false);
+            let mut boost = fake(old_boost, false);
+            let trial = Trial {
+                id: "pair",
+                original: old_epp,
+                proposed: 25,
+                started_ms: 1,
+            };
+            let checks = std::cell::Cell::new(0);
+            let result = trial.execute_profile(
+                &mut db,
+                &mut epp,
+                || {
+                    checks.set(checks.get() + 1);
+                    !cancel || checks.get() < 3
+                },
+                || assert!(!cancel),
+                || 2,
+                Some((old_boost, 1, &mut boost)),
+            );
+            assert_eq!(result.is_err(), cancel);
+            assert_eq!(epp.writes.is_empty(), old_epp == 25);
+            assert_eq!(boost.writes.is_empty(), cancel || old_boost == 1);
+            assert_eq!((epp.value, boost.value), (old_epp, old_boost));
+        }
+    }
+
+    #[test]
+    fn saved_pair_rejects_malformed_values_and_isolates_conflicts() {
+        let old = json!([40, 2]);
+        let new = json!([25, 1]);
+        for invalid in [
+            json!([25, 3]),
+            json!([25, 1, 1]),
+            json!([101, 1]),
+            old.clone(),
+            json!(25),
+        ] {
+            assert!(pair_values(&old, &invalid).is_err());
+        }
+        assert!(pair_values(&json!([40, 7]), &new).is_err());
+        for (x, y) in [(25, 2), (40, 1), (25, 1), (25, 4), (77, 1)] {
+            let mut epp = fake(x, false);
+            let mut boost = fake(y, false);
+            let result = restore_pair(&old, &new, &mut epp, &mut boost, true);
+            assert_eq!(result.is_err(), x == 77 || y == 4);
+            assert_eq!(epp.value, if x == 77 { 77 } else { 40 });
+            assert_eq!(boost.value, if y == 4 { 4 } else { 2 });
+        }
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_change(
+            &winopt_rollback::TransactionIntent {
+                transaction_id: "pair".into(),
+                created_at_unix_ms: 1,
+                description: "pair".into(),
+            },
+            boost::KEY,
+            &old,
+            &new,
+        )
+        .unwrap();
+        assert!(crate::restore::is_power_operation(boost::KEY));
+        assert!(
+            crate::detect_pending(&db)
+                .unwrap()
+                .reviewable_restores
+                .contains("pair")
+        );
     }
 }

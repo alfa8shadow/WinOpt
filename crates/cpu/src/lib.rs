@@ -1,3 +1,7 @@
+mod topology;
+
+pub use topology::{TopologySummary, topology_summary};
+
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sysinfo::System;

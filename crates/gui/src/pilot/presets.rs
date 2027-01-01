@@ -52,6 +52,29 @@ impl Mode {
             Self::Save => "save",
         }
     }
+    pub(super) fn recommended(self) -> Plan {
+        Plan {
+            boost: Boost::Profile,
+            ..self.preset()
+        }
+    }
+    pub(super) fn boost(self) -> u8 {
+        match self {
+            Self::Save => 0,
+            Self::Work | Self::Games => 1,
+            Self::Boost => 2,
+        }
+    }
+    pub(super) fn boost_label(self, ru: bool) -> &'static str {
+        match (self.boost(), ru) {
+            (0, true) => "Отключить турборежим",
+            (0, false) => "Disable CPU boost",
+            (1, true) => "Включить обычный турборежим",
+            (1, false) => "Enable standard CPU boost",
+            (_, true) => "Запросить усиленный турборежим",
+            (_, false) => "Request aggressive CPU boost",
+        }
+    }
     pub(super) fn preset(self) -> Plan {
         let target = match self {
             Self::Games => 15,
@@ -61,6 +84,7 @@ impl Mode {
         };
         Plan {
             mode: self,
+            boost: Boost::Keep,
             target,
             minutes: 0,
             remember: true,
@@ -68,7 +92,14 @@ impl Mode {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Boost {
+    Keep,
+    Profile,
+    Reviewed(u8),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Plan {
+    pub(super) boost: Boost,
     pub(super) mode: Mode,
     pub(super) target: u8,
     pub(super) minutes: u8,
@@ -80,6 +111,12 @@ impl Default for Plan {
     }
 }
 impl Plan {
+    pub(super) fn transition(self) -> Option<(u8, u8)> {
+        match self.boost {
+            Boost::Reviewed(old) if old != self.mode.boost() => Some((old, self.mode.boost())),
+            _ => None,
+        }
+    }
     pub(super) fn seconds(self) -> Option<u64> {
         (self.minutes > 0).then_some(u64::from(self.minutes) * 60)
     }
@@ -106,12 +143,16 @@ impl Plan {
         } else {
             5..=35
         };
-        range.contains(&self.target)
+        !matches!(self.boost,Boost::Reviewed(n) if n>6)
+            && range.contains(&self.target)
             && self.target.is_multiple_of(5)
             && self.minutes <= 10
             && !(self.remember && self.minutes > 0)
     }
     pub(super) fn improves(self, old: u8) -> bool {
+        if old == self.target {
+            return self.transition().is_some();
+        }
         if self.mode == Mode::Save {
             old < self.target
         } else {
@@ -183,7 +224,7 @@ impl WinOptApp {
                     }),
                 );
                 if response.clicked() && !selected {
-                    plan = mode.preset();
+                    plan = mode.recommended();
                 }
                 design::muted(ui, mode.description(ru));
             };
@@ -208,6 +249,13 @@ impl WinOptApp {
             });
         }
         ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal_wrapped(|ui|{
+                let mut enabled=plan.boost!=Boost::Keep;
+                if ui.checkbox(&mut enabled,plan.mode.boost_label(ru)).changed(){
+                    plan.boost=if enabled {Boost::Profile}else{Boost::Keep};
+                }
+                explain(ui,tr("Windows может повышать частоту выше базовой. Это увеличивает расход энергии и нагрев. Снимите отметку, чтобы сохранить текущий режим. На некоторых процессорах обычный и усиленный режимы работают одинаково.","Windows may raise clocks above base frequency, increasing heat and power use. Clear to keep the current mode. Standard and aggressive modes may behave identically on some CPUs."));
+            });
             egui::CollapsingHeader::new(tr("Настроить профиль", "Customize profile"))
                 .id_salt("preset-tuning")
                 .show(ui, |ui| {
@@ -237,12 +285,12 @@ impl WinOptApp {
                     }
                     if ui
                         .add_enabled(
-                            plan != plan.mode.preset(),
+                            plan != plan.mode.recommended(),
                             egui::Button::new(tr("Сбросить настройки профиля", "Reset profile")),
                         )
                         .clicked()
                     {
-                        plan = plan.mode.preset();
+                        plan = plan.mode.recommended();
                     }
                 });
         });
@@ -279,6 +327,9 @@ impl WinOptApp {
             ui.label(format!("{when} {}.", plan.duration(ru)));
         }
         if !locked {
+            if matches!(plan.boost, Boost::Reviewed(_)) {
+                plan.boost = Boost::Profile;
+            }
             self.pilot.draft = plan;
             if original != plan
                 && !matches!(self.pilot.status, Status::Interrupted | Status::Pending)
@@ -327,7 +378,7 @@ impl WinOptApp {
                 && ui
                     .add_enabled(
                         ready && !self.pilot.running(),
-                        egui::Button::new(tr("Проверить в игре", "Test in game"))
+                        egui::Button::new(tr("Проверить EPP в игре", "Test EPP in game"))
                             .min_size(egui::vec2(140., 36.)),
                     )
                     .clicked()

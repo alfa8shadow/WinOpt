@@ -12,6 +12,7 @@ use winopt_power::{BALANCED_GUID, active_guid, epp};
 use winopt_recovery::epp::Trial;
 
 struct Options<'a> {
+    boost: Option<(u8, u8)>,
     recorder: Option<&'a Path>,
     study_budget: Option<f64>,
     process: Option<GameProcess>,
@@ -32,6 +33,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let proposed = percent(args.next().context("missing target EPP")?)?;
     let (mut seconds, mut expected, mut database) = (None, None, None);
     let mut recorder = None;
+    let mut boost = None;
     let (mut study, mut budget) = (false, None);
     let mut while_playing = false;
     let mut until_stopped = false;
@@ -39,6 +41,18 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
         match flag {
+            "--ac-boost" if boost.is_none() => {
+                let old = args
+                    .next()
+                    .context("missing original Boost")?
+                    .parse::<u8>()?;
+                let new = args.next().context("missing target Boost")?.parse::<u8>()?;
+                ensure!(
+                    old <= 6 && new <= 2 && old != new,
+                    "invalid Boost transition"
+                );
+                boost = Some((old, new));
+            }
             "--study" if !study => study = true,
             "--max-fps-loss" if budget.is_none() => {
                 let value = args
@@ -125,7 +139,12 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         recorder.is_none() || (process.is_some() && seconds >= 50),
         "measurement requires --until-exit and a timeout of at least 50 seconds"
     );
+    ensure!(
+        boost.is_none() || (approval.is_some() && recorder.is_none() && eof),
+        "Boost requires explicit profile approval and cancellation pipe"
+    );
     Ok(Options {
+        boost,
         study_budget: study.then(|| budget.unwrap_or(1.)),
         recorder,
         process,
@@ -208,6 +227,7 @@ impl<'a> Measurement<'a> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        boost,
         study_budget,
         recorder,
         process,
@@ -252,7 +272,7 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     ensure!(allowed(), "requires AC power and active Balanced plan");
     ensure!(
-        original == expected && original != proposed,
+        original == expected && (original != proposed || boost.is_some()),
         "stale preview or unchanged EPP"
     );
     let mut db = Storage::open(std::path::Path::new(path))?;
@@ -293,7 +313,7 @@ pub fn run(args: &[String]) -> Result<()> {
         proposed,
         started_ms,
     }
-    .run(
+    .run_with_boost(
         &mut db,
         || allowed() && still_running(),
         || {
@@ -301,7 +321,7 @@ pub fn run(args: &[String]) -> Result<()> {
             if writeln!(
                 std::io::stdout(),
                 "{}",
-                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_ac":proposed,"seconds":timer})
+                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_boost":boost.map(|(_,b)|b),"applied_ac":proposed,"seconds":timer})
             )
             .and_then(|_|std::io::stdout().flush()).is_err()
             {
@@ -341,6 +361,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         },
         || unix_ms().unwrap_or(started_ms),
+        boost,
     )
     .with_context(|| format!("check recovery state for {id}"))?;
     // Parsing the second CSV can be expensive. Always restore first.
@@ -359,7 +380,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"trial":id,"reason":reason,"restored_ac_epp":original,"comparison":comparison,"capture_error":capture_error})
+        json!({"trial":id,"reason":reason,"restored_boost":boost.map(|(b,_)|b),"restored_ac_epp":original,"comparison":comparison,"capture_error":capture_error})
     );
     Ok(())
 }
@@ -395,6 +416,13 @@ fn preview_and_approval_are_distinct() {
             .untimed
     );
     assert!(!parse(&args("80")).unwrap().untimed);
+    let valid = "25 --approved --expected-ac 33 --database test.db --cancel-on-eof --ac-boost 2 1";
+    assert_eq!(parse(&args(valid)).unwrap().boost, Some((2, 1)));
+    for bad in ["7 1", "2 3", "1 1", "1", "2 1 --ac-boost 2 1"] {
+        assert!(parse(&args(&valid.replace("2 1", bad))).is_err());
+    }
+    assert!(parse(&args("25 --ac-boost 2 1")).is_err());
+    assert!(parse(&args(&valid.replace("--cancel-on-eof", ""))).is_err());
     for s in [
         "80 --until-stopped",
         "80 --until-stopped --cancel-on-eof --seconds 60",

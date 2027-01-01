@@ -428,16 +428,23 @@ impl Storage {
             "SELECT MIN(sequence) FROM state_history WHERE transaction_id=?1 AND current_state='snapshotted'",
             [id], |r| r.get(0))?;
         let sequence = sequence.ok_or(StorageError::IncompleteHistory)?;
+        // Both journal formats own the same AC EPP setting. Keep the
+        // overlap check in the transaction used by begin_saved_restore.
+        let overlap = match op.setting_id.as_str() {
+            "power.balanced.processor.epp.ac" => "power.balanced.processor.epp_boost.ac",
+            "power.balanced.processor.epp_boost.ac" => "power.balanced.processor.epp.ac",
+            key => key,
+        };
         let blocker: Option<(String,Option<i64>)> = self.connection.query_row(
             "SELECT s.transaction_id, MIN(h.sequence) AS first_snapshot
              FROM snapshots s JOIN transactions t ON t.transaction_id=s.transaction_id
              LEFT JOIN state_history h ON h.transaction_id=s.transaction_id AND h.current_state='snapshotted'
-             WHERE s.setting_id=?1 COLLATE NOCASE AND s.transaction_id<>?2
+             WHERE s.setting_id COLLATE NOCASE IN (?1,?4) AND s.transaction_id<>?2
                AND t.state NOT IN ('cancelled','rolled_back')
              GROUP BY s.transaction_id
              HAVING first_snapshot IS NULL OR first_snapshot>?3
              ORDER BY first_snapshot DESC LIMIT 1",
-             params![op.setting_id,id,sequence],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+             params![op.setting_id,id,sequence,overlap],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         match blocker {
             Some((other, Some(_))) => Err(StorageError::NewerChange(other)),
             Some((_, None)) => Err(StorageError::IncompleteHistory),

@@ -1890,6 +1890,9 @@ impl WinOptApp {
                         } else if !report.reviewable_restores.contains(id) {
                             ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
                         } else if let [op] = transaction.operations.as_slice() {
+                            if op.setting_id==winopt_power::boost::KEY {
+                                ui.label(if ru {"Сбалансированная · от сети [EPP, режим Boost]"}else{"Balanced · AC [EPP, Boost mode]"});
+                            }
                             if op.setting_id==winopt_power::epp::KEY {
                                 ui.label(if ru {"Balanced · предпочтение энергосбережения CPU от сети"}else{"Balanced · CPU energy preference on AC"});
                             }

@@ -11,7 +11,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
 };
 mod presets;
-use presets::{Mode, Plan};
+use presets::{Boost, Mode, Plan};
 
 fn rule() -> io::Result<PathBuf> {
     Ok(Preferences::path()?.with_file_name("game-rule.json"))
@@ -20,6 +20,9 @@ pub(super) fn journal() -> io::Result<PathBuf> {
     Ok(Preferences::path()?.with_file_name("automatic.db"))
 }
 fn rule_value(old: u8, plan: Plan) -> Value {
+    if let Boost::Reviewed(previous) = plan.boost {
+        return json!({"rule":"profile-balanced-ac-v4","mode":plan.mode.key(),"original":old,"target":plan.target,"boost_original":previous,"boost_target":plan.mode.boost()});
+    }
     json!({"rule":"profile-balanced-ac-v3","mode":plan.mode.key(),"original":old,"target":plan.target})
 }
 fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
@@ -33,7 +36,13 @@ fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
     } else {
         Mode::ALL.into_iter().find(|mode| v["mode"] == mode.key())?
     };
+    let boost = if v["rule"] == "profile-balanced-ac-v4" {
+        Boost::Reviewed(u8::try_from(v["boost_original"].as_u64()?).ok()?)
+    } else {
+        Boost::Keep
+    };
     let plan = Plan {
+        boost,
         target,
         ..mode.preset()
     };
@@ -103,6 +112,7 @@ enum Status {
     WatchingAgain,
     Battery,
     OtherPlan,
+    BoostUnavailable,
     Already,
     Changed,
     Unavailable,
@@ -112,6 +122,7 @@ enum Status {
 }
 enum Event {
     State(Status),
+    Reviewed(Plan),
     Live(ChildStdin, Option<&'static str>, u8),
 }
 struct Job {
@@ -130,7 +141,7 @@ pub(super) struct Pilot {
 impl Default for Pilot {
     fn default() -> Self {
         Self {
-            draft: Plan::default(),
+            draft: Mode::Games.recommended(),
             current: Plan::default(),
             job: None,
             status: Status::Idle,
@@ -182,6 +193,11 @@ fn eligibility(plan: Plan, v: &Value) -> Result<u8, Status> {
     }
 }
 fn inspect(plan: Plan) -> Result<u8, Status> {
+    if let Boost::Reviewed(expected) = plan.boost
+        && winopt_power::boost::read().ok() != Some(expected)
+    {
+        return Err(Status::Changed);
+    }
     let path = journal().map_err(|_| Status::Unavailable)?;
     if path.try_exists().map_err(|_| Status::Unavailable)? {
         let db = Storage::open_read_only(&path).map_err(|_| Status::Unavailable)?;
@@ -219,6 +235,7 @@ fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
     let identity = game.map_or(Value::Null, |p| json!([p.pid, p.started, p.name]));
     let seconds = json!(plan.seconds());
     v["trial"].as_str().is_some_and(|s| !s.is_empty())
+        && v["applied_boost"] == json!(plan.transition().map(|(_, n)| n))
         && v["applied_ac"] == plan.target
         && v["measured"] == false
         && v.get("seconds") == Some(&seconds)
@@ -258,6 +275,11 @@ impl Worker {
             "--database",
         ])
         .arg(db);
+        if let Some((before, after)) = self.plan.transition() {
+            cmd.arg("--ac-boost")
+                .arg(before.to_string())
+                .arg(after.to_string());
+        }
         if let Some((p, _)) = game {
             cmd.args([
                 "--until-exit",
@@ -298,7 +320,10 @@ impl Worker {
                 old,
             ))?;
             let last: Value = serde_json::from_str(&lines.next().ok_or_else(invalid)??)?;
-            if !restored(&first, &last, old) || lines.next().is_some() {
+            if !restored(&first, &last, old)
+                || last["restored_boost"] != json!(self.plan.transition().map(|(n, _)| n))
+                || lines.next().is_some()
+            {
                 return Err(invalid());
             }
             session_end(self.plan, &last)
@@ -310,10 +335,17 @@ impl Worker {
         }
         result
     }
-    fn run(&self, automatic: bool, resume: Option<u8>) -> Result<Status, Status> {
+    fn run(&mut self, automatic: bool, resume: Option<u8>) -> Result<Status, Status> {
         let old = if let Some(value) = resume {
             value
         } else {
+            if self.plan.boost == Boost::Profile {
+                self.plan.boost = Boost::Reviewed(
+                    winopt_power::boost::read().map_err(|_| Status::BoostUnavailable)?,
+                );
+                self.send(Event::Reviewed(self.plan))
+                    .map_err(|_| Status::Unavailable)?;
+            }
             let value = inspect(self.plan)?;
             self.state(Status::Review(value))
                 .map_err(|_| Status::Unavailable)?;
@@ -465,7 +497,7 @@ impl Pilot {
         let automatic = plan.automatic();
         self.current = plan;
         self.draft = plan;
-        let worker = Worker {
+        let mut worker = Worker {
             plan,
             tx,
             rx,
@@ -513,6 +545,7 @@ impl Pilot {
         if let Some(job) = &mut self.job {
             loop {
                 match job.events.try_recv() {
+                    Ok(Event::Reviewed(plan)) => self.current = plan,
                     Ok(Event::State(s)) => {
                         if s != Status::Starting {
                             job.pipe.take();
@@ -609,6 +642,10 @@ impl WinOptApp {
             Battery => (
                 "Подключите компьютер к сети. Настройки не изменены.",
                 "Connect AC power. Settings unchanged.",
+            ),
+            BoostUnavailable => (
+                "Режим Boost недоступен. Снимите отметку турборежима и повторите.",
+                "Boost unavailable. Clear the CPU boost checkbox and retry.",
             ),
             OtherPlan => (
                 "Нужна схема «Сбалансированная». Текущая схема сохранена.",
@@ -802,6 +839,11 @@ impl WinOptApp {
                         design::muted(ui,format!("{} · {old} → {}",tr("Энергосбережение процессора","CPU energy preference"),plan.target));
                         presets::explain(ui,tr("Чем меньше число, тем важнее скорость и тем меньше Windows экономит энергию. Это не процент загрузки.","Lower values favor speed over energy savings. This is not CPU usage."));
                     });
+                    if let Boost::Reviewed(n)=plan.boost {
+                        let target=plan.mode.boost();
+                        if n==target {ui.label(tr("Турборежим уже настроен. Меняется только EPP.","Boost already matches. Only EPP will change."));}
+                        else {ui.label(format!("{} · Boost {n} → {target}",plan.mode.boost_label(ru)));}
+                    }
                     if auto {
                         ui.label(tr("WinOpt ищет игры раз в 8 секунд. При выходе из игры исходное значение вернётся.","WinOpt checks for games every 8 seconds and restores the original value on game exit."));
                     }
@@ -886,6 +928,40 @@ mod tests {
         ] {
             assert_eq!(game_name(path), None);
         }
+    }
+    #[test]
+    fn profile_approval_binds_both_values() {
+        for mode in Mode::ALL {
+            let plan = Plan {
+                boost: Boost::Reviewed(3),
+                ..mode.recommended()
+            };
+            let mut data = rule_value(50, plan);
+            assert_eq!(read_rule(data.to_string().as_bytes()), Some((50, plan)));
+            assert_eq!(
+                read_rule(rule_value(plan.target, plan).to_string().as_bytes()),
+                Some((plan.target, plan))
+            );
+            data["boost_target"] = json!(7);
+            assert!(read_rule(data.to_string().as_bytes()).is_none());
+            data["boost_target"] = json!(mode.boost());
+            data["boost_original"] = json!(7);
+            assert!(read_rule(data.to_string().as_bytes()).is_none());
+            let legacy = rule_value(50, mode.preset());
+            assert_eq!(
+                read_rule(legacy.to_string().as_bytes()).unwrap().1.boost,
+                Boost::Keep
+            );
+        }
+        let plan = Plan {
+            boost: Boost::Reviewed(2),
+            ..Mode::Work.recommended()
+        };
+        let mut v =
+            json!({"trial":"a","measured":false,"applied_ac":25,"seconds":null,"until_exit":null});
+        assert!(!receipt(plan, &v, None));
+        v["applied_boost"] = json!(1);
+        assert!(receipt(plan, &v, None));
     }
     #[test]
     fn policy_has_fixed_scope() {

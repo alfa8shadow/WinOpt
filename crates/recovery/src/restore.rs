@@ -52,6 +52,15 @@ fn guarded_power(
 }
 
 fn restore_value(key: &str, before: &Value, proposed: &Value) -> Result<Value, RestoreError> {
+    if key == winopt_power::boost::KEY {
+        return super::epp::restore_pair(
+            before,
+            proposed,
+            &mut super::epp::Windows,
+            &mut super::epp::Boost,
+            true,
+        );
+    }
     if key == winopt_power::epp::KEY {
         return super::epp::restore(before, proposed, &mut super::epp::Windows);
     }
@@ -172,6 +181,9 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
     {
         return false;
     }
+    if op.setting_id == winopt_power::boost::KEY {
+        return super::epp::pair_values(&op.original_value, &op.proposed_value).is_ok();
+    }
     if op.setting_id == winopt_power::epp::KEY {
         return super::epp::values(&op.original_value, &op.proposed_value).is_ok();
     }
@@ -186,7 +198,10 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
 }
 
 pub fn is_power_operation(key: &str) -> bool {
-    matches!(key, "power.active_scheme" | winopt_power::epp::KEY)
+    matches!(
+        key,
+        "power.active_scheme" | winopt_power::epp::KEY | winopt_power::boost::KEY
+    )
 }
 
 /// A user-selected operation must match its immutable snapshot.

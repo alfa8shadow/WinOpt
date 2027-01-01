@@ -81,10 +81,15 @@ fn display(ui: &mut egui::Ui, v: &Value, ru: bool) {
     design::row(ui, tr("Загрузка процессора", "CPU usage"), cpu);
     let topology = &v["cpu_topology"];
     let arch = topology["architecture"].as_str().unwrap_or(missing);
-    let cores = topology["physical_cores"]
+    let t = &v["cpu_sets"];
+    let cores = t
+        .get("cores")
+        .unwrap_or(&topology["physical_cores"])
         .as_u64()
         .map_or_else(|| "—".into(), |n| n.to_string());
-    let threads = v["logical_processors"]
+    let threads = t
+        .get("threads")
+        .unwrap_or(&v["logical_processors"])
         .as_u64()
         .map_or_else(|| "—".into(), |n| n.to_string());
     design::row(
@@ -95,7 +100,38 @@ fn display(ui: &mut egui::Ui, v: &Value, ru: bool) {
         ),
         format!("{arch} · {cores} / {threads}"),
     );
-    if let Some(smt) = topology["smt_observed"].as_bool() {
+    if let Some(classes) = t["classes"].as_array() {
+        design::row(
+            ui,
+            tr("Ядра с SMT / группы CPU", "SMT cores / CPU groups"),
+            format!("{} / {}", t["smt_cores"], t["groups"]),
+        );
+        let list = classes
+            .iter()
+            .map(|c| format!("{} × {}", c[0], c[1]))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        design::row(
+            ui,
+            tr("Класс Windows × ядра", "Windows class × cores"),
+            list,
+        );
+        if classes.len() > 1 {
+            ui.label(tr("Чем выше класс, тем производительнее ядра по оценке Windows. Распределением потоков управляет Windows.","Higher classes favor performance. Windows handles thread placement."));
+        }
+    } else {
+        design::row(ui, "CPU Sets", missing);
+    }
+    if let Some(n) = v["balanced_ac_boost"].as_u64() {
+        design::row(
+            ui,
+            tr("Сбалансированная · Boost от сети", "Balanced · AC Boost"),
+            n.to_string(),
+        );
+    }
+    if t.is_null()
+        && let Some(smt) = topology["smt_observed"].as_bool()
+    {
         design::row(
             ui,
             "SMT / Hyper-Threading",
@@ -107,10 +143,7 @@ fn display(ui: &mut egui::Ui, v: &Value, ru: bool) {
         );
     }
     if topology["intel_hybrid"] == true {
-        ui.small(tr(
-            "Гибридный Intel. Распределением потоков управляет Windows.",
-            "Hybrid Intel. Windows manages thread placement.",
-        ));
+        ui.small(tr("Гибридный процессор Intel.", "Intel hybrid processor."));
     }
     if let (Some(a), Some(t)) = (v["available_bytes"].as_f64(), v["ram_bytes"].as_f64()) {
         let unit = tr("ГиБ", "GiB");

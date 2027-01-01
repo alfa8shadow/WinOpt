@@ -58,6 +58,37 @@ mod tests {
     use winopt_rollback::TransactionIntent;
 
     #[test]
+    fn block_overlapping_cpu_changes_in_both_orders() {
+        use serde_json::json;
+        let one = (winopt_power::epp::KEY, json!(33), json!(15));
+        let pair = (winopt_power::boost::KEY, json!([33, 2]), json!([25, 1]));
+        for (first, second) in [(&one, &pair), (&pair, &one)] {
+            let mut db = Storage::open_in_memory().unwrap();
+            for (id, (key, old, new)) in [("older", first), ("later", second)] {
+                db.create_change(
+                    &TransactionIntent {
+                        transaction_id: id.into(),
+                        description: "profile".into(),
+                        created_at_unix_ms: 1,
+                    },
+                    key,
+                    old,
+                    new,
+                )
+                .unwrap();
+            }
+            let report = detect_pending(&db).unwrap();
+            assert_eq!(report.blocked_by_newer["older"], "later");
+            assert!(report.reviewable_restores.contains("later"));
+            let record = db.get_transaction("older").unwrap().unwrap();
+            assert!(matches!(
+                db.begin_saved_restore(&record, 2),
+                Err(StorageError::NewerChange(_))
+            ));
+        }
+    }
+
+    #[test]
     fn detects_unfinished_transactions_without_executing_recovery() {
         let mut storage = Storage::open_in_memory().expect("storage should initialize");
         storage

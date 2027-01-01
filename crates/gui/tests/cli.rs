@@ -226,6 +226,8 @@ fn device_check_returns_only_summary_fields_and_rejects_writes() {
         "energy_saver",
         "balanced_active",
         "balanced_ac_epp",
+        "cpu_sets",
+        "balanced_ac_boost",
         "power_check",
     ];
     assert_eq!(data.as_object().unwrap().len(), allowed.len());

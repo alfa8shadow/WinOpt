@@ -8,6 +8,10 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Optional load-aware background priority in focused sessions. Sample held process CPU times on the existing heartbeat, gate each selected job independently and reset on focus loss. Fixed mode and timed comparisons remain separate.
 - [ ] Validate the experimental 50% / 20% thread thresholds against unchanged and fixed priority in alternating repeatable runs. Record game frame tails, job completion time, helper overhead, power and thermal conditions. Do not enable by default without independent confirmation.
 - [ ] Combine verified CPU policies with individual presets only after testing independent rollback, AC/DC transitions and per-workload regressions.
+- [x] Read Windows CPU Sets on demand, count physical cores per efficiency class and processor group, and report visible SMT. Use system time deltas for the Windows device check on systems with up to 64 logical processors. No affinity changes.
+- [x] Offer Balanced AC EPP plus PERFBOOSTMODE for four desktop presets, with explicit review, optional Boost control, paired journal and partial-apply recovery. Keep existing saved approvals EPP-only. Block out-of-order restores across both formats.
+- [ ] Validate paired settings on isolated Windows hardware, including cancellation, AC loss, offline recovery and external edits. Compare EPP alone to EPP plus Boost with alternating A/A and A/B runs and independent confirmation. The current guided game comparison covers EPP alone. No performance gain established.
+- [ ] Next test opt-in background EcoQoS under measured contention, with process identity, original masks and focus-loss restoration. Evaluate CPU Sets only against an unrestricted baseline.
 
 - [x] Offer an opt-in foreground-aware session for up to four selected background jobs from Games, including WinRAR and graphical 7-Zip. Check every process before applying changes and isolate rollback failures. Verify Normal → BelowNormal while playing, restore on focus loss or pipe closure and stop on conflicts. Exercise transitions on the Windows test helper itself.
 
