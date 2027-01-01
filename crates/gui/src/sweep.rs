@@ -3,11 +3,12 @@ mod background;
 pub(super) mod epp;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Run {
     Load,
     Quick,
     Compare,
+    Plan(String),
 }
 
 pub(super) struct Sweep {
@@ -91,6 +92,25 @@ impl WinOptApp {
                         self.sweep.report = Some(r);
                         String::new()
                     }
+                    Ok(r) if matches!(self.sweep.mode, Run::Plan(_)) => {
+                        self.power_status = get_state().ok();
+                        self.power_approved = false;
+                        self.profile_approved = false;
+                        let id = r["transaction_id"].as_str().unwrap_or("—");
+                        let decision = r["decision"]["decision"].as_str().unwrap_or("—");
+                        let message = if r["rollback"]["verified"] == true {
+                            self.tr("Исходная схема восстановлена", "Original plan restored")
+                        } else if decision == "Keep"
+                            && r.get("rollback") == Some(&serde_json::Value::Null)
+                            && id != "—"
+                        {
+                            self.power_transaction_id = Some(id.to_owned());
+                            self.tr("Схема сохранена", "Plan retained")
+                        } else {
+                            self.tr("Проверьте журнал восстановления", "Check recovery history")
+                        };
+                        format!("{message} · {decision} · {id}")
+                    }
                     Ok(r) => {
                         self.power_status = get_state().ok();
                         if let Some(id) = r["apply_transaction"]["transaction_id"].as_str() {
@@ -152,7 +172,7 @@ impl WinOptApp {
     fn launch_sweep(&mut self, game: &ProcessRow, mode: Run) -> std::io::Result<()> {
         let mut cmd = runner()?;
         let db = Path::new(self.power_database_path.trim());
-        let seconds = match mode {
+        let seconds = match &mode {
             Run::Load => {
                 cmd.arg("--game-load");
                 if self.sweep.gpu_limits {
@@ -162,6 +182,22 @@ impl WinOptApp {
             }
             Run::Quick => {
                 cmd.args(["--quick-check", "--capture-dir", "winopt-captures"]);
+                "30"
+            }
+            Run::Plan(guid) => {
+                cmd.args([
+                    "--experiment-run",
+                    "--approved",
+                    "--candidate-power-plan",
+                    guid,
+                    "--database",
+                ])
+                .arg(db)
+                .arg("--max-fps-loss")
+                .arg(self.sweep.budget.to_string())
+                .args(["--repetitions", "3", "--settle-seconds", "5"])
+                .arg("--capture-dir")
+                .arg(db.with_extension("captures"));
                 "30"
             }
             Run::Compare => {
@@ -305,8 +341,7 @@ impl WinOptApp {
             } else {
                 "CPU, memory and I/O. No frame recording or saved files."
             });
-            ui.label("PresentMon");
-            ui.text_edit_singleline(&mut self.presentmon_executable);
+            self.recorder_choice(ui);
             self.sweep
                 .background
                 .set_recorder(self.presentmon_executable.trim());
@@ -321,8 +356,8 @@ impl WinOptApp {
             if self.busy() {
                 return;
             }
-            let can_record =
-                !self.capture_running && Path::new(self.presentmon_executable.trim()).is_file();
+            let can_record = !self.capture_running
+                && crate::recorder::available(self.presentmon_executable.trim());
             ui.label(if ru{"Один замер без изменения настроек. CSV сохраняется в winopt-captures. Имена фоновых процессов видны в отчёте."}else{"One read-only check. CSV is stored in winopt-captures. Background process names appear in the report."});
             if ui
                 .add_enabled(
@@ -367,6 +402,53 @@ impl WinOptApp {
                     "FPS loss allowed for display latency, %"
                 }),
             );
+            if self.prefs.expert {
+                let title = self.tr("Проверить конкретную схему", "Test a specific plan");
+                let consent = self.tr(
+                    "Запуск разрешает временные переключения и сохранение выбранной схемы при положительном результате. При отмене дождитесь отката.",
+                    "Starting permits temporary changes and keeping the selected plan if it wins. Wait for rollback after cancellation.",
+                );
+                ui.collapsing(title, |ui| {
+                    ui.label(consent);
+                    let ready = !self.busy()
+                        && !self.capture_running
+                        && !self.automatic_active()
+                        && crate::recorder::available(self.presentmon_executable.trim())
+                        && !self.power_database_path.trim().is_empty();
+                    let mut selected = None;
+                    let mut available = false;
+                    for plan in self
+                        .power_status
+                        .iter()
+                        .flat_map(|state| &state.plans)
+                        .filter(|plan| !plan.active)
+                    {
+                        available = true;
+                        let action = self.tr("Разрешить и запустить", "Approve and run");
+                        let label = format!("{action} · {}", plan.name);
+                        if ui
+                            .add_enabled(ready, egui::Button::new(label))
+                            .on_hover_text(&plan.guid)
+                            .clicked()
+                        {
+                            selected = Some(plan.guid.clone());
+                        }
+                    }
+                    if !available {
+                        ui.label(
+                            self.tr("Обновите список схем ниже.", "Refresh the plan list below."),
+                        );
+                    }
+                    if let Some(guid) = selected
+                        && let Err(e) = self.launch_sweep(&p, Run::Plan(guid))
+                    {
+                        self.sweep.status = e.to_string();
+                    }
+                });
+                if self.busy() {
+                    return;
+                }
+            }
             ui.checkbox(
                 &mut self.sweep.approved,
                 if ru {
@@ -377,7 +459,7 @@ impl WinOptApp {
             );
             let ready = self.sweep.approved
                 && !self.capture_running
-                && Path::new(self.presentmon_executable.trim()).is_file()
+                && crate::recorder::available(self.presentmon_executable.trim())
                 && !self.power_database_path.trim().is_empty();
             if ui
                 .add_enabled(

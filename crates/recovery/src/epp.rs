@@ -258,6 +258,135 @@ mod tests {
     }
 
     #[test]
+    fn failed_restore_or_external_change_keeps_snapshot_without_retry() {
+        struct Fault {
+            writes: Vec<u8>,
+            external: bool,
+            reads: usize,
+        }
+        impl Provider for Fault {
+            fn read(&mut self) -> Result<u8, RestoreError> {
+                self.reads += 1;
+                // Simulate an external change between the two pre-restore checks.
+                if self.external && self.reads == 5 {
+                    return Ok(73);
+                }
+                Ok(self.writes.last().copied().unwrap_or(40))
+            }
+            fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+                self.writes.push(value);
+                if value == 40 {
+                    return Err(RestoreError::Unverified);
+                }
+                Ok(())
+            }
+        }
+        for external in [false, true] {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut provider = Fault {
+                writes: vec![],
+                external,
+                reads: 0,
+            };
+            let trial = Trial {
+                id: "interrupted",
+                original: 40,
+                proposed: 15,
+                started_ms: 1,
+            };
+            let result = trial.execute(&mut db, &mut provider, || true, || {}, || 2);
+            if external {
+                assert!(matches!(result, Err(RestoreError::Conflict)));
+                assert_eq!(provider.writes, [15]);
+            } else {
+                assert!(matches!(result, Err(RestoreError::Unverified)));
+                assert_eq!(provider.writes, [15, 40]);
+            }
+            let pending = db.pending_transactions().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].state, TransactionState::Failed);
+            assert_eq!(pending[0].snapshots[0].original_value, json!(40));
+            assert_eq!(
+                pending[0].operations[0].status,
+                if external {
+                    "restore_conflict"
+                } else {
+                    "rollback_failed"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn abrupt_exit_preserves_reviewable_trial() {
+        use std::{env, fs, process};
+        const CHILD: &str = "WINOPT_TEST_ABRUPT_EPP";
+        if let Some(dir) = env::var_os(CHILD) {
+            let path = std::path::PathBuf::from(dir).join("trial.db");
+            let mut db = Storage::open(path).unwrap();
+            let mut fake = Fake {
+                value: 40,
+                writes: vec![],
+                fail_first: false,
+            };
+            let trial = Trial {
+                id: "interrupted",
+                original: 40,
+                proposed: 15,
+                started_ms: 1,
+            };
+            // Terminate with the transaction active, without unwinding or closing SQLite.
+            trial
+                .execute(&mut db, &mut fake, || true, || process::exit(42), || 2)
+                .unwrap();
+            panic!("trial returned before exit");
+        }
+        let dir = env::temp_dir().join(format!("winopt-epp-exit-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let status = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "epp::tests::abrupt_exit_preserves_reviewable_trial",
+            ])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let path = dir.join("trial.db");
+        let report = crate::detect_pending(&Storage::open_read_only(&path).unwrap()).unwrap();
+        assert!(report.reviewable_restores.contains("interrupted"));
+        assert!(report.closable_intents.is_empty());
+        let record = &report.pending_transactions[0];
+        assert_eq!(record.state, TransactionState::Verified);
+        let op = &record.operations[0];
+        assert_eq!(op.original_value, json!(40));
+        assert_eq!(op.proposed_value, json!(15));
+        let mut db = Storage::open_for_restore(&path).unwrap();
+        db.begin_saved_restore(record, 3).unwrap();
+        let mut fake = Fake {
+            value: 15,
+            writes: vec![],
+            fail_first: false,
+        };
+        let result = restore(&op.original_value, &op.proposed_value, &mut fake);
+        finish_log(
+            &mut db,
+            "interrupted",
+            KEY,
+            (&op.original_value, &op.proposed_value),
+            4,
+            vec![],
+            result,
+        )
+        .unwrap();
+        assert_eq!(fake.writes, [40]);
+        assert!(db.pending_transactions().unwrap().is_empty());
+        assert!(db.begin_saved_restore(record, 5).is_err());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lost_approval_after_preparation_cancels_without_a_write() {
         let mut db = Storage::open_in_memory().unwrap();
         let mut fake = Fake {

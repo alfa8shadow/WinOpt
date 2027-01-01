@@ -2,6 +2,8 @@
 
 Launch WinOpt.exe without arguments for the desktop. Use the same binary for diagnostics. In PowerShell, pipe the output of the Windows GUI build, e.g. `.\WinOpt.exe --diag --json | Out-String`.
 
+On Windows x64, recording commands and `--presentmon-status` default to the embedded Intel PresentMon 2.6.1 console. To measure temporary CPU or background trials, specify `--measure-presentmon @builtin` (quote `'@builtin'` in PowerShell). An explicit recorder path overrides the bundled copy. See [desktop packaging](DESKTOP.ru.md).
+
 All mutation commands require explicit approval.
 
 ```powershell

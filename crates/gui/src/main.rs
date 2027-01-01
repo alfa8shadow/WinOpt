@@ -9,6 +9,8 @@ mod monitoring;
 mod pilot;
 mod preferences;
 mod profiles;
+mod recorder;
+mod reports;
 mod shell;
 mod simple;
 #[cfg(windows)]
@@ -53,7 +55,7 @@ fn main() -> eframe::Result<()> {
     // Dispatch before GUI logging or startup preferences can affect either.
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() == Some("--diag") {
-        if let Err(error) = winopt_diag::run(args.collect()) {
+        if let Err(error) = recorder::diagnostics(args.collect()) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
@@ -421,6 +423,7 @@ struct WinOptApp {
     confirm: Option<Action>,
     sweep: sweep::Sweep,
     diagnostics: Diagnostics,
+    reports: reports::Reports,
     monitoring: monitoring::Controller,
     hidden: bool,
     prefs: Preferences,
@@ -538,6 +541,7 @@ impl WinOptApp {
             confirm: None,
             sweep: Default::default(),
             diagnostics: Diagnostics::default(),
+            reports: Default::default(),
             prefs,
             prefs_error,
             monitoring,
@@ -564,9 +568,7 @@ impl WinOptApp {
             benchmark_error: None,
             benchmark_processes: Vec::new(),
             benchmark_selected_process: None,
-            presentmon_executable:
-                r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"
-                    .to_owned(),
+            presentmon_executable: recorder::BUILTIN.into(),
             capture_output: String::new(),
             capture_duration: 60,
             capture_status: None,
@@ -774,6 +776,7 @@ impl WinOptApp {
     }
     fn latency(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
+        self.reports(ui, ru);
         self.diagnostics.show(ui, ru);
         ui.add_space(12.);
         self.measured_background_jobs(ui, ru);
@@ -1030,7 +1033,7 @@ impl WinOptApp {
                 self.selected_section = Section::Optimizer;
             }
         }
-        let missing = !Path::new(self.presentmon_executable.trim()).is_file();
+        let missing = !crate::recorder::available(self.presentmon_executable.trim());
         let options = egui::CollapsingHeader::new(self.tr(
             "Где находится PresentMon и куда сохранить запись",
             "PresentMon and recording location",
@@ -1043,11 +1046,7 @@ impl WinOptApp {
             ));
         }
         options.show(ui, |ui| {
-            design::field(
-                ui,
-                self.tr("Путь к PresentMon.exe", "PresentMon executable"),
-                &mut self.presentmon_executable,
-            );
+            self.recorder_choice(ui);
             design::field(
                 ui,
                 self.tr("Файл для записи CSV", "Capture CSV"),

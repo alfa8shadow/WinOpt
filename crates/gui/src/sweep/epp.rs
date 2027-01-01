@@ -426,9 +426,7 @@ impl Sweep {
             if !self.epp.study {
                 ui.label(if ru{"Два замера по 30 с в одной сцене. Откат сразу после записи или при выходе из приложения. CSV сохранятся в winopt-captures."}else{"Two 30 s captures in one scene. Restores after recording or on app exit. CSV files stay in winopt-captures."});
             }
-            if !std::path::Path::new(recorder).is_file()
-                || (!self.epp.study && self.epp.seconds < 50)
-            {
+            if !crate::recorder::available(recorder) || (!self.epp.study && self.epp.seconds < 50) {
                 self.epp.clear_review();
                 ui.label(if self.epp.study {
                     if ru {

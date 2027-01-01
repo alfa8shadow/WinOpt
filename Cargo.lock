@@ -3637,6 +3637,7 @@ dependencies = [
  "base64",
  "eframe",
  "egui_plot",
+ "getrandom",
  "serde_json",
  "sysinfo",
  "tracing",

@@ -546,7 +546,7 @@ impl Sweep {
             }
             if self.background.measured {
                 ui.label(if ru {"Два замера по 30 с в одной сцене. CSV сохранятся в winopt-captures. Откат сразу после второго замера."} else {"Two 30 s captures in the same scene. CSV files stay in winopt-captures. Restores after the second capture."});
-                if self.background.seconds < 50 || !std::path::Path::new(&self.background.recorder).is_file() {
+                if self.background.seconds < 50 || !crate::recorder::available(&self.background.recorder) {
                     ui.label(if ru {"Укажите PresentMon и установите таймер от 50 с."} else {"Select PresentMon and set the timeout to at least 50 s."});
                     return;
                 }

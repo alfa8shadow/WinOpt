@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Package GUI, diagnostics and the Intel PresentMon 2.6.1 console in one Windows x64 file. Verify standalone recorder capabilities and cleanup in Windows CI.
+- [x] Exercise failed EPP rollback and a concurrent external change during restoration with injected providers. Reopen the recovery journal after abrupt process exit.
+
 - [x] Reserve the Windows settings writer across login sessions while retaining the per-user file lock for older copies.
 - [x] Reject interrupted foreground trials, known generated frames and continuous loss of display timing during game comparisons.
 - [x] Check A/A noise before changing power plans and require the same gain beyond noise for automatic confirmation.

@@ -7,6 +7,11 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+$recorder = Join-Path $root "crates/gui/assets/presentmon/PresentMon-2.6.1-x64.exe"
+if ((Get-FileHash -LiteralPath $recorder -Algorithm SHA256).Hash -ne "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a") {
+    throw "Unexpected Intel PresentMon image"
+}
+
 cargo build --bin WinOpt --release --locked
 if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
@@ -23,6 +28,11 @@ try {
         throw "Embedded diagnostics failed"
     }
     $null = ConvertFrom-Json -InputObject $json
+    $probe = & $exe --diag --presentmon-status | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "Embedded recorder probe failed" }
+    $status = ConvertFrom-Json -InputObject $probe
+    if (-not $status.timed_pid_supported) { throw "Missing recording capabilities. $probe" }
+    if (Test-Path -LiteralPath $status.presentmon) { throw "Temporary recorder was not removed" }
 } finally {
     Pop-Location
 }

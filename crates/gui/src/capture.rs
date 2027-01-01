@@ -43,7 +43,8 @@ impl Job {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         let worker = thread::spawn(move || {
-            probe_presentmon(Path::new(&exe))
+            let recorder = crate::recorder::Recorder::open(&exe).map_err(|e| e.to_string())?;
+            probe_presentmon(&recorder.path)
                 .and_then(|caps| caps.check_timed_pid())
                 .map_err(|e| e.to_string())?;
             verify(&target)?;
@@ -51,7 +52,7 @@ impl Job {
                 return Err("Cancelled".into());
             }
             let mut capture = PresentMonCapture::timed_pid(
-                Path::new(&exe),
+                &recorder.path,
                 Path::new(&output),
                 target.pid,
                 seconds,
