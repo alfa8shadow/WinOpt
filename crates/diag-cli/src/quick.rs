@@ -216,6 +216,8 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut load = Vec::new();
     let mut previous = 0.;
     target.verify()?;
+    let mut supply = crate::device::SupplyTrace::default();
+    supply.sample();
     let mut capture = PresentMonCapture::timed_pid(&exe, &output, pid, seconds)?;
     let start = Instant::now();
     let excluded = [
@@ -231,6 +233,7 @@ pub fn run(args: &[String]) -> Result<()> {
             return true;
         }
         if start.elapsed().as_secs_f64() - previous >= 1. {
+            supply.sample();
             let w = sample(&mut system, start, previous, &excluded, &target, &mut io);
             previous = w.to;
             load.push(w);
@@ -238,6 +241,7 @@ pub fn run(args: &[String]) -> Result<()> {
         false
     })?;
     let elapsed = start.elapsed().as_secs_f64();
+    supply.sample();
     if cancelled() {
         bail!("capture failed or cancelled");
     }
@@ -267,7 +271,7 @@ pub fn run(args: &[String]) -> Result<()> {
         frames[frames.len() - 1].timestamp_seconds,
     )
     .filter(|_| coverage.usable() && focus.valid());
-    let contrast = slack.and_then(|s| {
+    let contrast = slack.filter(|_| !supply.changed()).and_then(|s| {
         // The details list contains only the ten worst frames. Keep every
         // qualifying frame out of the reference group, including smaller spikes.
         let threshold = timings.pacing.threshold_ms?;
@@ -298,7 +302,7 @@ pub fn run(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &json!({"status":"quick_check","pid":pid,"game_name":target.name,"game_started_unix_s":target.started,
+            &json!({"status":"quick_check","supply":supply.report(),"pid":pid,"game_name":target.name,"game_started_unix_s":target.started,
         "capture":output,"coverage":coverage,"foreground":focus.report(),"summary":summary,"timings":timings,"spikes":spikes,"alignment_slack_s":slack,"load_contrast":contrast,
         "note":"Approximate one-second sampling. Process I/O counters include cached and non-disk activity. Overlap does not establish cause."})
         )?

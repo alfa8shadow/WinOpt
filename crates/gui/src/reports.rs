@@ -1,8 +1,10 @@
 //! Fixed, read-only diagnostic commands. Paths are individual arguments.
 use super::{WinOptApp, egui, sweep};
+mod device;
 
 #[derive(Default)]
 pub(super) struct Reports {
+    device: Option<serde_json::Value>,
     choice: usize,
     first: String,
     second: String,

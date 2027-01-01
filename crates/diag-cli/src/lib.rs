@@ -1,3 +1,4 @@
+pub mod device;
 mod epp;
 mod experiment;
 mod focus;
@@ -86,6 +87,13 @@ pub fn run(args: Vec<String>) -> Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => print_help(),
+        Some("--device-check") => {
+            if args.len() != 1 {
+                bail!("--device-check takes no arguments");
+            }
+            println!("{}", serde_json::to_string_pretty(&device::check()?)?);
+            Ok(())
+        }
         Some("--cpu-epp-trial") => epp::run(&args[1..]),
         Some("--background-trial") => priority::run(&args[1..]),
         Some("--game-load") => game_load::run(&args[1..]),
@@ -1672,6 +1680,7 @@ fn usage() -> &'static str {
   WinOpt.exe --diag --game-session <profile.json> [--watch] [--interval 15] [--approved --database <file>]
   WinOpt.exe --diag --profile-detect <dir> Detect exact executable-path matches (read-only)
   WinOpt.exe --diag --profile-apply <file> --approved --database <file>
+  WinOpt.exe --diag --device-check         Read-only power, battery, CPU and RAM check
   WinOpt.exe --diag --processes            List running executable processes
   WinOpt.exe --diag --candidates           List discovered reversible optimization candidates
   WinOpt.exe --diag --presentmon-status [--executable <PresentMon.exe>]

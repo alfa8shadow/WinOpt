@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Check power, battery, CPU and RAM on demand from Diagnostics or `WinOpt.exe --diag --device-check` without collecting process names or device identifiers.
+- [x] Flag observed changes in external power during game load and combined frame checks and suppress automatic suggestions for those runs.
+
 - [x] Keep recent telemetry in a bounded queue on static pages. Wake the interface for the first sample, status changes and live views. Reject stale generations on pause or reconfiguration.
 
 - [x] Open read-only process and frame checks, paired EPP captures and repeat studies directly from a preset. Keep review tied to the selected process instance, setting, recording method and journal.

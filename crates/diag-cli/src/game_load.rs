@@ -157,9 +157,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut monitor = gpu_requested
         .then(winopt_gpu::limits::Monitor::open)
         .flatten();
+    let mut supply = crate::device::SupplyTrace::default();
+    supply.sample();
     let mut lowest = None;
     let helper = std::process::id();
     let activity = observe_with_samples(seconds, cancelled, |system, elapsed| {
+        supply.sample();
         if let Some(gpu) = &mut monitor {
             gpu.sample(elapsed);
         }
@@ -183,6 +186,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         output["gpu_limits"] =
             serde_json::to_value(monitor.map(|m| m.finish()).unwrap_or_default())?;
     }
+    output["supply"] = supply.report();
     output["memory_low_point"] = lowest.context("missing memory observation")?.detail;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())

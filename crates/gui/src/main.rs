@@ -782,6 +782,7 @@ impl WinOptApp {
     }
     fn latency(&mut self, ui: &mut egui::Ui) {
         let ru = self.localizer.language() == Language::Russian;
+        self.device_check(ui, ru);
         self.reports(ui, ru);
         self.diagnostics.show(ui, ru);
         ui.add_space(12.);

@@ -375,7 +375,8 @@ impl WinOptApp {
 // A process may appear in multiple overlapping windows around the same stall.
 // Keep its peak once. I/O alone is not evidence for a CPU scheduling trial.
 fn quick_jobs(report: &Value, game: &ProcessRow, rows: &[ProcessRow]) -> Vec<(usize, f64)> {
-    if report["pid"] != game.pid
+    if report["supply"]["state"] == "changed"
+        || report["pid"] != game.pid
         || game.started == 0
         || report["game_started_unix_s"] != game.started
         || !report["game_name"]
@@ -613,6 +614,9 @@ mod tests {
         });
         assert_eq!(quick_jobs(&report, &game, &jobs), vec![(0, 9.)]);
         assert!(quick_jobs(&report, &row(10, 56, "game.exe"), &jobs).is_empty());
+        report["supply"] = serde_json::json!({"state":"changed"});
+        assert!(quick_jobs(&report, &game, &jobs).is_empty());
+        report["supply"] = serde_json::json!({"state":"adequate"});
         report["foreground"]["consistent"] = serde_json::json!(false);
         assert!(quick_jobs(&report, &game, &jobs).is_empty());
         report["foreground"]["consistent"] = serde_json::json!(true);

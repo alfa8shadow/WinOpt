@@ -705,6 +705,37 @@ fn show_load(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
 }
 
 fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
+    let tr = |r, e| if ru { r } else { e };
+    let power = &r["supply"]["state"];
+    match power.as_str() {
+        Some("changed") => {
+            ui.colored_label(ui.visuals().warn_fg_color,tr("Во время замера изменилось питание. Повторите в одном режиме. Сравнение нагрузки и подбор фоновых задач отключены.","Power changed during the measurement. Repeat with a stable supply. Load comparison and background job suggestions are disabled."));
+        }
+        Some("inadequate") => {
+            ui.label(tr(
+                "По данным Windows, мощности источника питания недостаточно.",
+                "Windows reports insufficient external power.",
+            ));
+        }
+        Some("absent") => {
+            ui.label(tr(
+                "Замер без питания от сети. Для сравнения повторите в том же режиме.",
+                "Measured without AC power. Repeat using the same power source.",
+            ));
+        }
+        Some("adequate") => {
+            ui.small(tr(
+                "Замер при питании от сети",
+                "Measured on external power",
+            ));
+        }
+        _ => {
+            ui.small(tr(
+                "Условия питания не подтверждены.",
+                "Power conditions were not verified.",
+            ));
+        }
+    }
     if r["status"] == "game_load" {
         show_load(ui, r, ru);
         return;
@@ -840,7 +871,9 @@ fn show_quick(ui: &mut egui::Ui, r: &serde_json::Value, ru: bool) {
             "Frame and load timelines could not be aligned."
         });
     } else {
-        contrast::show(ui, &r["load_contrast"], ru);
+        if power != "changed" {
+            contrast::show(ui, &r["load_contrast"], ru);
+        }
         ui.label(if ru {
             "Нагрузка около длинных кадров. Совпадение не доказывает причину."
         } else {

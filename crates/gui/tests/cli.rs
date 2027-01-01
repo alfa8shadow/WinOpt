@@ -192,3 +192,42 @@ fn single_file_worker_survives_relocation_and_reports_errors() {
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown argument"));
 }
+
+#[test]
+fn device_check_returns_only_summary_fields_and_rejects_writes() {
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_WinOpt"))
+            .args(["--diag", "--device-check"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    assert!(output.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["schema"], "winopt-device-v1");
+    assert!(data["ram_bytes"].as_u64().unwrap() > 0);
+    assert!(data["logical_processors"].as_u64().unwrap() > 0);
+    let allowed = [
+        "schema",
+        "cpu_interval_s",
+        "cpu_percent",
+        "logical_processors",
+        "ram_bytes",
+        "available_bytes",
+        "external_supply",
+        "battery",
+        "charge_percent",
+        "energy_saver",
+        "balanced_active",
+        "balanced_ac_epp",
+        "power_check",
+    ];
+    assert_eq!(data.as_object().unwrap().len(), allowed.len());
+    for key in allowed {
+        assert!(data.get(key).is_some());
+    }
+    #[cfg(not(windows))]
+    assert_eq!(data["power_check"], "unknown");
+    assert!(!run(&["--approved"]).status.success());
+}

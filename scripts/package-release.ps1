@@ -28,6 +28,12 @@ try {
         throw "Embedded diagnostics failed"
     }
     $null = ConvertFrom-Json -InputObject $json
+    $device = & $exe --diag --device-check | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "Read-only device check failed" }
+    $summary = ConvertFrom-Json -InputObject $device
+    if ($summary.schema -ne "winopt-device-v1" -or $summary.logical_processors -lt 1 -or $summary.ram_bytes -le 0) {
+        throw "Missing or invalid device check measurements"
+    }
     $probe = & $exe --diag --presentmon-status | Out-String
     if ($LASTEXITCODE -ne 0) { throw "Embedded recorder probe failed" }
     $status = ConvertFrom-Json -InputObject $probe
