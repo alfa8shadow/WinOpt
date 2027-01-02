@@ -639,6 +639,8 @@ mod tests {
             throw 'ignored external change'
         } catch { if ($_.Exception.Message -notlike 'Check priority or EcoQoS*') { throw } }
         if ($job.Control -ne 4 -or $job.State -ne 4 -or $job.PriorityClass -ne 'Normal') {throw 'incorrect conflict rollback'}
+        # A handled terminating error can leave $? false for powershell -Command.
+        Write-Output 'verified policy and priority rollback'
         "#;
         let output = worker()
             .unwrap()
@@ -647,9 +649,11 @@ mod tests {
             .arg(format!("{ECO}\n{functions}\n{fixture}"))
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}",
+            output.status.success() && stdout.contains("verified policy and priority rollback"),
+            "{}\n{stdout}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stderr)
         );
     }
