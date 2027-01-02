@@ -7,6 +7,23 @@ const EPP1: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864";
 pub const CLASS_KEY: &str = "power.balanced.processor.epp_classes.ac";
 pub const KEY: &str = "power.balanced.processor.epp.ac";
 
+/// Windows classes 0 (efficient) and 1 (performance). The performance
+/// target is an upper bound: preserve a more responsive existing setting.
+pub fn targets(single: u8, class1: Option<u8>, p_cap: Option<u8>) -> (u8, Option<u8>) {
+    match (class1, p_cap) {
+        (Some(old), Some(cap)) => (100, Some(old.min(cap))),
+        _ => (single, class1.map(|_| single)),
+    }
+}
+
+#[test]
+fn split_only_when_requested_and_hybrid() {
+    assert_eq!(targets(15, None, Some(15)), (15, None));
+    assert_eq!(targets(25, Some(45), None), (25, Some(25)));
+    assert_eq!(targets(15, Some(45), Some(15)), (100, Some(15)));
+    assert_eq!(targets(15, Some(0), Some(15)), (100, Some(0)));
+}
+
 fn parse_setting(text: &str, setting: &str) -> Result<u8, PowerError> {
     let invalid = || PowerError::Parse("unsupported Balanced PERFEPP output".into());
     let ids: Vec<_> = text.lines().filter_map(super::parse_guid_line).collect();

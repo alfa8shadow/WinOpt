@@ -21,7 +21,8 @@ pub(super) fn journal() -> io::Result<PathBuf> {
 }
 fn rule_value(old: u8, plan: Plan) -> Value {
     if let Some(other) = plan.original_ac1 {
-        let mut v = json!({"rule":"profile-balanced-ac-v5","mode":plan.mode.key(),"original":old,"original_ac1":other,"target":plan.target,"target_ac1":plan.target});
+        let (base, second) = plan.targets();
+        let mut v = json!({"rule":"profile-balanced-ac-v6","mode":plan.mode.key(),"original":old,"original_ac1":other,"target":base,"target_ac1":second,"slider":plan.target});
         if let Boost::Reviewed(previous) = plan.boost {
             v["boost_original"] = json!(previous);
             v["boost_target"] = json!(plan.mode.boost());
@@ -34,9 +35,18 @@ fn rule_value(old: u8, plan: Plan) -> Value {
     json!({"rule":"profile-balanced-ac-v3","mode":plan.mode.key(),"original":old,"target":plan.target})
 }
 fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
-    let v: Value = serde_json::from_slice(data).ok()?;
+    let mut v: Value = serde_json::from_slice(data).ok()?;
+    // Only Work retains the exact same two-class policy across versions.
+    if v["rule"] == "profile-balanced-ac-v5"
+        && v["mode"] == Mode::Work.key()
+        && v.get("slider").is_none()
+    {
+        v["rule"] = json!("profile-balanced-ac-v6");
+        v["slider"] = v["target"].clone();
+    }
     let old = u8::try_from(v["original"].as_u64()?).ok()?;
-    let target = u8::try_from(v["target"].as_u64()?).ok()?;
+    let hybrid = v["rule"] == "profile-balanced-ac-v6";
+    let target = u8::try_from(v[if hybrid { "slider" } else { "target" }].as_u64()?).ok()?;
     let legacy = v == json!({"rule":"games-balanced-ac-v1","original":old,"target":15})
         || v == json!({"rule":"games-balanced-ac-v2","original":old,"target":target});
     let mode = if legacy {
@@ -44,7 +54,6 @@ fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
     } else {
         Mode::ALL.into_iter().find(|mode| v["mode"] == mode.key())?
     };
-    let hybrid = v["rule"] == "profile-balanced-ac-v5";
     let original_ac1 = if hybrid {
         Some(u8::try_from(v["original_ac1"].as_u64()?).ok()?)
     } else {
@@ -193,7 +202,6 @@ fn eligibility(mut plan: Plan, v: &Value, reviewed: bool) -> Result<(u8, Plan), 
     if v["preview"] != true
         || v["measured"] != false
         || v.get("seconds") != Some(&json!(plan.seconds()))
-        || v["proposed_ac"] != plan.target
         || v.get("until_exit") != Some(&Value::Null)
     {
         return Err(Status::Unavailable);
@@ -205,7 +213,7 @@ fn eligibility(mut plan: Plan, v: &Value, reviewed: bool) -> Result<(u8, Plan), 
         return Err(Status::Battery);
     }
     let other = match v["class1_required"].as_bool() {
-        Some(true) if v["proposed_ac1"] == plan.target => Some(
+        Some(true) => Some(
             v["current_ac1"]
                 .as_u64()
                 .filter(|n| *n <= 100)
@@ -227,6 +235,13 @@ fn eligibility(mut plan: Plan, v: &Value, reviewed: bool) -> Result<(u8, Plan), 
         });
     }
     plan.original_ac1 = other;
+    let (base, second) = plan.targets();
+    if v["proposed_ac1"] != json!(second) {
+        return Err(Status::ClassUnavailable);
+    }
+    if v["proposed_ac"] != base {
+        return Err(Status::Unavailable);
+    }
     match v["original_ac"].as_u64() {
         Some(n) if n <= 100 && !plan.improves(n as u8) => Err(Status::Already),
         Some(n) if n <= 100 => Ok((n as u8, plan)),
@@ -253,6 +268,9 @@ fn inspect(plan: Plan, reviewed: bool) -> Result<(u8, Plan), Status> {
     let out = sweep::runner()
         .and_then(|mut cmd| {
             cmd.args(["--cpu-epp-trial", &plan.target.to_string()]);
+            if let Some(cap) = plan.p_cap() {
+                cmd.arg("--hybrid-p-cap").arg(cap.to_string());
+            }
             if let Some(seconds) = plan.seconds() {
                 cmd.arg("--seconds").arg(seconds.to_string());
             } else {
@@ -278,8 +296,8 @@ fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
     let seconds = json!(plan.seconds());
     v["trial"].as_str().is_some_and(|s| !s.is_empty())
         && v["applied_boost"] == json!(plan.transition().map(|(_, n)| n))
-        && v["applied_ac"] == plan.target
-        && v["applied_ac1"] == json!(plan.original_ac1.map(|_| plan.target))
+        && v["applied_ac"] == plan.targets().0
+        && v["applied_ac1"] == json!(plan.targets().1)
         && v["measured"] == false
         && v.get("seconds") == Some(&seconds)
         && v.get("until_exit") == Some(&identity)
@@ -322,6 +340,9 @@ impl Worker {
             "--database",
         ])
         .arg(db);
+        if let Some(cap) = self.plan.p_cap() {
+            cmd.arg("--hybrid-p-cap").arg(cap.to_string());
+        }
         if let Some(other) = self.plan.original_ac1 {
             cmd.arg("--expected-ac1").arg(other.to_string());
         }
@@ -809,7 +830,7 @@ impl WinOptApp {
                         Plan {
                             target: 15,
                             remember: false,
-                            ..Mode::Work.preset()
+                            ..Mode::Boost.preset()
                         },
                         None,
                     );
@@ -861,7 +882,8 @@ impl WinOptApp {
                         if let Some(other) = plan.original_ac1 {
                             format!(
                                 "EPP 0 · {old} → {}\nEPP 1 · {other} → {}",
-                                plan.target, plan.target
+                                plan.targets().0,
+                                plan.targets().1.unwrap_or(plan.target)
                             )
                         } else {
                             format!("CPU EPP · {old} → {}", plan.target)
@@ -903,11 +925,11 @@ impl WinOptApp {
                     ui.label(if plan.mode==Mode::Save{tr("При питании от сети процессор будет экономить энергию во всех программах. Задачи могут выполняться медленнее.","On AC power the CPU will favor energy savings for all apps. Tasks may take longer.")}else{tr("При питании от сети Windows будет отдавать приоритет скорости процессора для всех программ.","On AC power, Windows will favor CPU performance for all apps.")});
                     ui.horizontal_wrapped(|ui| {
                         let label = if plan.original_ac1.is_some() { tr("EPP · класс 0", "EPP · class 0") } else { tr("Энергосбережение процессора (EPP)","CPU energy preference (EPP)") };
-                        design::muted(ui,format!("{label} · {old} → {}",plan.target));
+                        design::muted(ui,format!("{label} · {old} → {}",plan.targets().0));
                         presets::explain(ui,tr("Чем меньше число, тем важнее скорость и тем меньше Windows экономит энергию. Это не процент загрузки.","Lower values favor speed over energy savings. This is not CPU usage."));
                     });
                     if let Some(other) = plan.original_ac1 {
-                        design::muted(ui,format!("{} · {other} → {}",tr("EPP · класс 1","EPP · class 1"),plan.target));
+                        design::muted(ui,format!("{} · {other} → {}",tr("EPP · класс 1","EPP · class 1"),plan.targets().1.unwrap_or(plan.target)));
                         ui.label(tr("На гибридных Intel это E-ядра и P-ядра соответственно. Исходные значения вернутся отдельно для каждого класса.","On hybrid Intel CPUs these are E-cores and P-cores respectively. Each class gets its own original value back."));
                     }
                     if let Boost::Reviewed(n)=plan.boost {
@@ -1194,10 +1216,34 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_profile_targets_and_legacy_consent() {
+        for (mode, expected) in [
+            (Mode::Games, (100, 15)),
+            (Mode::Boost, (100, 5)),
+            (Mode::Save, (100, 20)),
+            (Mode::Work, (25, 25)),
+        ] {
+            let mut plan = mode.preset();
+            assert_eq!(plan.targets(), (plan.target, None));
+            plan.original_ac1 = Some(45);
+            assert_eq!(plan.targets(), (expected.0, Some(expected.1)));
+            let legacy = json!({"rule":"profile-balanced-ac-v5","mode":mode.key(),"original":33,"original_ac1":45,"target":plan.target,"target_ac1":plan.target});
+            assert_eq!(
+                read_rule(legacy.to_string().as_bytes()),
+                (mode == Mode::Work).then_some((33, plan))
+            );
+            plan.original_ac1 = Some(2);
+            if mode != Mode::Work {
+                assert_eq!(plan.targets(), (100, Some(2)));
+            }
+        }
+    }
+
+    #[test]
     fn hybrid_preview_reviews_both_classes_and_rejects_stale_approvals() {
         let plan = Plan::default();
         let mut preview = json!({"preview":true,"measured":false,"seconds":null,"until_exit":null,
-            "proposed_ac":15,"original_ac":15,"balanced_active":true,"ac_power":true,
+            "proposed_ac":100,"original_ac":15,"balanced_active":true,"ac_power":true,
             "class1_required":true,"current_ac1":33,"proposed_ac1":15});
         let reviewed = Plan {
             original_ac1: Some(33),
@@ -1206,10 +1252,12 @@ mod tests {
         assert_eq!(eligibility(plan, &preview, false), Ok((15, reviewed)));
         assert_eq!(eligibility(reviewed, &preview, true), Ok((15, reviewed)));
         assert_eq!(eligibility(plan, &preview, true), Err(Status::ClassChanged));
+        preview["original_ac"] = json!(100);
         preview["current_ac1"] = json!(15);
         assert_eq!(eligibility(plan, &preview, false), Err(Status::Already));
         assert_eq!(eligibility(reviewed, &preview, true), Err(Status::Changed));
         preview["current_ac1"] = json!(0);
+        preview["proposed_ac1"] = json!(0);
         preview["original_ac"] = json!(35);
         assert!(eligibility(plan, &preview, false).is_ok());
         for (key, value) in [
@@ -1238,7 +1286,8 @@ mod tests {
                     ..mode.preset()
                 };
                 let data = rule_value(plan.target, plan);
-                assert_eq!(data["rule"], "profile-balanced-ac-v5");
+                assert_eq!(data["rule"], "profile-balanced-ac-v6");
+                assert_eq!(data["target"], plan.targets().0);
                 assert_eq!(
                     read_rule(data.to_string().as_bytes()),
                     Some((plan.target, plan))

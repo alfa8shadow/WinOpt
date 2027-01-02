@@ -57,6 +57,7 @@ impl WinOptApp {
         title: &str,
         target: u8,
         saving: bool,
+        p_cap: Option<u8>,
     ) -> bool {
         if !self.sweep.guided.open {
             return false;
@@ -292,6 +293,7 @@ impl WinOptApp {
             ));
         }
         let request = Request {
+            p_cap,
             study_budget: check.extended.then_some(1),
             target,
             seconds: 60,
@@ -323,7 +325,7 @@ impl WinOptApp {
                 ));
                 return true;
             }
-            ui.strong(old.transition(target, ru));
+            ui.strong(old.transition(target, p_cap, ru));
             ui.small(tr("Чем ниже EPP, тем сильнее приоритет производительности. Чем выше, тем важнее экономия энергии.", "Lower EPP favors performance. Higher EPP favors energy savings."));
             ui.label(tr("Изменение действует на весь ПК при питании от сети. Возможны нагрев или снижение скорости. Записи останутся в winopt-captures. Профиль не сохраняется. После запуска перейдите в игру за 15 секунд.","Affects the whole PC on AC power. Heat may increase or apps may slow down. Recordings remain in winopt-captures. The profile is not saved. Switch to the game within 15 seconds."));
         }
@@ -369,6 +371,7 @@ mod tests {
     #[test]
     fn changing_game_profile_or_study_discards_review() {
         let request = Request {
+            p_cap: None,
             study_budget: None,
             target: 15,
             seconds: 60,

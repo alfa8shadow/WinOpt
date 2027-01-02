@@ -96,10 +96,10 @@ pub(super) fn run(
     game: &GameProcess,
     original: u8,
     proposed: u8,
-    original1: Option<u8>,
+    class1: Option<(u8, u8)>,
     budget: f64,
 ) -> Result<()> {
-    let proposed1 = original1.map(|_| proposed);
+    let (original1, proposed1) = class1.unzip();
     let seed = unix_ms()?;
     let id = format!("epp-study-{seed}-{}", std::process::id());
     let dir = Path::new("winopt-captures").join(&id);

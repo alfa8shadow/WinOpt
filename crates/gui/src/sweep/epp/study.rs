@@ -25,9 +25,9 @@ fn validate<'a>(request: &Request, old: EppOriginal, data: &'a Value) -> Option<
         || data["until_exit"] != serde_json::json!(request.process)
         || data["original_ac"] != old.base
         || data["current_ac1"] != serde_json::json!(old.class1)
-        || data["proposed_ac1"] != old.proposed_class1(request.target)
+        || data["proposed_ac1"] != serde_json::json!(request.targets(old).1)
         || data["verified_final_ac1"] != serde_json::json!(old.class1)
-        || data["proposed_ac"] != request.target
+        || data["proposed_ac"] != request.targets(old).0
         || data["verified_final_ac"] != old.base
         || data["setting_retained"] != false
         || data["max_fps_loss_percent"].as_f64() != Some(budget)
@@ -118,10 +118,15 @@ pub(super) fn result(
         if row["index"] != i + 1
             || row["confirmation"] != second
             || row["candidate"] != candidate
-            || row["ac_epp"] != if candidate { request.target } else { old.base }
+            || row["ac_epp"]
+                != if candidate {
+                    request.targets(old).0
+                } else {
+                    old.base
+                }
             || row["ac_epp1"]
                 != if candidate {
-                    old.proposed_class1(request.target)
+                    serde_json::json!(request.targets(old).1)
                 } else {
                     serde_json::json!(old.class1)
                 }
@@ -178,6 +183,7 @@ mod tests {
     };
     fn request() -> Request {
         Request {
+            p_cap: None,
             study_budget: Some(2),
             target: 25,
             seconds: 60,
@@ -323,6 +329,22 @@ mod tests {
             .into();
         }
         assert!(check(&hybrid).is_some());
+        let split = Request {
+            p_cap: Some(15),
+            ..r.clone()
+        };
+        let mut trial = hybrid.clone();
+        trial["proposed_ac"] = 100.into();
+        trial["proposed_ac1"] = 15.into();
+        for row in trial["captures"].as_array_mut().unwrap() {
+            if row["candidate"] == true {
+                row["ac_epp"] = 100.into();
+                row["ac_epp1"] = 15.into();
+            }
+        }
+        let bytes = serde_json::to_vec(&trial).unwrap();
+        assert!(result(&split, both, &bytes, false, false).is_some());
+        assert!(check(&trial).is_none());
         hybrid["verified_final_ac1"] = 50.into();
         assert!(check(&hybrid).is_none());
         hybrid["verified_final_ac1"] = 33.into();

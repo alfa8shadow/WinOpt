@@ -117,7 +117,7 @@ fn watch(previous: ProcessRow, old: EppOriginal, ctx: egui::Context) -> Result<S
 }
 fn eligible(old: EppOriginal, approved: Option<EppOriginal>) -> bool {
     let change = match old.class1 {
-        Some(other) => other <= 100 && (other != 15 || old.base != 15),
+        Some(other) => other <= 100 && (other > 15 || old.base != 100),
         None => old.base > 15,
     };
     change && old.base <= 100 && approved.is_none_or(|v| v == old)
@@ -538,7 +538,7 @@ impl WinOptApp {
                     "Ready to enable game mode.",
                 ),
             );
-            ui.label(v.transition(15, ru));
+            ui.label(v.transition(15, Some(15), ru));
         }
         let check = self.auto.plan.is_empty() && old.is_none();
         let label = if check {
@@ -589,7 +589,8 @@ mod tests {
         assert!(!eligible(single(10), None));
         assert!(!eligible(single(101), None));
         assert!(eligible(both(15, 42), None));
-        assert!(!eligible(both(15, 15), None));
+        assert!(eligible(both(15, 15), None));
+        assert!(!eligible(both(100, 5), None));
         assert!(!eligible(both(33, 50), Some(single(33))));
         assert!(!eligible(both(33, 50), Some(both(33, 49))));
         assert!(eligible(both(33, 50), Some(both(33, 50))));

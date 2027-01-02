@@ -1662,8 +1662,8 @@ fn usage() -> &'static str {
   WinOpt.exe --diag --cancel-empty-intent <file> <id> --approved   Close an empty intent only
   WinOpt.exe --diag --restore-db <file>   Inspect pending records in an existing database
   WinOpt.exe --diag --power-status        List Windows power plans and the active plan
-  WinOpt.exe --diag --cpu-epp-trial <0..100> [--seconds 60 | --until-stopped --cancel-on-eof] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> [--expected-ac1 <0..100>] --approved --database <file>]
-  WinOpt.exe --diag --cpu-epp-trial <0..100> --study --until-exit <pid> <start-unix-s> <name> --measure-presentmon <exe>
+  WinOpt.exe --diag --cpu-epp-trial <0..100> [--hybrid-p-cap <0..100>] [--seconds 60 | --until-stopped --cancel-on-eof] [--until-exit <pid> <start-unix-s> <name> [--measure-presentmon <exe>]] [--expected-ac <0..100> [--expected-ac1 <0..100>] --approved --database <file>]
+  WinOpt.exe --diag --cpu-epp-trial <0..100> [--hybrid-p-cap <0..100>] --study --until-exit <pid> <start-unix-s> <name> --measure-presentmon <exe>
                                     [--max-fps-loss <0..10>] [--expected-ac <0..100> [--expected-ac1 <0..100>] --approved --database <file>]
   WinOpt.exe --diag --power-set <balanced|GUID> --approved --database <file>
                                     Apply an existing power plan and persist a reversible transaction

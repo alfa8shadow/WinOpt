@@ -43,6 +43,7 @@ fn matches_epp(expected: u8, second: Option<u8>) -> Result<bool> {
 }
 
 struct Options<'a> {
+    p_cap: Option<u8>,
     expected1: Option<u8>,
     boost: Option<(u8, u8)>,
     recorder: Option<&'a Path>,
@@ -66,6 +67,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let (mut seconds, mut expected, mut database) = (None, None, None);
     let mut recorder = None;
     let mut boost = None;
+    let mut p_cap = None;
     let mut expected1 = None;
     let (mut study, mut budget) = (false, None);
     let mut while_playing = false;
@@ -74,6 +76,9 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let (mut approved, mut eof) = (false, false);
     while let Some(flag) = args.next() {
         match flag {
+            "--hybrid-p-cap" if p_cap.is_none() => {
+                p_cap = Some(percent(args.next().context("missing P-core EPP ceiling")?)?);
+            }
             "--ac-boost" if boost.is_none() => {
                 let old = args
                     .next()
@@ -184,6 +189,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         "--expected-ac1 requires approval"
     );
     Ok(Options {
+        p_cap,
         expected1,
         boost,
         study_budget: study.then(|| budget.unwrap_or(1.)),
@@ -279,6 +285,7 @@ impl<'a> Measurement<'a> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        p_cap,
         expected1,
         boost,
         study_budget,
@@ -305,9 +312,9 @@ pub fn run(args: &[String]) -> Result<()> {
         .then(epp::read_class1)
         .transpose()
         .context("Cannot read Balanced AC PERFEPP1")?;
-    let proposed1 = original1.map(|_| proposed);
+    let (proposed, proposed1) = epp::targets(proposed, original1, p_cap);
     let unchanged = original == proposed && original1 == proposed1;
-    let heat = proposed < original || original1.is_some_and(|v| proposed < v);
+    let heat = proposed < original || original1.zip(proposed1).is_some_and(|(old, new)| new < old);
     if let Some(target) = &process {
         target
             .verify()
@@ -356,7 +363,7 @@ pub fn run(args: &[String]) -> Result<()> {
             process.as_ref().context("missing target")?,
             original,
             proposed,
-            original1,
+            original1.zip(proposed1),
             budget,
         );
     }
@@ -510,6 +517,13 @@ fn preview_and_approval_are_distinct() {
             .untimed
     );
     assert!(!parse(&args("80")).unwrap().untimed);
+    assert_eq!(
+        parse(&args("80 --hybrid-p-cap 20")).unwrap().p_cap,
+        Some(20)
+    );
+    for v in ["101", "", "20 --hybrid-p-cap 10"] {
+        assert!(parse(&args(&format!("80 --hybrid-p-cap {v}"))).is_err());
+    }
     let valid = "25 --approved --expected-ac 33 --database test.db --cancel-on-eof --ac-boost 2 1";
     assert_eq!(parse(&args(valid)).unwrap().boost, Some((2, 1)));
     assert_eq!(

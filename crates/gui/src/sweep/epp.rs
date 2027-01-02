@@ -12,7 +12,7 @@ pub(crate) struct EppOriginal {
 }
 
 impl EppOriginal {
-    fn from_preview(data: &Value, target: u8) -> Option<Self> {
+    fn from_preview(data: &Value, request: &Request) -> Option<Self> {
         let base = data["original_ac"].as_u64().filter(|v| *v <= 100)? as u8;
         let class1 = if data["class1_required"].as_bool()? {
             Some(data["current_ac1"].as_u64().filter(|v| *v <= 100)? as u8)
@@ -23,27 +23,24 @@ impl EppOriginal {
             None
         };
         let old = Self { base, class1 };
-        (data["proposed_ac1"] == old.proposed_class1(target)).then_some(old)
+        let (base, second) = request.targets(old);
+        (data["proposed_ac"] == base && data["proposed_ac1"] == serde_json::json!(second))
+            .then_some(old)
     }
 
-    fn proposed_class1(self, target: u8) -> Value {
-        serde_json::json!(self.class1.map(|_| target))
-    }
-
-    fn unchanged(self, target: u8) -> bool {
-        self.base == target && self.class1.is_none_or(|v| v == target)
-    }
-
-    pub(crate) fn transition(self, target: u8, ru: bool) -> String {
-        match self.class1 {
-            Some(other) => {
+    pub(crate) fn transition(self, target: u8, p_cap: Option<u8>, ru: bool) -> String {
+        match (
+            self.class1,
+            winopt_power::epp::targets(target, self.class1, p_cap),
+        ) {
+            (Some(other), (base, Some(second))) => {
                 let name = if ru { "класс" } else { "class" };
                 format!(
-                    "EPP · {name} 0: {} → {target} · {name} 1: {other} → {target}",
+                    "EPP · {name} 0: {} → {base} · {name} 1: {other} → {second}",
                     self.base
                 )
             }
-            None => format!("EPP {} → {target}", self.base),
+            _ => format!("EPP {} → {target}", self.base),
         }
     }
 }
@@ -59,6 +56,7 @@ impl std::fmt::Display for EppOriginal {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Request {
+    p_cap: Option<u8>,
     study_budget: Option<u8>,
     target: u8,
     seconds: u64,
@@ -68,8 +66,17 @@ struct Request {
 }
 
 impl Request {
+    fn targets(&self, old: EppOriginal) -> (u8, Option<u8>) {
+        winopt_power::epp::targets(self.target, old.class1, self.p_cap)
+    }
+    fn unchanged(&self, old: EppOriginal) -> bool {
+        self.targets(old) == (old.base, old.class1)
+    }
     fn configure(&self, cmd: &mut std::process::Command, expected: Option<EppOriginal>) {
         cmd.arg("--cpu-epp-trial").arg(self.target.to_string());
+        if let Some(cap) = self.p_cap {
+            cmd.arg("--hybrid-p-cap").arg(cap.to_string());
+        }
         if let Some(budget) = self.study_budget {
             cmd.args(["--study", "--max-fps-loss"])
                 .arg(budget.to_string());
@@ -125,7 +132,7 @@ impl Default for Panel {
 
 fn preview(request: &Request, bytes: &[u8]) -> Option<EppOriginal> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
-    let old = EppOriginal::from_preview(&data, request.target)?;
+    let old = EppOriginal::from_preview(&data, request)?;
     let mode_matches = match request.study_budget {
         Some(budget) => {
             request.process.is_some()
@@ -149,8 +156,7 @@ fn preview(request: &Request, bytes: &[u8]) -> Option<EppOriginal> {
         && data["until_exit"] == serde_json::json!(request.process)
         && data["balanced_active"] == true
         && data["ac_power"] == true
-        && data["proposed_ac"] == request.target
-        && !old.unchanged(request.target))
+        && !request.unchanged(old))
     .then_some(old)
 }
 
@@ -165,9 +171,9 @@ fn restored(request: &Request, old: EppOriginal, bytes: &[u8]) -> Option<Value> 
         || end["trial"] != id
         || applied["measured"] != request.recorder.is_some()
         || applied["until_exit"] != serde_json::json!(request.process)
-        || applied["applied_ac"] != request.target
+        || applied["applied_ac"] != request.targets(old).0
         || applied["seconds"] != request.seconds
-        || applied["applied_ac1"] != old.proposed_class1(request.target)
+        || applied["applied_ac1"] != serde_json::json!(request.targets(old).1)
         || end["restored_ac_epp"] != old.base
         || end["restored_ac_epp1"] != serde_json::json!(old.class1)
     {
@@ -192,11 +198,11 @@ impl Panel {
             (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Перейдите в игру за 15 с. Повторите одну сцену без переключения окон, два замера по 30 с. После записи дождитесь отката."}else{"Switch to the game within 15 s. Repeat the same scene for two 30 s captures and wait for rollback."}.into(),
             (Some((r, Some(old))), true, _) => format!(
                 "Проба CPU · {} · до {} с с последующим откатом",
-                old.transition(r.target, ru), r.seconds
+                old.transition(r.target,r.p_cap,ru), r.seconds
             ),
             (Some((r, Some(old))), false, _) => format!(
                 "CPU trial · {} · up to {} s, then restore",
-                old.transition(r.target, ru), r.seconds
+                old.transition(r.target,r.p_cap,ru), r.seconds
             ),
             (_, true, _) => "Проверяем питание и текущий EPP…".into(),
             _ => "Checking supply and current EPP…".into(),
@@ -343,14 +349,14 @@ impl Panel {
                 "AC power could not be confirmed.",
             )
         } else if data["class1_required"] == true
-            && EppOriginal::from_preview(&data, request.target).is_none()
+            && EppOriginal::from_preview(&data, &request).is_none()
         {
             (
                 "Не удалось проверить EPP второго класса ядер. Изменения заблокированы.",
                 "Could not verify EPP for the second core class. Changes are blocked.",
             )
-        } else if EppOriginal::from_preview(&data, request.target)
-            .is_some_and(|old| old.unchanged(request.target))
+        } else if EppOriginal::from_preview(&data, &request)
+            .is_some_and(|old| request.unchanged(old))
         {
             (
                 "Уже установлено это значение EPP.",
@@ -384,6 +390,7 @@ impl Sweep {
         expected: Option<EppOriginal>,
     ) -> std::io::Result<()> {
         let request = Request {
+            p_cap: Some(15),
             study_budget: None,
             target: 15,
             seconds: 600,
@@ -442,6 +449,11 @@ impl Sweep {
         ui.label(if ru{"Только от сети. Чем ниже EPP, тем сильнее приоритет производительности. Возможны рост нагрева и шума. Проба действует на всю систему."}
                 else{"AC only. Lower EPP favors performance and may increase heat and fan noise. This trial affects the whole system."});
         let target = ui.add(egui::Slider::new(&mut self.epp.target, 0..=100).text("EPP"));
+        ui.small(if ru {
+            "На гибридном CPU EPP E-ядер равен 100. Ползунок задаёт верхнюю границу для P-ядер."
+        } else {
+            "On hybrid CPUs, E-core EPP is 100. The slider caps P-core EPP."
+        });
         ui.checkbox(
             &mut self.epp.measured,
             if ru {
@@ -529,6 +541,7 @@ impl Sweep {
             None
         };
         let request = Request {
+            p_cap: Some(self.epp.target),
             study_budget: self.epp.study.then_some(self.epp.budget),
             recorder: self.epp.measured.then(|| recorder.to_owned()),
             process,
@@ -547,7 +560,7 @@ impl Sweep {
         }
         let expected = self.epp.reviewed.as_ref().map(|(_, old)| *old);
         if let Some(old) = expected {
-            let transition = old.transition(request.target, ru);
+            let transition = old.transition(request.target, request.p_cap, ru);
             if let Some(budget) = request.study_budget {
                 ui.strong(format!("{transition} · FPS −{budget}% max"));
             } else {
@@ -599,6 +612,7 @@ mod tests {
     }
     fn request() -> Request {
         Request {
+            p_cap: None,
             study_budget: None,
             target: 15,
             seconds: 60,
@@ -733,6 +747,13 @@ mod tests {
 {"trial":"a","restored_ac_epp":33,"restored_ac_epp1":42,"reason":"completed"}"#;
         assert!(restored(&r, original, output.as_bytes()).is_some());
         assert!(restored(&r, single(33), output.as_bytes()).is_none());
+        let split = Request {
+            p_cap: Some(15),
+            ..r.clone()
+        };
+        assert!(restored(&split, original, output.as_bytes()).is_none());
+        let split_output = output.replace("applied_ac\":15", "applied_ac\":100");
+        assert!(restored(&split, original, split_output.as_bytes()).is_some());
         for bad in [
             output.replace("42", "33"),
             output.replace("42", "null"),

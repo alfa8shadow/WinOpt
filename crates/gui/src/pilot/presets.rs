@@ -114,6 +114,16 @@ impl Default for Plan {
     }
 }
 impl Plan {
+    pub(super) fn p_cap(self) -> Option<u8> {
+        match self.mode {
+            Mode::Work => None,
+            Mode::Save => Some(self.target.saturating_sub(60)),
+            Mode::Games | Mode::Boost => Some(self.target),
+        }
+    }
+    pub(super) fn targets(self) -> (u8, Option<u8>) {
+        winopt_power::epp::targets(self.target, self.original_ac1, self.p_cap())
+    }
     pub(super) fn transition(self) -> Option<(u8, u8)> {
         match self.boost {
             Boost::Reviewed(old) if old != self.mode.boost() => Some((old, self.mode.boost())),
@@ -154,8 +164,8 @@ impl Plan {
             && !(self.remember && self.minutes > 0)
     }
     pub(super) fn improves(self, old: u8) -> bool {
-        if let Some(other) = self.original_ac1 {
-            return old != self.target || other != self.target || self.transition().is_some();
+        if self.original_ac1.is_some() {
+            return (old, self.original_ac1) != self.targets() || self.transition().is_some();
         }
         if old == self.target {
             return self.transition().is_some();
@@ -205,7 +215,13 @@ impl WinOptApp {
             self.pilot.draft
         };
         if !locked
-            && self.show_profile_check(ui, plan.title(ru), plan.target, plan.mode == Mode::Save)
+            && self.show_profile_check(
+                ui,
+                plan.title(ru),
+                plan.target,
+                plan.mode == Mode::Save,
+                plan.p_cap(),
+            )
         {
             return;
         }
@@ -279,7 +295,10 @@ impl WinOptApp {
                         ui.label(tr("Больше","More"));
                     });
                     plan.target=if saving {60+level*5}else{35-level*5};
-                    ui.small(format!("EPP {} · {}", plan.target, tr("На гибридных процессорах одно значение для обоих классов ядер.","On hybrid CPUs, both core classes use this value.")));
+                    if let Some(cap) = plan.p_cap() {
+                        ui.small(format!("{} · E = 100 · P ≤ {cap}   |   {} · EPP {}",tr("Гибридный CPU","Hybrid CPU"),tr("Один класс","Single class"),plan.target));
+                        ui.small(tr("Если EPP P-ядер уже ниже, он сохранится.","A lower P-core EPP is preserved."));
+                    } else { ui.small(format!("EPP {} · {}",plan.target,tr("Для всех ядер","All cores"))); }
                     let mut timed=plan.minutes>0;
                     if ui.checkbox(&mut timed,tr("Таймер отключения","Turn off on a timer")).changed(){
                         plan.minutes=if timed {10}else{0};

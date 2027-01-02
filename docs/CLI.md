@@ -184,7 +184,7 @@ that change.
 ## Balanced AC EPP on hybrid processors
 
 A preview such as `WinOpt.exe --diag --cpu-epp-trial 15` reads the [Windows EPP settings](https://learn.microsoft.com/windows-hardware/customize/power-settings/options-for-perf-state-engine-perfenergypreference).
-When `class1_required` is true, the shared target applies to PERFEPP and PERFEPP1.
+When `class1_required` is true, the default CLI target applies to PERFEPP and PERFEPP1. Add `--hybrid-p-cap 15` to set PERFEPP to 100 and PERFEPP1 to the lower of its original value and 15. Use the same flag for preview and application. On single-class CPUs the positional target still applies.
 Approval requires both `--expected-ac <original_ac>` and `--expected-ac1 <current_ac1>`, even if one class is already at the target. For a single class omit `--expected-ac1`. Re-run the preview after any mismatch.
 Each original is verified independently on restore. Only the Balanced scheme's AC settings are in scope.
 
