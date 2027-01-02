@@ -1,5 +1,8 @@
 //! Single exploratory priority comparison. Never retain a changed priority.
-use super::{GameProcess, cancelled};
+use super::{
+    GameProcess, cancelled,
+    load::{Processes, Window},
+};
 pub(super) use crate::pair::preflight;
 use crate::pair::{comparison, read, record};
 use anyhow::{Context, Result, ensure};
@@ -42,13 +45,35 @@ fn check_end(end: &Value) -> Result<()> {
     Ok(())
 }
 
+// Preserve the reason for stopping after the recorder has closed its ETW session.
+fn monitored_record(
+    exe: &Path,
+    path: &Path,
+    game: &GameProcess,
+    mut poll: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut error = None;
+    let capture = record(exe, path, game, || {
+        error = poll().err();
+        error.is_some()
+    });
+    if let Some(reason) = error {
+        return Err(reason.context("priority measurement interrupted"));
+    }
+    capture
+}
+
 pub(super) fn run(
     mut cmd: Command,
     game: &GameProcess,
     job: &GameProcess,
     exe: &Path,
     seconds: u32,
+    ids: [(u32, u64); 2],
 ) -> Result<()> {
+    let processes = Processes::open(ids)?;
+    let mut baseline = Window::default();
+    let mut trial = Window::default();
     // Reuse the helper's ownership and priority checks without permitting a write.
     let preview = cmd
         .env("WINOPT_APPROVED", "no")
@@ -84,7 +109,7 @@ pub(super) fn run(
     let during = dir.join("below-normal.csv");
     crate::focus::await_game(game.pid)?;
     verify()?;
-    record(exe, &before, game, || false)?;
+    monitored_record(exe, &before, game, || baseline.poll(&processes, false))?;
     let series = winopt_benchmark::TrialSeries::default();
     let a = read(&before, game.pid, &series).context("baseline rejected before priority change")?;
     verify()?;
@@ -101,7 +126,10 @@ pub(super) fn run(
             event(&mut reader)?["event"] == "trial_started",
             "priority not confirmed"
         );
-        record(exe, &during, game, || !matches!(child.try_wait(), Ok(None)))
+        monitored_record(exe, &during, game, || {
+            ensure!(child.try_wait()?.is_none(), "priority helper stopped");
+            trial.poll(&processes, true)
+        })
     })();
     // Always signal restoration before propagating recorder/parse errors.
     drop(child.stdin.take());
@@ -123,6 +151,7 @@ pub(super) fn run(
         obj.insert(to.into(), sample);
     }
     report["event"] = json!("priority_comparison");
+    report["cpu_load"] = baseline.compare(&trial);
     report["restore"] = end;
     report["game_pid"] = json!(game.pid);
     report["job_pid"] = json!(job.pid);

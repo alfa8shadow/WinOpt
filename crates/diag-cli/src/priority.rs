@@ -1,5 +1,6 @@
 //! Explicit, process-scoped CPU scheduling trial for selected background jobs.
 mod demand;
+mod load;
 mod measurement;
 use super::{cancelled, target::GameProcess};
 use anyhow::{Context, Result, bail};
@@ -314,7 +315,14 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(exe) = &trial.presentmon {
         measurement::preflight(exe)?;
         if trial.approved {
-            return measurement::run(command, &game, &job, exe, trial.seconds);
+            return measurement::run(
+                command,
+                &game,
+                &job,
+                exe,
+                trial.seconds,
+                [(game.pid, game_created), (job.pid, job_created)],
+            );
         }
     }
     if trial.seconds == 0 && trial.approved {
@@ -366,11 +374,18 @@ pub(super) fn supervise(
     let mut output = std::io::stdout().lock();
     for line in reader.lines() {
         let line = line?;
-        if line == "focus?" || line.starts_with("cpu? ") {
+        if line == "focus?" || line.starts_with("cpu? ") || (jobs.is_some() && line == "idle?") {
             if cancelled() {
                 drop(child.stdin.take());
             } else if let Some(pipe) = &mut child.stdin {
                 let active = super::focus::foreground(pid) == Some(true);
+                // 0x80 is outside all four-job masks. Only the adaptive worker
+                // understands it. A wakeup requests a fresh baseline immediately.
+                const PAUSE: u8 = 0x80;
+                if line == "idle?" {
+                    pipe.write_all(&[if active { 0 } else { PAUSE }])?;
+                    continue;
+                }
                 if pressure {
                     if !active {
                         counter = None;
@@ -386,7 +401,11 @@ pub(super) fn supervise(
                     None if line == "focus?" => u8::from(active),
                     None => bail!("unexpected CPU request"),
                 };
-                pipe.write_all(&[mask])?;
+                pipe.write_all(&[if jobs.is_some() && !active {
+                    PAUSE
+                } else {
+                    mask
+                }])?;
             }
         } else {
             writeln!(output, "{line}")?;
@@ -656,6 +675,41 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adaptive_pause_restores_before_skipping_counters_and_resumes_fresh() -> Result<()> {
+        let (functions, _) = SCRIPT
+            .split_once("$game = Get-TrialProcess")
+            .context("script layout")?;
+        let fixture = r#"
+        $game=[pscustomobject]@{Id=1;HasExited=$false;TotalProcessorTime=[TimeSpan]::Zero;Reads=0}
+        $game | Add-Member -MemberType ScriptMethod -Name Refresh -Value { $this.Reads++ }
+        $job=[pscustomobject]@{Id=2;HasExited=$false;PriorityClass='Normal';TotalProcessorTime=[TimeSpan]::Zero}
+        $job | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $states=[Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $states.Add($job.PriorityClass)}
+        Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1,128,128,128,0,0,1))) 0 $true
+        if (($states -join ',') -ne 'BelowNormal,Normal,Normal,Normal,Normal,BelowNormal') {throw 'incorrect pause or restart'}
+        if ($game.Reads -ne 5 -or $job.PriorityClass -ne 'Normal') {throw 'unexpected sampling or missing restore'}
+        "#;
+        let output = worker()?
+            .env("WINOPT_ADAPTIVE", "yes")
+            .arg(format!("{functions}\n{fixture}"))
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .matches("idle?")
+                .count(),
+            3
+        );
+        Ok(())
     }
 
     #[test]

@@ -129,7 +129,36 @@ fn comparison_text(r: &Value, selection: Selection, ru: bool) -> Option<String> 
     } else {
         "Priority restored."
     };
-    Some(format!("{label} {}", pair_text(r, ru)?))
+    let mut result = format!("{label} {}", pair_text(r, ru)?);
+    let load = &r["cpu_load"];
+    if !load.is_null() {
+        let a = &load["normal"];
+        let b = &load["below_normal"];
+        let before = a["job_threads"].as_f64()?;
+        let after = b["job_threads"].as_f64()?;
+        let first = a["concurrent_seconds"].as_f64()?;
+        let second = b["concurrent_seconds"].as_f64()?;
+        let hint = match (load["status"].as_str()?, ru) {
+            ("observed", true) => "Это загрузка CPU, а не скорость выполнения задачи.",
+            ("observed", false) => "CPU usage does not measure job throughput.",
+            ("limited_overlap", true) => {
+                "Мало совместной нагрузки. Повторите с активной фоновой задачей."
+            }
+            ("limited_overlap", false) => "Little overlap. Repeat with an active job.",
+            ("power_changed", true) => "Источник питания менялся. Повторите замер.",
+            ("power_changed", false) => "Power source changed. Repeat the test.",
+            ("power_unknown", true) => "Не удалось подтвердить стабильность питания.",
+            ("power_unknown", false) => "Power source stability unknown.",
+            (_, true) => "Недостаточно данных CPU для сравнения.",
+            (_, false) => "Incomplete CPU sampling.",
+        };
+        result.push_str(&if ru {
+            format!("\nФоновая задача · потоков CPU в среднем {before:.2} → {after:.2} · совместная нагрузка {first:.1} → {second:.1} с. {hint}")
+        }else{
+            format!("\nBackground job · average CPU threads {before:.2} → {after:.2} · concurrent load {first:.1} → {second:.1} s. {hint}")
+        });
+    }
+    Some(result)
 }
 
 pub(super) fn pair_text(r: &Value, ru: bool) -> Option<String> {
@@ -1008,6 +1037,15 @@ mod tests {
             comparison_text(&r, selection, false)
                 .unwrap()
                 .contains("Insufficient data")
+        );
+        r["cpu_load"] = serde_json::json!({"normal":{"job_threads":2.0,"concurrent_seconds":29.0},"below_normal":{"job_threads":0.5,"concurrent_seconds":10.0},"status":"limited_overlap"});
+        let text = comparison_text(&r, selection, true).unwrap();
+        assert!(text.contains("2.00 → 0.50") && text.contains("Мало совместной нагрузки"));
+        r["cpu_load"]["status"] = "power_changed".into();
+        assert!(
+            comparison_text(&r, selection, false)
+                .unwrap()
+                .contains("Power source changed")
         );
         r["latency"] = serde_json::json!({"input_to_photon":{
             "source":"input_to_photon","status":"measured","before_p95_ms":10.0,

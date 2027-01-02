@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Suspend adaptive process CPU sampling outside the game while retaining focus, exit and conflict checks. Restart with fresh counters.
+- [x] Measure per-process CPU time and concurrent demand in both timed priority captures. Check job priority, process creation and power source. Warn about limited overlap, supply changes and incomplete sampling. CPU time does not measure work completed.
+
 - [x] Add an opt-in CPU Sets session to Games. Offer automatic scheduling, performance cores, P/E separation for selected background jobs and manual physical cores. Verify process ownership, creation time, original sets and target IDs before applying. Restore defaults on focus loss, game exit and control pipe closure.
 - [ ] Compare CPU Sets against Windows defaults on real hybrid hardware, including frame tails, focus transitions, protected games and background completion time.
 

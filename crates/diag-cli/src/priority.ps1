@@ -95,6 +95,7 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe, $Eco) {
     $expected = @{}
     foreach ($item in $Jobs) { $expected[$item.Id] = 'Normal' }
     $changes = 0
+    $paused = $false
     $reason = 'cancelled'
     [Console]::WriteLine('{"event":"trial_started"}')
     try {
@@ -102,7 +103,9 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe, $Eco) {
             if ($GameProcess.HasExited) { $reason='game_exited'; break }
             $adaptive = $env:WINOPT_ADAPTIVE -eq 'yes'
             $request = 'focus?'
-            if ($adaptive) {
+            if ($paused) {
+                $request = 'idle?'
+            } elseif ($adaptive) {
                 $GameProcess.Refresh()
                 $ticks = @($GameProcess.TotalProcessorTime.Ticks)
                 foreach ($sampleProcess in $Jobs) {
@@ -113,6 +116,11 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe, $Eco) {
                 $request = 'cpu? ' + ($ticks -join ' ')
             }
             $signal = Read-FocusSignal $Pipe $request
+            # Always pass through the normal restoration and conflict checks
+            # while paused. A wakeup never carries a priority decision.
+            if ($paused -and $signal -eq 0) { $paused = $false; continue }
+            if ($paused -and $signal -ne 128) { break }
+            if ($adaptive -and $signal -eq 128) { $paused = $true; $signal = 0 }
             if ($signal -lt 0 -or $signal -ge (1 -shl $Jobs.Count) -or
                 (-not $adaptive -and $signal -gt 1)) { break }
             $index = 0
