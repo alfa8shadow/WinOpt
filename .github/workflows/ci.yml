@@ -24,7 +24,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - name: Run cargo test --workspace
+        shell: pwsh
+        run: |
+          cargo test --workspace | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            $details = ($testOutput | Select-Object -Last 35) -join "`n"
+            $details = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Windows tests failed::$details"
+            exit $code
+          }
       - run: cargo build --workspace --release
       - name: Verify standalone WinOpt release build
         shell: pwsh
