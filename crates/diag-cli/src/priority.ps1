@@ -1,11 +1,12 @@
 # Read-only unless the CLI explicitly sets WINOPT_APPROVED. Keep process
 # handles open for the entire lease so a recycled PID cannot redirect cleanup.
 $ErrorActionPreference = 'Stop'
-function Get-TrialProcess([int]$Number, [long]$Started) {
+function Get-TrialProcess([int]$Number, [long]$Started, [long]$Created) {
     $process = [Diagnostics.Process]::GetProcessById($Number)
     $null = $process.Handle
     $time = ([DateTimeOffset]$process.StartTime).ToUnixTimeSeconds()
-    if ($process.HasExited -or $time -ne $Started -or $process.SessionId -eq 0 -or
+    if ($Created -le 0 -or $process.StartTime.ToFileTimeUtc() -ne $Created -or
+        $process.HasExited -or $time -ne $Started -or $process.SessionId -eq 0 -or
         $process.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
         throw 'Process identity or desktop session changed'
     }
@@ -29,7 +30,7 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
     if ($GameProcess.HasExited -or ($Seconds -ne 0 -and $jobs.Count -ne 1)) { throw 'Invalid session' }
     [Console]::WriteLine((@{event='preview'; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
         job_pids=$ids; job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
-        pressure=($env:WINOPT_PRESSURE -eq 'yes');
+        created=$env:WINOPT_CREATED; pressure=($env:WINOPT_PRESSURE -eq 'yes');
         adaptive=($env:WINOPT_ADAPTIVE -eq 'yes'); approved=$Approved} | ConvertTo-Json -Compress))
     if (-not $Approved) { return }
     if ($Seconds -eq 0) {
@@ -150,22 +151,18 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
             restored=$restored; exited=$exited} | ConvertTo-Json -Compress))
     }
 }
-function Get-BackgroundJob($GameProcess, $Number, $Started, $Name) {
-    $candidate = Get-TrialProcess $Number $Started
+function Get-BackgroundJob($GameProcess, $Number, $Started, $Name, $Created) {
+    # Rust checked the owner on the same handle it sampled for the FILETIME.
+    $candidate = Get-TrialProcess $Number $Started $Created
     if ($GameProcess.Id -eq $candidate.Id -or [IO.Path]::GetFileName($candidate.MainModule.FileName) -ine $Name) {
         throw 'The selected executable does not match the requested job'
     }
-    $instance = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $candidate.Id)
-    $owner = Invoke-CimMethod -InputObject $instance -MethodName GetOwnerSid
-    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-        throw 'The background process must belong to this user'
-    }
     return $candidate
 }
-$game = Get-TrialProcess $env:WINOPT_GAME_ID $env:WINOPT_GAME_START
-$selected = @(Get-BackgroundJob $game $env:WINOPT_JOB_ID $env:WINOPT_JOB_START $env:WINOPT_JOB_NAME)
+$game = Get-TrialProcess $env:WINOPT_GAME_ID $env:WINOPT_GAME_START $env:WINOPT_GAME_CREATED
+$selected = @(Get-BackgroundJob $game $env:WINOPT_JOB_ID $env:WINOPT_JOB_START $env:WINOPT_JOB_NAME $env:WINOPT_JOB_CREATED)
 foreach ($extra in (ConvertFrom-Json -InputObject $env:WINOPT_EXTRA_JOBS)) {
-    $selected += Get-BackgroundJob $game $extra.pid $extra.started $extra.name
+    $selected += Get-BackgroundJob $game $extra.pid $extra.started $extra.name $extra.created
 }
 $inputPipe = [Console]::OpenStandardInput()
 $stop = $inputPipe

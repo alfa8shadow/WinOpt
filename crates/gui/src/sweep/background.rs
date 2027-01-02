@@ -84,7 +84,7 @@ pub(super) struct Picker {
     recorder: String,
     expand: bool,
     seconds: u32,
-    reviewed: Option<Selection>,
+    reviewed: Option<(Selection, String)>,
     pending: Option<(Selection, bool)>,
 }
 impl Default for Picker {
@@ -283,7 +283,11 @@ impl Picker {
         }
         match events.as_slice() {
             [preview] if !apply && !cancelled && selected.matches_preview(preview, false) => {
-                self.reviewed = Some(selected);
+                let Some(created) = preview["created"].as_str() else { return failure.into(); };
+                if created.split(',').count()!=1+selected.ids().count() || !created.split(',').all(|v| v.parse::<u64>().is_ok_and(|n| n>0)) {
+                    return failure.into();
+                }
+                self.reviewed = Some((selected,created.to_owned()));
                 if ru {
                     "Проверка пройдена. Приоритет пока не изменён."
                 } else {
@@ -797,7 +801,11 @@ impl Sweep {
         for (slot, row) in selection.extra.iter_mut().zip(&jobs[1..]) {
             *slot = (row.pid, row.started);
         }
-        let apply = self.background.reviewed == Some(selection);
+        let apply = self
+            .background
+            .reviewed
+            .as_ref()
+            .is_some_and(|(reviewed, _)| *reviewed == selection);
         let button = match (ru, apply) {
             (true, false) => "Проверить без изменений",
             (false, false) => "Preview without changes",
@@ -833,7 +841,7 @@ impl Sweep {
             )
             .clicked()
         {
-            self.background.reviewed = None;
+            let review = self.background.reviewed.take();
             let launch = (|| -> std::io::Result<()> {
                 let mut cmd = runner()?;
                 cmd.arg("--background-trial")
@@ -864,8 +872,10 @@ impl Sweep {
                     cmd.arg("--measure-presentmon")
                         .arg(&self.background.recorder);
                 }
-                if apply {
-                    cmd.arg("--approved");
+                if let Some((reviewed, created)) = review
+                    && reviewed == selection
+                {
+                    cmd.arg("--expect-created").arg(created).arg("--approved");
                 }
                 self.start(cmd)
             })();
@@ -932,7 +942,7 @@ mod tests {
         };
         let mut picker = Picker {
             measured: true,
-            reviewed: Some(selection),
+            reviewed: Some((selection, "1,2".into())),
             ..Default::default()
         };
         picker.set_recorder("changed.exe");
@@ -1032,7 +1042,7 @@ mod tests {
             adaptive: false,
             pressure: false,
         };
-        let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
+        let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal","created":"123,456"});
         let output = |v: String| {
             Some(Output {
                 status: std::process::ExitStatus::from_raw(0),
@@ -1045,7 +1055,14 @@ mod tests {
             ..Default::default()
         };
         picker.finish(output(preview.to_string()), false, true);
-        assert_eq!(picker.reviewed, Some(s));
+        assert_eq!(picker.reviewed, Some((s, "123,456".into())));
+        for invalid in ["123", "123,0", "123,456,789", "abc,def"] {
+            picker.pending = Some((s, false));
+            let mut bad = preview.clone();
+            bad["created"] = invalid.into();
+            picker.finish(output(bad.to_string()), false, true);
+            assert!(picker.reviewed.is_none());
+        }
         picker.pending = Some((s, false));
         picker.finish(output(preview.to_string()), true, true);
         assert_eq!(picker.reviewed, None);
@@ -1087,7 +1104,7 @@ mod tests {
             approved: true,
             ..Sweep::default()
         };
-        sweep.background.reviewed = Some(Selection::new(&row, &row, 60));
+        sweep.background.reviewed = Some((Selection::new(&row, &row, 60), "1,2".into()));
         sweep.choose_measured_job(3);
         assert_eq!(sweep.background.index, Some(3));
         assert!(

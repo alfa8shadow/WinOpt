@@ -4,6 +4,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Verify each selected background process against the caller's primary token in Rust without CIM. Recheck exact Windows creation timestamps between GUI preview and approval, then on the held worker handles. Never serialize user SIDs. Verify denial and ownership across accounts in an isolated Windows lab before release.
+
 - [x] Optional aggregate CPU guard for adaptive background sessions on single-group Windows systems. Two samples at or above 75% to engage, four below 55% to release. Uses the existing focus heartbeat and native CPU times. An exited worker no longer resets the decisions for other jobs.
 - [ ] Compare the aggregate guard with per-job gating and unchanged priority on a repeatable scene. Include workloads limited by a single core. Thresholds are experimental, disabled by default.
 

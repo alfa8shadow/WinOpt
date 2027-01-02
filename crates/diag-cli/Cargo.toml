@@ -31,7 +31,7 @@ winopt-rollback = { path = "../rollback" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["System_Power"] }
-winsafe = { version = "0.0.29", features = ["user"] }
+winsafe = { version = "0.0.29", features = ["user","advapi"] }
 
 [lints]
 workspace = true

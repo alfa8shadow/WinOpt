@@ -22,6 +22,7 @@ struct Trial {
     adaptive: bool,
     pressure: bool,
     expected: Option<(u64, u64)>,
+    creation: Option<String>,
     presentmon: Option<PathBuf>,
 }
 impl Trial {
@@ -51,6 +52,7 @@ impl Trial {
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
+        let mut creation = None;
         let mut presentmon = None;
         let mut it = flags.iter();
         while let Some(flag) = it.next() {
@@ -88,6 +90,9 @@ impl Trial {
                 "--cpu-pressure" if !pressure => pressure = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
+                "--expect-created" if creation.is_none() => {
+                    creation = Some(it.next().context("missing preview creation times")?.clone());
+                }
                 "--expect-starts" if expected.is_none() => {
                     let a = it.next().context("missing game start")?.parse::<u64>()?;
                     let b = it.next().context("missing job start")?.parse::<u64>()?;
@@ -143,8 +148,45 @@ impl Trial {
             adaptive,
             pressure,
             expected,
+            creation,
         })
     }
+}
+
+// Bind the owner's primary token and creation time to the same process handle.
+// No SID is serialized, logged or sent to the worker.
+#[cfg(windows)]
+fn verified_creation(pid: u32, require_owner: bool) -> Result<u64> {
+    use winsafe::{EqualSid, HPROCESS, TokenInfo, co};
+    let process = HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+        .context("Cannot verify process handle")?;
+    if require_owner {
+        let own = HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY)?;
+        let other = process.OpenProcessToken(co::TOKEN::QUERY)?;
+        let TokenInfo::User(a) = own.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User)? else {
+            bail!("Missing current user")
+        };
+        let TokenInfo::User(b) = other.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User)?
+        else {
+            bail!("Missing job user")
+        };
+        if !EqualSid(
+            a.User.Sid().context("Missing current SID")?,
+            b.User.Sid().context("Missing job SID")?,
+        )? {
+            bail!("The background process must belong to this user");
+        }
+    }
+    let creation: u64 = process.GetProcessTimes()?.0.into();
+    if creation == 0 {
+        bail!("Missing process creation time");
+    }
+    Ok(creation)
+}
+
+#[cfg(not(windows))]
+fn verified_creation(_: u32, _: bool) -> Result<u64> {
+    bail!("Windows required")
 }
 
 fn worker() -> Result<Command> {
@@ -183,12 +225,25 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("process changed since selection; refresh the process list");
     }
     let mut extra = Vec::new();
+    let game_created = verified_creation(game.pid, false)?;
+    let job_created = verified_creation(job.pid, true)?;
+    let mut creation = format!("{game_created},{job_created}");
     for (pid, start, name) in &trial.extra {
         let other = GameProcess::resolve(Some(name), Some(*pid))?;
         if other.started != *start {
             bail!("background job changed since selection; refresh the process list");
         }
-        extra.push(serde_json::json!({"pid":pid,"started":start,"name":name}));
+        let created = verified_creation(*pid, true)?;
+        creation.push(',');
+        creation.push_str(&created.to_string());
+        extra.push(serde_json::json!({"pid":pid,"started":start,"name":name,"created":created}));
+    }
+    if trial
+        .creation
+        .as_ref()
+        .is_some_and(|expected| expected != &creation)
+    {
+        bail!("Process changed after preview. Refresh and review the jobs again.");
     }
     let mut command = worker()?;
     // Never interpolate user input into the script. Closing stdin signals
@@ -200,6 +255,9 @@ pub fn run(args: &[String]) -> Result<()> {
         .arg(SCRIPT)
         .env("WINOPT_ADAPTIVE", if trial.adaptive { "yes" } else { "no" })
         .env("WINOPT_PRESSURE", if trial.pressure { "yes" } else { "no" })
+        .env("WINOPT_GAME_CREATED", game_created.to_string())
+        .env("WINOPT_JOB_CREATED", job_created.to_string())
+        .env("WINOPT_CREATED", creation)
         .env("WINOPT_GAME_ID", game.pid.to_string())
         .env("WINOPT_GAME_START", game.started.to_string())
         .env("WINOPT_JOB_ID", job.pid.to_string())
@@ -397,6 +455,43 @@ mod tests {
             assert!(parse(invalid).is_err());
         }
     }
+    #[test]
+    #[cfg(windows)]
+    fn owner_and_creation_are_bound_to_the_same_process() -> Result<()> {
+        let pid = std::process::id();
+        let created = verified_creation(pid, true)?;
+        assert_eq!(verified_creation(pid, false)?, created);
+        assert!(verified_creation(0, true).is_err());
+        let (functions, _) = SCRIPT
+            .split_once("$game = Get-TrialProcess")
+            .context("script layout")?;
+        let fixture = r#"
+        $p = [Diagnostics.Process]::GetProcessById([int]$env:TEST_PID)
+        $time = ([DateTimeOffset]$p.StartTime).ToUnixTimeSeconds()
+        $created = [long]$env:TEST_CREATION
+        if ($p.StartTime.ToFileTimeUtc() -ne $created) {throw 'creation does not match'}
+        if ($p.SessionId -ne 0) {
+            $null = Get-TrialProcess $p.Id $time $created
+        }
+        foreach ($invalid in @(0, ($created + 1))) {
+            $accepted = $true
+            try { $null = Get-TrialProcess $p.Id $time $invalid } catch { $accepted = $false }
+            if ($accepted) {throw 'accepted a stale identity'}
+        }
+        "#;
+        let output = worker()?
+            .env("TEST_PID", pid.to_string())
+            .env("TEST_CREATION", created.to_string())
+            .arg(format!("{functions}\n{fixture}"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
     #[test]
     #[cfg(windows)]
     fn group_checks_every_job_and_isolates_restore_failures() {
