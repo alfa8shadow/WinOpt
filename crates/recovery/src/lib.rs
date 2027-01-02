@@ -62,7 +62,21 @@ mod tests {
         use serde_json::json;
         let one = (winopt_power::epp::KEY, json!(33), json!(15));
         let pair = (winopt_power::boost::KEY, json!([33, 2]), json!([25, 1]));
-        for (first, second) in [(&one, &pair), (&pair, &one)] {
+        let classes = (
+            winopt_power::epp::CLASS_KEY,
+            json!([33, 25]),
+            json!([33, 15]),
+        );
+        let combined = (
+            winopt_power::epp::CLASS_KEY,
+            json!([33, 25, 2]),
+            json!([15, 15, 1]),
+        );
+        let formats = [&one, &pair, &classes, &combined];
+        for (first, second) in formats
+            .into_iter()
+            .flat_map(|first| formats.map(|second| (first, second)))
+        {
             let mut db = Storage::open_in_memory().unwrap();
             for (id, (key, old, new)) in [("older", first), ("later", second)] {
                 db.create_change(

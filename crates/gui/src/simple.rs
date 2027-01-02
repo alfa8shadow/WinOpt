@@ -1,4 +1,5 @@
 use super::*;
+use crate::sweep::epp::EppOriginal;
 use egui::{RichText, Ui};
 use std::sync::mpsc;
 use winopt_profiles::{PROFILE_SCHEMA_VERSION, PerformanceProfile, ProfileKind};
@@ -19,10 +20,14 @@ pub(super) struct Auto {
 }
 
 enum Stage {
-    Preview(Option<u8>),
-    Ready(u8),
-    Running(u8),
-    Waiting(u8, mpsc::Sender<()>, JoinHandle<Result<ProcessRow, String>>),
+    Preview(Option<EppOriginal>),
+    Ready(EppOriginal),
+    Running(EppOriginal),
+    Waiting(
+        EppOriginal,
+        mpsc::Sender<()>,
+        JoinHandle<Result<ProcessRow, String>>,
+    ),
     Stopping,
 }
 
@@ -62,7 +67,7 @@ fn new_instance(previous: &ProcessRow, current: &ProcessRow) -> bool {
         && current.started > previous.started
         && current.started > 0
 }
-fn watch(previous: ProcessRow, old: u8, ctx: egui::Context) -> Result<Stage, String> {
+fn watch(previous: ProcessRow, old: EppOriginal, ctx: egui::Context) -> Result<Stage, String> {
     use sysinfo::{ProcessRefreshKind, UpdateKind};
     let (send, stop) = mpsc::channel();
     let task = thread::Builder::new()
@@ -110,8 +115,12 @@ fn watch(previous: ProcessRow, old: u8, ctx: egui::Context) -> Result<Stage, Str
         .map_err(|e| e.to_string())?;
     Ok(Stage::Waiting(old, send, task))
 }
-fn eligible(old: u8, approved: Option<u8>) -> bool {
-    old > 15 && old <= 100 && approved.is_none_or(|v| v == old)
+fn eligible(old: EppOriginal, approved: Option<EppOriginal>) -> bool {
+    let change = match old.class1 {
+        Some(other) => other <= 100 && (other != 15 || old.base != 15),
+        None => old.base > 15,
+    };
+    change && old.base <= 100 && approved.is_none_or(|v| v == old)
 }
 
 impl WinOptApp {
@@ -528,8 +537,8 @@ impl WinOptApp {
                     "Проверка пройдена. Можно включить игровой режим.",
                     "Ready to enable game mode.",
                 ),
-            )
-            .on_hover_text(format!("CPU EPP · {v} → 15"));
+            );
+            ui.label(v.transition(15, ru));
         }
         let check = self.auto.plan.is_empty() && old.is_none();
         let label = if check {
@@ -569,11 +578,21 @@ mod tests {
     use super::*;
     #[test]
     fn approval_is_scoped_to_the_reviewed_value() {
-        assert!(eligible(33, Some(33)));
-        assert!(!eligible(34, Some(33)));
-        assert!(!eligible(15, None));
-        assert!(!eligible(10, None));
-        assert!(!eligible(101, None));
+        let single = |base| EppOriginal { base, class1: None };
+        let both = |a, b| EppOriginal {
+            base: a,
+            class1: Some(b),
+        };
+        assert!(eligible(single(33), Some(single(33))));
+        assert!(!eligible(single(34), Some(single(33))));
+        assert!(!eligible(single(15), None));
+        assert!(!eligible(single(10), None));
+        assert!(!eligible(single(101), None));
+        assert!(eligible(both(15, 42), None));
+        assert!(!eligible(both(15, 15), None));
+        assert!(!eligible(both(33, 50), Some(single(33))));
+        assert!(!eligible(both(33, 50), Some(both(33, 49))));
+        assert!(eligible(both(33, 50), Some(both(33, 50))));
     }
     #[test]
     fn no_restart_for_same_session_or_different_path() {

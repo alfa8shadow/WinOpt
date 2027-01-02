@@ -75,6 +75,29 @@ fn display(ui: &mut egui::Ui, v: &Value, ru: bool) {
         tr("Сбалансированная схема", "Balanced plan"),
         flag("balanced_active"),
     );
+    if v["balanced_active"] == true {
+        let value = |key: &str| {
+            v[key]
+                .as_u64()
+                .map_or_else(|| missing.to_string(), |n| n.to_string())
+        };
+        if v["class1_required"] == true {
+            design::row(
+                ui,
+                tr(
+                    "EPP от сети · класс 0 / класс 1",
+                    "AC EPP · class 0 / class 1",
+                ),
+                format!(
+                    "{} / {}",
+                    value("balanced_ac_epp"),
+                    value("balanced_ac_epp1")
+                ),
+            );
+        } else {
+            design::row(ui, tr("EPP от сети", "AC EPP"), value("balanced_ac_epp"));
+        }
+    }
     let cpu = v["cpu_percent"]
         .as_f64()
         .map_or_else(|| missing.to_owned(), |n| format!("{n:.1}%"));

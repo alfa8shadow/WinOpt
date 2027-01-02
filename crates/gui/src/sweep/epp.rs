@@ -4,6 +4,59 @@ use super::{Output, ProcessRow, Sweep, egui, runner};
 pub(super) use guided::Guided;
 use serde_json::Value;
 
+/// Values read before approval. An absent class is distinct from an unreadable one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EppOriginal {
+    pub(crate) base: u8,
+    pub(crate) class1: Option<u8>,
+}
+
+impl EppOriginal {
+    fn from_preview(data: &Value, target: u8) -> Option<Self> {
+        let base = data["original_ac"].as_u64().filter(|v| *v <= 100)? as u8;
+        let class1 = if data["class1_required"].as_bool()? {
+            Some(data["current_ac1"].as_u64().filter(|v| *v <= 100)? as u8)
+        } else {
+            if !data["current_ac1"].is_null() {
+                return None;
+            }
+            None
+        };
+        let old = Self { base, class1 };
+        (data["proposed_ac1"] == old.proposed_class1(target)).then_some(old)
+    }
+
+    fn proposed_class1(self, target: u8) -> Value {
+        serde_json::json!(self.class1.map(|_| target))
+    }
+
+    fn unchanged(self, target: u8) -> bool {
+        self.base == target && self.class1.is_none_or(|v| v == target)
+    }
+
+    pub(crate) fn transition(self, target: u8, ru: bool) -> String {
+        match self.class1 {
+            Some(other) => {
+                let name = if ru { "класс" } else { "class" };
+                format!(
+                    "EPP · {name} 0: {} → {target} · {name} 1: {other} → {target}",
+                    self.base
+                )
+            }
+            None => format!("EPP {} → {target}", self.base),
+        }
+    }
+}
+
+impl std::fmt::Display for EppOriginal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.class1 {
+            Some(other) => write!(f, "[0] {} · EPP [1] {other}", self.base),
+            None => self.base.fmt(f),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Request {
     study_budget: Option<u8>,
@@ -15,7 +68,7 @@ struct Request {
 }
 
 impl Request {
-    fn configure(&self, cmd: &mut std::process::Command, expected: Option<u8>) {
+    fn configure(&self, cmd: &mut std::process::Command, expected: Option<EppOriginal>) {
         cmd.arg("--cpu-epp-trial").arg(self.target.to_string());
         if let Some(budget) = self.study_budget {
             cmd.args(["--study", "--max-fps-loss"])
@@ -33,11 +86,11 @@ impl Request {
             cmd.arg("--measure-presentmon").arg(path);
         }
         if let Some(old) = expected {
-            cmd.arg("--expected-ac")
-                .arg(old.to_string())
-                .arg("--approved")
-                .arg("--database")
-                .arg(&self.database);
+            cmd.arg("--expected-ac").arg(old.base.to_string());
+            if let Some(other) = old.class1 {
+                cmd.arg("--expected-ac1").arg(other.to_string());
+            }
+            cmd.arg("--approved").arg("--database").arg(&self.database);
         }
     }
 }
@@ -50,8 +103,8 @@ pub(super) struct Panel {
     measured: bool,
     study: bool,
     budget: u8,
-    reviewed: Option<(Request, u8)>,
-    pending: Option<(Request, Option<u8>)>,
+    reviewed: Option<(Request, EppOriginal)>,
+    pending: Option<(Request, Option<EppOriginal>)>,
 }
 
 impl Default for Panel {
@@ -70,9 +123,9 @@ impl Default for Panel {
     }
 }
 
-fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
+fn preview(request: &Request, bytes: &[u8]) -> Option<EppOriginal> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
-    let old = data["original_ac"].as_u64()?;
+    let old = EppOriginal::from_preview(&data, request.target)?;
     let mode_matches = match request.study_budget {
         Some(budget) => {
             request.process.is_some()
@@ -97,12 +150,11 @@ fn preview(request: &Request, bytes: &[u8]) -> Option<u8> {
         && data["balanced_active"] == true
         && data["ac_power"] == true
         && data["proposed_ac"] == request.target
-        && old <= 100
-        && old != u64::from(request.target))
-    .then_some(old as u8)
+        && !old.unchanged(request.target))
+    .then_some(old)
 }
 
-fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<Value> {
+fn restored(request: &Request, old: EppOriginal, bytes: &[u8]) -> Option<Value> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
     let applied: Value = serde_json::from_str(lines.next()?).ok()?;
@@ -115,7 +167,9 @@ fn restored(request: &Request, old: u8, bytes: &[u8]) -> Option<Value> {
         || applied["until_exit"] != serde_json::json!(request.process)
         || applied["applied_ac"] != request.target
         || applied["seconds"] != request.seconds
-        || end["restored_ac_epp"] != old
+        || applied["applied_ac1"] != old.proposed_class1(request.target)
+        || end["restored_ac_epp"] != old.base
+        || end["restored_ac_epp1"] != serde_json::json!(old.class1)
     {
         return None;
     }
@@ -137,12 +191,12 @@ impl Panel {
             (Some((r,Some(_))),_,_) if r.study_budget.is_some()=>if ru{"Перейдите в игру за 15 с. Повторяйте одну сцену без переключения окон. До 30 записей с проверкой отката."}else{"Switch to the game within 15 s. Repeat the same scene without switching windows. Up to 30 captures with verified restoration."}.into(),
             (Some((r,Some(_))),_,_) if r.recorder.is_some()=>if ru{"Перейдите в игру за 15 с. Повторите одну сцену без переключения окон, два замера по 30 с. После записи дождитесь отката."}else{"Switch to the game within 15 s. Repeat the same scene for two 30 s captures and wait for rollback."}.into(),
             (Some((r, Some(old))), true, _) => format!(
-                "Проба CPU · EPP {old} → {} · до {} с с последующим откатом",
-                r.target, r.seconds
+                "Проба CPU · {} · до {} с с последующим откатом",
+                old.transition(r.target, ru), r.seconds
             ),
             (Some((r, Some(old))), false, _) => format!(
-                "CPU trial · EPP {old} → {} · up to {} s, then restore",
-                r.target, r.seconds
+                "CPU trial · {} · up to {} s, then restore",
+                old.transition(r.target, ru), r.seconds
             ),
             (_, true, _) => "Проверяем питание и текущий EPP…".into(),
             _ => "Checking supply and current EPP…".into(),
@@ -153,6 +207,8 @@ impl Panel {
         let Some((request, expected)) = self.pending.take() else {
             return String::new();
         };
+        self.clear_review();
+        self.verified = false;
         let bytes = out
             .as_ref()
             .filter(|o| o.status.success())
@@ -286,7 +342,16 @@ impl Panel {
                 "Питание от сети не подтверждено.",
                 "AC power could not be confirmed.",
             )
-        } else if data["original_ac"] == request.target {
+        } else if data["class1_required"] == true
+            && EppOriginal::from_preview(&data, request.target).is_none()
+        {
+            (
+                "Не удалось проверить EPP второго класса ядер. Изменения заблокированы.",
+                "Could not verify EPP for the second core class. Changes are blocked.",
+            )
+        } else if EppOriginal::from_preview(&data, request.target)
+            .is_some_and(|old| old.unchanged(request.target))
+        {
             (
                 "Уже установлено это значение EPP.",
                 "This EPP value is already in use.",
@@ -302,7 +367,11 @@ impl Panel {
 }
 
 impl Sweep {
-    fn launch_trial(&mut self, request: &Request, expected: Option<u8>) -> std::io::Result<()> {
+    fn launch_trial(
+        &mut self,
+        request: &Request,
+        expected: Option<EppOriginal>,
+    ) -> std::io::Result<()> {
         runner().and_then(|mut cmd| {
             request.configure(&mut cmd, expected);
             self.start(cmd)
@@ -312,7 +381,7 @@ impl Sweep {
         &mut self,
         row: &ProcessRow,
         db: String,
-        expected: Option<u8>,
+        expected: Option<EppOriginal>,
     ) -> std::io::Result<()> {
         let request = Request {
             study_budget: None,
@@ -328,7 +397,7 @@ impl Sweep {
         self.epp.verified = false;
         Ok(())
     }
-    pub(crate) fn simple_review(&self) -> Option<u8> {
+    pub(crate) fn simple_review(&self) -> Option<EppOriginal> {
         self.epp.reviewed.as_ref().map(|(_, old)| *old)
     }
     pub(crate) fn simple_verified(&self) -> bool {
@@ -478,15 +547,12 @@ impl Sweep {
         }
         let expected = self.epp.reviewed.as_ref().map(|(_, old)| *old);
         if let Some(old) = expected {
+            let transition = old.transition(request.target, ru);
             if let Some(budget) = request.study_budget {
-                ui.strong(format!(
-                    "EPP {old} → {} → {old} · FPS −{budget}% max",
-                    request.target
-                ));
+                ui.strong(format!("{transition} · FPS −{budget}% max"));
             } else {
                 ui.strong(format!(
-                    "EPP {old} → {} · {} {}",
-                    request.target,
+                    "{transition} · {} {}",
                     request.seconds,
                     if ru { "с" } else { "s" }
                 ));
@@ -528,6 +594,9 @@ impl Sweep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn single(base: u8) -> EppOriginal {
+        EppOriginal { base, class1: None }
+    }
     fn request() -> Request {
         Request {
             study_budget: None,
@@ -564,29 +633,55 @@ mod tests {
             ]
         );
         let mut approved = std::process::Command::new("winopt-diag");
-        r.configure(&mut approved, Some(50));
+        r.configure(&mut approved, Some(single(50)));
         let full = approved.get_args().collect::<Vec<_>>();
         assert!(full.starts_with(&args));
         assert_eq!(
             full[args.len()..],
             ["--expected-ac", "50", "--approved", "--database", "test.db"]
         );
+        let mut both = std::process::Command::new("winopt-diag");
+        r.configure(
+            &mut both,
+            Some(EppOriginal {
+                base: 15,
+                class1: Some(27),
+            }),
+        );
+        assert_eq!(
+            both.get_args().skip(args.len()).collect::<Vec<_>>(),
+            [
+                "--expected-ac",
+                "15",
+                "--expected-ac1",
+                "27",
+                "--approved",
+                "--database",
+                "test.db"
+            ]
+        );
     }
 
     #[test]
     fn requires_matching_preview_on_ac() {
-        let text = r#"{"preview":true,"measured":false,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15}"#;
-        assert_eq!(preview(&request(), text.as_bytes()), Some(33));
+        let text = r#"{"preview":true,"measured":false,"balanced_active":true,"ac_power":true,"seconds":60,"original_ac":33,"proposed_ac":15,"class1_required":false}"#;
+        assert_eq!(preview(&request(), text.as_bytes()), Some(single(33)));
         let mut guarded = request();
         guarded.process = Some((21, 80, "game.exe".into()));
         assert_eq!(preview(&guarded, text.as_bytes()), None);
         let mut data: Value = serde_json::from_str(text).unwrap();
         data["until_exit"] = serde_json::json!([21, 80, "game.exe"]);
-        assert_eq!(preview(&guarded, data.to_string().as_bytes()), Some(33));
+        assert_eq!(
+            preview(&guarded, data.to_string().as_bytes()),
+            Some(single(33))
+        );
         guarded.recorder = Some("pm.exe".into());
         assert_eq!(preview(&guarded, data.to_string().as_bytes()), None);
         data["measured"] = true.into();
-        assert_eq!(preview(&guarded, data.to_string().as_bytes()), Some(33));
+        assert_eq!(
+            preview(&guarded, data.to_string().as_bytes()),
+            Some(single(33))
+        );
         data["until_exit"][1] = serde_json::json!(81);
         assert_eq!(preview(&guarded, data.to_string().as_bytes()), None);
         for change in [
@@ -600,22 +695,70 @@ mod tests {
         }
     }
     #[test]
+    fn preview_requires_complete_class_scope_and_handles_an_unchanged_first_class() {
+        let request = request();
+        let data = serde_json::json!({"preview":true,"measured":false,"balanced_active":true,"ac_power":true,
+            "seconds":60,"original_ac":15,"proposed_ac":15,"class1_required":true,"current_ac1":45,"proposed_ac1":15});
+        let read = |v: &Value| preview(&request, &serde_json::to_vec(v).unwrap());
+        assert_eq!(
+            read(&data),
+            Some(EppOriginal {
+                base: 15,
+                class1: Some(45)
+            })
+        );
+        for (key, value) in [
+            ("class1_required", Value::Null),
+            ("class1_required", false.into()),
+            ("current_ac1", Value::Null),
+            ("current_ac1", 101.into()),
+            ("current_ac1", 15.into()),
+            ("proposed_ac1", Value::Null),
+            ("proposed_ac1", 25.into()),
+        ] {
+            let mut bad = data.clone();
+            bad[key] = value;
+            assert_eq!(read(&bad), None);
+        }
+    }
+
+    #[test]
+    fn hybrid_trial_checks_independent_applied_and_restored_values() {
+        let r = request();
+        let original = EppOriginal {
+            base: 33,
+            class1: Some(42),
+        };
+        let output = r#"{"trial":"a","measured":false,"applied_ac":15,"applied_ac1":15,"seconds":60}
+{"trial":"a","restored_ac_epp":33,"restored_ac_epp1":42,"reason":"completed"}"#;
+        assert!(restored(&r, original, output.as_bytes()).is_some());
+        assert!(restored(&r, single(33), output.as_bytes()).is_none());
+        for bad in [
+            output.replace("42", "33"),
+            output.replace("42", "null"),
+            output.replace("ac1\":15", "ac1\":33"),
+        ] {
+            assert!(restored(&r, original, bad.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
     fn verifies_both_runner_messages_before_reporting_restore() {
         let text = r#"{"trial":"a","measured":false,"applied_ac":15,"seconds":60}
 {"trial":"a","restored_ac_epp":33,"reason":"cancelled"}"#;
         assert_eq!(
-            restored(&request(), 33, text.as_bytes()).unwrap()["reason"],
+            restored(&request(), single(33), text.as_bytes()).unwrap()["reason"],
             "cancelled"
         );
-        assert!(restored(&request(), 32, text.as_bytes()).is_none());
+        assert!(restored(&request(), single(32), text.as_bytes()).is_none());
         assert!(
             restored(
                 &request(),
-                33,
+                single(33),
                 text.replacen("\"a\"", "\"b\"", 1).as_bytes()
             )
             .is_none()
         );
-        assert!(restored(&request(), 33, b"").is_none());
+        assert!(restored(&request(), single(33), b"").is_none());
     }
 }

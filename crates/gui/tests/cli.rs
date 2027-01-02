@@ -226,6 +226,8 @@ fn device_check_returns_only_summary_fields_and_rejects_writes() {
         "energy_saver",
         "balanced_active",
         "balanced_ac_epp",
+        "balanced_ac_epp1",
+        "class1_required",
         "cpu_sets",
         "balanced_ac_boost",
         "power_check",

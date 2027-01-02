@@ -20,6 +20,14 @@ pub(super) fn journal() -> io::Result<PathBuf> {
     Ok(Preferences::path()?.with_file_name("automatic.db"))
 }
 fn rule_value(old: u8, plan: Plan) -> Value {
+    if let Some(other) = plan.original_ac1 {
+        let mut v = json!({"rule":"profile-balanced-ac-v5","mode":plan.mode.key(),"original":old,"original_ac1":other,"target":plan.target,"target_ac1":plan.target});
+        if let Boost::Reviewed(previous) = plan.boost {
+            v["boost_original"] = json!(previous);
+            v["boost_target"] = json!(plan.mode.boost());
+        }
+        return v;
+    }
     if let Boost::Reviewed(previous) = plan.boost {
         return json!({"rule":"profile-balanced-ac-v4","mode":plan.mode.key(),"original":old,"target":plan.target,"boost_original":previous,"boost_target":plan.mode.boost()});
     }
@@ -36,12 +44,20 @@ fn read_rule(data: &[u8]) -> Option<(u8, Plan)> {
     } else {
         Mode::ALL.into_iter().find(|mode| v["mode"] == mode.key())?
     };
-    let boost = if v["rule"] == "profile-balanced-ac-v4" {
-        Boost::Reviewed(u8::try_from(v["boost_original"].as_u64()?).ok()?)
+    let hybrid = v["rule"] == "profile-balanced-ac-v5";
+    let original_ac1 = if hybrid {
+        Some(u8::try_from(v["original_ac1"].as_u64()?).ok()?)
     } else {
-        Boost::Keep
+        None
     };
+    let boost =
+        if v["rule"] == "profile-balanced-ac-v4" || (hybrid && v.get("boost_original").is_some()) {
+            Boost::Reviewed(u8::try_from(v["boost_original"].as_u64()?).ok()?)
+        } else {
+            Boost::Keep
+        };
     let plan = Plan {
+        original_ac1,
         boost,
         target,
         ..mode.preset()
@@ -113,6 +129,8 @@ enum Status {
     Battery,
     OtherPlan,
     BoostUnavailable,
+    ClassUnavailable,
+    ClassChanged,
     Already,
     Changed,
     Unavailable,
@@ -171,7 +189,7 @@ impl Worker {
     }
 }
 
-fn eligibility(plan: Plan, v: &Value) -> Result<u8, Status> {
+fn eligibility(mut plan: Plan, v: &Value, reviewed: bool) -> Result<(u8, Plan), Status> {
     if v["preview"] != true
         || v["measured"] != false
         || v.get("seconds") != Some(&json!(plan.seconds()))
@@ -186,13 +204,36 @@ fn eligibility(plan: Plan, v: &Value) -> Result<u8, Status> {
     if v["ac_power"] != true {
         return Err(Status::Battery);
     }
+    let other = match v["class1_required"].as_bool() {
+        Some(true) if v["proposed_ac1"] == plan.target => Some(
+            v["current_ac1"]
+                .as_u64()
+                .filter(|n| *n <= 100)
+                .ok_or(Status::ClassUnavailable)? as u8,
+        ),
+        Some(false)
+            if v.get("current_ac1") == Some(&Value::Null)
+                && v.get("proposed_ac1") == Some(&Value::Null) =>
+        {
+            None
+        }
+        _ => return Err(Status::ClassUnavailable),
+    };
+    if reviewed && plan.original_ac1 != other {
+        return Err(if plan.original_ac1.is_some() != other.is_some() {
+            Status::ClassChanged
+        } else {
+            Status::Changed
+        });
+    }
+    plan.original_ac1 = other;
     match v["original_ac"].as_u64() {
         Some(n) if n <= 100 && !plan.improves(n as u8) => Err(Status::Already),
-        Some(n) if n <= 100 => Ok(n as u8),
+        Some(n) if n <= 100 => Ok((n as u8, plan)),
         _ => Err(Status::Unavailable),
     }
 }
-fn inspect(plan: Plan) -> Result<u8, Status> {
+fn inspect(plan: Plan, reviewed: bool) -> Result<(u8, Plan), Status> {
     if let Boost::Reviewed(expected) = plan.boost
         && winopt_power::boost::read().ok() != Some(expected)
     {
@@ -226,6 +267,7 @@ fn inspect(plan: Plan) -> Result<u8, Status> {
     eligibility(
         plan,
         &serde_json::from_slice(&out.stdout).map_err(|_| Status::Unavailable)?,
+        reviewed,
     )
 }
 fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
@@ -237,12 +279,17 @@ fn receipt(plan: Plan, v: &Value, game: Option<&ProcessRow>) -> bool {
     v["trial"].as_str().is_some_and(|s| !s.is_empty())
         && v["applied_boost"] == json!(plan.transition().map(|(_, n)| n))
         && v["applied_ac"] == plan.target
+        && v["applied_ac1"] == json!(plan.original_ac1.map(|_| plan.target))
         && v["measured"] == false
         && v.get("seconds") == Some(&seconds)
         && v.get("until_exit") == Some(&identity)
 }
-fn restored(first: &Value, last: &Value, old: u8) -> bool {
-    last["trial"] == first["trial"] && last["restored_ac_epp"] == old && last["reason"].is_string()
+fn restored(first: &Value, last: &Value, old: u8, plan: Plan) -> bool {
+    last["trial"] == first["trial"]
+        && last["restored_ac_epp"] == old
+        && last["reason"].is_string()
+        && last["restored_ac_epp1"] == json!(plan.original_ac1)
+        && last["restored_boost"] == json!(plan.transition().map(|(n, _)| n))
 }
 #[derive(Debug, PartialEq, Eq)]
 enum End {
@@ -275,6 +322,9 @@ impl Worker {
             "--database",
         ])
         .arg(db);
+        if let Some(other) = self.plan.original_ac1 {
+            cmd.arg("--expected-ac1").arg(other.to_string());
+        }
         if let Some((before, after)) = self.plan.transition() {
             cmd.arg("--ac-boost")
                 .arg(before.to_string())
@@ -320,10 +370,7 @@ impl Worker {
                 old,
             ))?;
             let last: Value = serde_json::from_str(&lines.next().ok_or_else(invalid)??)?;
-            if !restored(&first, &last, old)
-                || last["restored_boost"] != json!(self.plan.transition().map(|(n, _)| n))
-                || lines.next().is_some()
-            {
+            if !restored(&first, &last, old, self.plan) || lines.next().is_some() {
                 return Err(invalid());
             }
             session_end(self.plan, &last)
@@ -343,10 +390,11 @@ impl Worker {
                 self.plan.boost = Boost::Reviewed(
                     winopt_power::boost::read().map_err(|_| Status::BoostUnavailable)?,
                 );
-                self.send(Event::Reviewed(self.plan))
-                    .map_err(|_| Status::Unavailable)?;
             }
-            let value = inspect(self.plan)?;
+            let (value, reviewed) = inspect(self.plan, false)?;
+            self.plan = reviewed;
+            self.send(Event::Reviewed(self.plan))
+                .map_err(|_| Status::Unavailable)?;
             self.state(Status::Review(value))
                 .map_err(|_| Status::Unavailable)?;
             if self.rx.recv().is_err() {
@@ -373,8 +421,8 @@ impl Worker {
                             }
                         }
                     }
-                    match inspect(self.plan) {
-                        Ok(v) if v == old => {}
+                    match inspect(self.plan, true) {
+                        Ok((v, _)) if v == old => {}
                         Ok(_) | Err(Status::Already) => return Err(Status::Changed),
                         Err(e) => return Err(e),
                     }
@@ -430,8 +478,8 @@ impl Worker {
                 if winopt_diag::detect_ac_power_status() != Some(true) {
                     state = Status::Battery;
                 } else if previous != Some(id) {
-                    match inspect(self.plan) {
-                        Ok(v) if v == old => {
+                    match inspect(self.plan, true) {
+                        Ok((v, _)) if v == old => {
                             if self.cancelled() {
                                 return Ok(Status::Idle);
                             }
@@ -647,6 +695,14 @@ impl WinOptApp {
                 "Режим Boost недоступен. Снимите отметку турборежима и повторите.",
                 "Boost unavailable. Clear the CPU boost checkbox and retry.",
             ),
+            ClassUnavailable => (
+                "Не удалось проверить EPP для всех классов ядер. Профиль не применён.",
+                "Could not verify EPP for all core classes. Profile not applied.",
+            ),
+            ClassChanged => (
+                "Для этих классов ядер нужно новое подтверждение. Выключите профиль и включите его снова.",
+                "Core classes require new approval. Turn the profile off and back on.",
+            ),
             OtherPlan => (
                 "Нужна схема «Сбалансированная». Текущая схема сохранена.",
                 "Balanced plan required. Current plan unchanged.",
@@ -706,6 +762,8 @@ impl WinOptApp {
                 | Status::Pending
                 | Status::SaveError
                 | Status::Unavailable
+                | Status::ClassUnavailable
+                | Status::ClassChanged
                 | Status::Changed
         );
         let color = if warn {
@@ -799,7 +857,15 @@ impl WinOptApp {
             ui.colored_label(color, message)
                 .on_hover_text(match self.pilot.status {
                     Status::Active(_, old) => {
-                        format!("CPU EPP · {old} → {}", self.pilot.current.target)
+                        let plan = self.pilot.current;
+                        if let Some(other) = plan.original_ac1 {
+                            format!(
+                                "EPP 0 · {old} → {}\nEPP 1 · {other} → {}",
+                                plan.target, plan.target
+                            )
+                        } else {
+                            format!("CPU EPP · {old} → {}", plan.target)
+                        }
                     }
                     _ => help.into(),
                 });
@@ -836,21 +902,26 @@ impl WinOptApp {
                 egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-190.).max(80.)).show(ui, |ui| {
                     ui.label(if plan.mode==Mode::Save{tr("При питании от сети процессор будет экономить энергию во всех программах. Задачи могут выполняться медленнее.","On AC power the CPU will favor energy savings for all apps. Tasks may take longer.")}else{tr("При питании от сети Windows будет отдавать приоритет скорости процессора для всех программ.","On AC power, Windows will favor CPU performance for all apps.")});
                     ui.horizontal_wrapped(|ui| {
-                        design::muted(ui,format!("{} · {old} → {}",tr("Энергосбережение процессора","CPU energy preference"),plan.target));
+                        let label = if plan.original_ac1.is_some() { tr("EPP · класс 0", "EPP · class 0") } else { tr("Энергосбережение процессора (EPP)","CPU energy preference (EPP)") };
+                        design::muted(ui,format!("{label} · {old} → {}",plan.target));
                         presets::explain(ui,tr("Чем меньше число, тем важнее скорость и тем меньше Windows экономит энергию. Это не процент загрузки.","Lower values favor speed over energy savings. This is not CPU usage."));
                     });
+                    if let Some(other) = plan.original_ac1 {
+                        design::muted(ui,format!("{} · {other} → {}",tr("EPP · класс 1","EPP · class 1"),plan.target));
+                        ui.label(tr("На гибридных Intel это E-ядра и P-ядра соответственно. Исходные значения вернутся отдельно для каждого класса.","On hybrid Intel CPUs these are E-cores and P-cores respectively. Each class gets its own original value back."));
+                    }
                     if let Boost::Reviewed(n)=plan.boost {
                         let target=plan.mode.boost();
                         if n==target {ui.label(tr("Турборежим уже настроен. Меняется только EPP.","Boost already matches. Only EPP will change."));}
                         else {ui.label(format!("{} · Boost {n} → {target}",plan.mode.boost_label(ru)));}
                     }
                     if auto {
-                        ui.label(tr("WinOpt ищет игры раз в 8 секунд. При выходе из игры исходное значение вернётся.","WinOpt checks for games every 8 seconds and restores the original value on game exit."));
+                        ui.label(tr("WinOpt ищет игры раз в 8 секунд. При выходе из игры исходные настройки вернутся.","WinOpt checks for games every 8 seconds and restores the original settings on game exit."));
                     }
                     if plan.remember {
                         ui.label(tr("При каждом запуске WinOpt профиль возобновится после проверки исходной настройки.","WinOpt will resume the profile after checking your original setting at each launch."));
                     }
-                    ui.label(tr("При отключении профиля, переходе на батарею или выходе из WinOpt вернём исходное значение.","Turning off the profile, switching to battery or quitting WinOpt restores the original value."));
+                    ui.label(tr("При отключении профиля, переходе на батарею или выходе из WinOpt вернём исходные настройки.","Turning off the profile, switching to battery or quitting WinOpt restores the original settings."));
                     if plan.mode!=Mode::Save {
                         ui.colored_label(ui.visuals().warn_fg_color,tr("Возможны нагрев и шум вентиляторов. Прирост FPS не гарантирован.","Heat and fan noise may increase. FPS gains are not guaranteed."));
                     }
@@ -986,15 +1057,27 @@ mod tests {
     }
     #[test]
     fn require_confirmed_power_and_improvement() {
-        let mut p = json!({"preview":true,"measured":false,"seconds":null,"until_exit":null,"proposed_ac":15,"original_ac":33,"balanced_active":true,"ac_power":true});
-        assert_eq!(eligibility(Plan::default(), &p), Ok(33));
+        let mut p = json!({"preview":true,"measured":false,"seconds":null,"until_exit":null,"proposed_ac":15,"original_ac":33,"balanced_active":true,"ac_power":true,"class1_required":false,"current_ac1":null,"proposed_ac1":null});
+        assert_eq!(
+            eligibility(Plan::default(), &p, false),
+            Ok((33, Plan::default()))
+        );
         p["ac_power"] = Value::Null;
-        assert_eq!(eligibility(Plan::default(), &p), Err(Status::Battery));
+        assert_eq!(
+            eligibility(Plan::default(), &p, false),
+            Err(Status::Battery)
+        );
         p["ac_power"] = json!(true);
         p["original_ac"] = json!(10);
-        assert_eq!(eligibility(Plan::default(), &p), Err(Status::Already));
+        assert_eq!(
+            eligibility(Plan::default(), &p, false),
+            Err(Status::Already)
+        );
         p["balanced_active"] = json!(false);
-        assert_eq!(eligibility(Plan::default(), &p), Err(Status::OtherPlan));
+        assert_eq!(
+            eligibility(Plan::default(), &p, false),
+            Err(Status::OtherPlan)
+        );
     }
     #[test]
     fn require_matching_trial_and_restore() {
@@ -1009,12 +1092,13 @@ mod tests {
             None
         ));
         let b = json!({"trial":"a","reason":"completed","restored_ac_epp":33});
-        assert!(restored(&a, &b, 33));
-        assert!(!restored(&a, &b, 25));
+        assert!(restored(&a, &b, 33, Plan::default()));
+        assert!(!restored(&a, &b, 25, Plan::default()));
         assert!(!restored(
             &a,
             &json!({"trial":"b","reason":"completed","restored_ac_epp":33}),
-            33
+            33,
+            Plan::default()
         ));
     }
 
@@ -1079,10 +1163,10 @@ mod tests {
             target: 10,
             ..Mode::Boost.preset()
         };
-        let mut preview = json!({"preview":true,"measured":false,"seconds":180,"until_exit":null,"proposed_ac":10,"original_ac":33,"balanced_active":true,"ac_power":true});
-        assert_eq!(eligibility(plan, &preview), Ok(33));
+        let mut preview = json!({"preview":true,"measured":false,"seconds":180,"until_exit":null,"proposed_ac":10,"original_ac":33,"balanced_active":true,"ac_power":true,"class1_required":false,"current_ac1":null,"proposed_ac1":null});
+        assert_eq!(eligibility(plan, &preview, false), Ok((33, plan)));
         preview["seconds"] = json!(600);
-        assert_eq!(eligibility(plan, &preview), Err(Status::Unavailable));
+        assert_eq!(eligibility(plan, &preview, false), Err(Status::Unavailable));
         let mut a =
             json!({"trial":"a","measured":false,"applied_ac":10,"seconds":180,"until_exit":null});
         assert!(receipt(plan, &a, None));
@@ -1107,6 +1191,88 @@ mod tests {
         assert!(!receipt(plan, &a, Some(&game)));
         a["until_exit"][1] = json!(456);
         assert!(!receipt(games, &a, Some(&game)));
+    }
+
+    #[test]
+    fn hybrid_preview_reviews_both_classes_and_rejects_stale_approvals() {
+        let plan = Plan::default();
+        let mut preview = json!({"preview":true,"measured":false,"seconds":null,"until_exit":null,
+            "proposed_ac":15,"original_ac":15,"balanced_active":true,"ac_power":true,
+            "class1_required":true,"current_ac1":33,"proposed_ac1":15});
+        let reviewed = Plan {
+            original_ac1: Some(33),
+            ..plan
+        };
+        assert_eq!(eligibility(plan, &preview, false), Ok((15, reviewed)));
+        assert_eq!(eligibility(reviewed, &preview, true), Ok((15, reviewed)));
+        assert_eq!(eligibility(plan, &preview, true), Err(Status::ClassChanged));
+        preview["current_ac1"] = json!(15);
+        assert_eq!(eligibility(plan, &preview, false), Err(Status::Already));
+        assert_eq!(eligibility(reviewed, &preview, true), Err(Status::Changed));
+        preview["current_ac1"] = json!(0);
+        preview["original_ac"] = json!(35);
+        assert!(eligibility(plan, &preview, false).is_ok());
+        for (key, value) in [
+            ("current_ac1", Value::Null),
+            ("current_ac1", json!(101)),
+            ("proposed_ac1", json!(10)),
+            ("class1_required", Value::Null),
+            ("class1_required", json!(false)),
+        ] {
+            let mut invalid = preview.clone();
+            invalid[key] = value;
+            assert_eq!(
+                eligibility(plan, &invalid, false),
+                Err(Status::ClassUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_rules_bind_both_originals_and_the_exact_target_with_optional_boost() {
+        for mode in Mode::ALL {
+            for boost in [Boost::Keep, Boost::Reviewed(2)] {
+                let plan = Plan {
+                    original_ac1: Some(40),
+                    boost,
+                    ..mode.preset()
+                };
+                let data = rule_value(plan.target, plan);
+                assert_eq!(data["rule"], "profile-balanced-ac-v5");
+                assert_eq!(
+                    read_rule(data.to_string().as_bytes()),
+                    Some((plan.target, plan))
+                );
+                for (field, value) in [
+                    ("original_ac1", json!(101)),
+                    ("target_ac1", json!(0)),
+                    ("rule", json!("profile-balanced-ac-v4")),
+                ] {
+                    let mut malformed = data.clone();
+                    malformed[field] = value;
+                    assert!(read_rule(malformed.to_string().as_bytes()).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_requires_applied_and_restored_receipts_for_both_classes() {
+        let plan = Plan {
+            original_ac1: Some(60),
+            ..Mode::Work.preset()
+        };
+        let mut a =
+            json!({"trial":"a","measured":false,"applied_ac":25,"seconds":null,"until_exit":null});
+        assert!(!receipt(plan, &a, None));
+        a["applied_ac1"] = json!(25);
+        assert!(receipt(plan, &a, None));
+        let mut b = json!({"trial":"a","reason":"cancelled","restored_ac_epp":35});
+        assert!(!restored(&a, &b, 35, plan));
+        b["restored_ac_epp1"] = json!(35);
+        assert!(!restored(&a, &b, 35, plan));
+        b["restored_ac_epp1"] = json!(60);
+        assert!(restored(&a, &b, 35, plan));
     }
 
     #[test]

@@ -11,7 +11,39 @@ use std::{
 use winopt_power::{BALANCED_GUID, active_guid, epp};
 use winopt_recovery::epp::Trial;
 
+// Power settings can exist on single-class systems too. Detect CPU classes
+// independently of powercfg, then require a fresh AC value for each one.
+pub(super) fn class1_required(
+    sets: Option<&winopt_cpu::TopologySummary>,
+    hybrid: Option<bool>,
+) -> Option<bool> {
+    match sets {
+        Some(t) if !t.efficiency_classes.is_empty() => {
+            Some(t.efficiency_classes.len() > 1 || t.efficiency_classes[0].0 == 1)
+        }
+        _ if hybrid == Some(true) => Some(true),
+        _ => None,
+    }
+}
+
+fn verify_approval(required: bool, observed: Option<u8>, approved: Option<u8>) -> Result<()> {
+    ensure!(
+        required == observed.is_some() && observed == approved,
+        "EPP class 1 missing or changed. Preview again and approve its original value with --expected-ac1."
+    );
+    Ok(())
+}
+
+fn matches_epp(expected: u8, second: Option<u8>) -> Result<bool> {
+    Ok(epp::read()? == expected
+        && match second {
+            Some(v) => epp::read_class1()? == v,
+            None => true,
+        })
+}
+
 struct Options<'a> {
+    expected1: Option<u8>,
     boost: Option<(u8, u8)>,
     recorder: Option<&'a Path>,
     study_budget: Option<f64>,
@@ -34,6 +66,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     let (mut seconds, mut expected, mut database) = (None, None, None);
     let mut recorder = None;
     let mut boost = None;
+    let mut expected1 = None;
     let (mut study, mut budget) = (false, None);
     let mut while_playing = false;
     let mut until_stopped = false;
@@ -70,6 +103,9 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             }
             "--expected-ac" if expected.is_none() => {
                 expected = Some(percent(args.next().context("missing expected EPP")?)?)
+            }
+            "--expected-ac1" if expected1.is_none() => {
+                expected1 = Some(percent(args.next().context("missing class 1 EPP")?)?);
             }
             "--database" if database.is_none() => {
                 database = Some(
@@ -143,7 +179,12 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         boost.is_none() || (approval.is_some() && recorder.is_none() && eof),
         "Boost requires explicit profile approval and cancellation pipe"
     );
+    ensure!(
+        expected1.is_none() || approval.is_some(),
+        "--expected-ac1 requires approval"
+    );
     Ok(Options {
+        expected1,
         boost,
         study_budget: study.then(|| budget.unwrap_or(1.)),
         recorder,
@@ -172,11 +213,17 @@ struct Measurement<'a> {
     series: winopt_benchmark::TrialSeries,
 }
 
-fn capture(exe: &Path, path: &Path, game: &GameProcess, expected: u8) -> Result<()> {
+fn capture(
+    exe: &Path,
+    path: &Path,
+    game: &GameProcess,
+    expected: u8,
+    second: Option<u8>,
+) -> Result<()> {
     let check = || -> Result<()> {
         game.verify()?;
         ensure!(
-            allowed() && epp::read()? == expected,
+            allowed() && matches_epp(expected, second)?,
             "power settings changed during measurement"
         );
         Ok(())
@@ -194,7 +241,12 @@ fn capture(exe: &Path, path: &Path, game: &GameProcess, expected: u8) -> Result<
 }
 
 impl<'a> Measurement<'a> {
-    fn begin(exe: &'a Path, game: &'a GameProcess, original: u8) -> Result<Self> {
+    fn begin(
+        exe: &'a Path,
+        game: &'a GameProcess,
+        original: u8,
+        second: Option<u8>,
+    ) -> Result<Self> {
         let dir =
             Path::new("winopt-captures").join(format!("epp-{}-{}", unix_ms()?, std::process::id()));
         std::fs::create_dir_all("winopt-captures")?;
@@ -202,7 +254,7 @@ impl<'a> Measurement<'a> {
         let before = dir.join("original.csv");
         let during = dir.join("trial.csv");
         crate::focus::await_game(game.pid)?;
-        capture(exe, &before, game, original)?;
+        capture(exe, &before, game, original, second)?;
         let series = winopt_benchmark::TrialSeries::default();
         let baseline = pair::read(&before, game.pid, &series)?;
         Ok(Self {
@@ -227,6 +279,7 @@ impl<'a> Measurement<'a> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let Options {
+        expected1,
         boost,
         study_budget,
         recorder,
@@ -240,6 +293,21 @@ pub fn run(args: &[String]) -> Result<()> {
         pair::preflight(exe)?;
     }
     let original = epp::read()?;
+    let sets = winopt_cpu::topology_summary().ok();
+    let fallback = if sets.is_none() {
+        winopt_cpu::CpuTopology::detect(0).intel_hybrid
+    } else {
+        None
+    };
+    let required = class1_required(sets.as_ref(), fallback)
+        .context("Cannot verify Windows CPU classes. No power settings changed.")?;
+    let original1 = required
+        .then(epp::read_class1)
+        .transpose()
+        .context("Cannot read Balanced AC PERFEPP1")?;
+    let proposed1 = original1.map(|_| proposed);
+    let unchanged = original == proposed && original1 == proposed1;
+    let heat = proposed < original || original1.is_some_and(|v| proposed < v);
     if let Some(target) = &process {
         target
             .verify()
@@ -254,25 +322,26 @@ pub fn run(args: &[String]) -> Result<()> {
         if let Some(budget) = study_budget {
             println!(
                 "{}",
-                json!({"preview":true,"study":true,"until_exit":identity,"original_ac":original,
+                json!({"preview":true,"study":true,"until_exit":identity,"original_ac":original,"class1_required":required,"current_ac1":original1,"proposed_ac1":proposed1,
                 "proposed_ac":proposed,"max_fps_loss_percent":budget,"balanced_active":balanced(),
                 "ac_power":detect_ac_power_status(),"max_captures":study::MAX_CAPTURES,
                 "max_temporary_changes":8,"seconds_per_capture":30,"settle_seconds":study::SETTLE_SECONDS,
-                "may_increase_heat":proposed<original,"keep_setting":false})
+                "may_increase_heat":heat,"keep_setting":false})
             );
             return Ok(());
         }
         println!(
             "{}",
-            json!({"preview":true,"until_exit":identity,"measured":recorder.is_some(),"original_ac":original,"proposed_ac":proposed,
+            json!({"preview":true,"until_exit":identity,"measured":recorder.is_some(),"original_ac":original,"class1_required":required,"current_ac1":original1,"proposed_ac1":proposed1,"proposed_ac":proposed,
             "seconds":timer,"balanced_active":balanced(),"ac_power":detect_ac_power_status(),
-            "unchanged":original==proposed,"may_increase_heat":proposed<original})
+            "unchanged":unchanged,"may_increase_heat":heat})
         );
         return Ok(());
     };
+    verify_approval(required, original1, expected1)?;
     ensure!(allowed(), "requires AC power and active Balanced plan");
     ensure!(
-        original == expected && (original != proposed || boost.is_some()),
+        original == expected && (!unchanged || boost.is_some()),
         "stale preview or unchanged EPP"
     );
     let mut db = Storage::open(std::path::Path::new(path))?;
@@ -287,11 +356,12 @@ pub fn run(args: &[String]) -> Result<()> {
             process.as_ref().context("missing target")?,
             original,
             proposed,
+            original1,
             budget,
         );
     }
     let measurement = match (recorder, process.as_ref()) {
-        (Some(exe), Some(game)) => match Measurement::begin(exe, game, original) {
+        (Some(exe), Some(game)) => match Measurement::begin(exe, game, original, original1) {
             Ok(m) => Some(m),
             Err(error) => {
                 println!(
@@ -313,7 +383,7 @@ pub fn run(args: &[String]) -> Result<()> {
         proposed,
         started_ms,
     }
-    .run_with_boost(
+    .run_with_classes(
         &mut db,
         || allowed() && still_running(),
         || {
@@ -321,7 +391,7 @@ pub fn run(args: &[String]) -> Result<()> {
             if writeln!(
                 std::io::stdout(),
                 "{}",
-                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_boost":boost.map(|(_,b)|b),"applied_ac":proposed,"seconds":timer})
+                json!({"trial":id,"until_exit":identity,"measured":recorder.is_some(),"applied_boost":boost.map(|(_,b)|b),"applied_ac":proposed,"applied_ac1":proposed1,"seconds":timer})
             )
             .and_then(|_|std::io::stdout().flush()).is_err()
             {
@@ -329,7 +399,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 return;
             }
             if let Some(m) = &measurement {
-                if let Err(e) = capture(m.exe, &m.during, m.game, proposed) {
+                if let Err(e) = capture(m.exe, &m.during, m.game, proposed,proposed1) {
                     capture_error = Some(e.to_string());
                     reason = if cancelled() { "cancelled" } else { "capture_failed" };
                 }
@@ -362,6 +432,7 @@ pub fn run(args: &[String]) -> Result<()> {
         },
         || unix_ms().unwrap_or(started_ms),
         boost,
+        original1.zip(proposed1),
     )
     .with_context(|| format!("check recovery state for {id}"))?;
     // Parsing the second CSV can be expensive. Always restore first.
@@ -380,9 +451,32 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     println!(
         "{}",
-        json!({"trial":id,"reason":reason,"restored_boost":boost.map(|(b,_)|b),"restored_ac_epp":original,"comparison":comparison,"capture_error":capture_error})
+        json!({"trial":id,"reason":reason,"restored_boost":boost.map(|(b,_)|b),"restored_ac_epp":original,"restored_ac_epp1":original1,"comparison":comparison,"capture_error":capture_error})
     );
     Ok(())
+}
+
+#[test]
+fn hybrid_approval_cannot_be_inferred_from_the_base_value() {
+    let mut sets = winopt_cpu::TopologySummary {
+        physical_cores: 4,
+        logical_processors: 6,
+        smt_cores: 2,
+        groups: 1,
+        efficiency_classes: vec![(0, 4)],
+    };
+    assert_eq!(class1_required(Some(&sets), None), Some(false));
+    sets.efficiency_classes = vec![(0, 2), (1, 2)];
+    assert_eq!(class1_required(Some(&sets), None), Some(true));
+    assert_eq!(class1_required(None, Some(true)), Some(true));
+    assert_eq!(class1_required(None, None), None);
+    assert!(verify_approval(true, Some(40), Some(40)).is_ok());
+    assert!(verify_approval(false, None, None).is_ok());
+    for stale in [None, Some(33)] {
+        assert!(verify_approval(true, Some(40), stale).is_err());
+    }
+    assert!(verify_approval(true, None, None).is_err());
+    assert!(verify_approval(false, None, Some(40)).is_err());
 }
 
 #[test]
@@ -418,6 +512,16 @@ fn preview_and_approval_are_distinct() {
     assert!(!parse(&args("80")).unwrap().untimed);
     let valid = "25 --approved --expected-ac 33 --database test.db --cancel-on-eof --ac-boost 2 1";
     assert_eq!(parse(&args(valid)).unwrap().boost, Some((2, 1)));
+    assert_eq!(
+        parse(&args(&format!("{valid} --expected-ac1 45")))
+            .unwrap()
+            .expected1,
+        Some(45)
+    );
+    for bad in ["101", "0 --expected-ac1 20", "-1", ""] {
+        assert!(parse(&args(&format!("{valid} --expected-ac1 {bad}"))).is_err());
+    }
+    assert!(parse(&args("15 --expected-ac1 33")).is_err());
     for bad in ["7 1", "2 3", "1 1", "1", "2 1 --ac-boost 2 1"] {
         assert!(parse(&args(&valid.replace("2 1", bad))).is_err());
     }

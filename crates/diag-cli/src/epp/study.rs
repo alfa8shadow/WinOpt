@@ -96,8 +96,10 @@ pub(super) fn run(
     game: &GameProcess,
     original: u8,
     proposed: u8,
+    original1: Option<u8>,
     budget: f64,
 ) -> Result<()> {
+    let proposed1 = original1.map(|_| proposed);
     let seed = unix_ms()?;
     let id = format!("epp-study-{seed}-{}", std::process::id());
     let dir = Path::new("winopt-captures").join(&id);
@@ -110,11 +112,12 @@ pub(super) fn run(
         || allowed() && game.verify().is_ok() && crate::focus::foreground(game.pid) == Some(true);
     let measure = |candidate| -> Result<RepetitionResult> {
         ensure!(
-            ready() && epp::read()? == original,
+            ready() && super::matches_epp(original, original1)?,
             "Game, focus, AC power, plan or EPP changed"
         );
         let index = records.len() + 1;
         let value = if candidate { proposed } else { original };
+        let second = if candidate { proposed1 } else { original1 };
         let path = dir.join(format!("{index:02}-ac-{value}.csv"));
         let transaction = candidate.then(|| format!("{id}-{index:02}"));
         writeln!(
@@ -126,7 +129,7 @@ pub(super) fn run(
                 ensure!(ready(), "Game, focus or power changed during settling");
                 std::thread::sleep(Duration::from_millis(500));
             }
-            capture(exe, &path, game, value)
+            capture(exe, &path, game, value, second)
         };
         if let Some(trial_id) = &transaction {
             let started_ms = unix_ms()?;
@@ -138,11 +141,13 @@ pub(super) fn run(
                     proposed,
                     started_ms,
                 }
-                .run(
+                .run_with_classes(
                     db,
                     ready,
                     || outcome = Some(record()),
                     || unix_ms().unwrap_or(started_ms),
+                    None,
+                    original1.zip(proposed1),
                 )
                 .with_context(|| format!("Inspect the recovery journal for {trial_id}"))
             })?;
@@ -152,7 +157,7 @@ pub(super) fn run(
             record()?;
         }
         ensure!(
-            ready() && epp::read()? == original,
+            ready() && super::matches_epp(original, original1)?,
             "Original AC EPP, game or power no longer verified"
         );
         let sample = pair::read(&path, game.pid, &series)?.repetition()?;
@@ -163,7 +168,7 @@ pub(super) fn run(
         };
         records.push(json!({
             "index":index, "confirmation":index > MAX_CAPTURES / 2, "phase":phase,
-            "candidate":candidate, "ac_epp":value, "csv":path, "transaction":transaction,
+            "candidate":candidate, "ac_epp":value,"ac_epp1":second, "csv":path, "transaction":transaction,
             "metrics":sample
         }));
         Ok(sample)
@@ -172,7 +177,7 @@ pub(super) fn run(
         crate::focus::await_game(game.pid)?;
         let analyses = evaluate(measure, budget, seed)?;
         ensure!(
-            ready() && epp::read()? == original,
+            ready() && super::matches_epp(original, original1)?,
             "Final AC EPP or game state changed"
         );
         Ok(analyses)
@@ -186,11 +191,12 @@ pub(super) fn run(
                 original,
                 db.pending_transactions().is_ok_and(|v| v.is_empty()),
                 epp::read().ok(),
-            ) {
+            ) && original1.is_none_or(|v| epp::read_class1().ok() == Some(v))
+            {
                 let event = json!({
                     "event":"study_stopped","study":id,"until_exit":[game.pid,game.started,game.name],
                     "original_ac":original,"proposed_ac":proposed,"max_fps_loss_percent":budget,
-                    "verified_final_ac":original,"setting_retained":false,"journal_clear":true,
+                    "verified_final_ac":original,"current_ac1":original1,"proposed_ac1":proposed1,"verified_final_ac1":original1,"setting_retained":false,"journal_clear":true,
                     "completed_trials":progress.completed,"accepted_captures":records.len(),
                     "cancelled":crate::cancelled(),"reason":format!("{error:#}")
                 });
@@ -209,7 +215,7 @@ pub(super) fn run(
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "study":id,"until_exit":[game.pid,game.started,game.name],"original_ac":original,"proposed_ac":proposed,"verified_final_ac":original,
+            "study":id,"until_exit":[game.pid,game.started,game.name],"original_ac":original,"proposed_ac":proposed,"verified_final_ac":original,"current_ac1":original1,"proposed_ac1":proposed1,"verified_final_ac1":original1,
             "max_fps_loss_percent":budget,"bootstrap_resamples":RESAMPLES,"seed":seed,
             "first":first,"confirmation":confirmation,"confirmed_gain":confirmed,
             "setting_retained":false,"captures":records

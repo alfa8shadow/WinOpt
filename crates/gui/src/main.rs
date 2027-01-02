@@ -1890,6 +1890,15 @@ impl WinOptApp {
                         } else if !report.reviewable_restores.contains(id) {
                             ui.label(if ru {"История неполная или формат операции не поддерживается. Доступен только просмотр."} else {"Incomplete history or unsupported operation. Review only."});
                         } else if let [op] = transaction.operations.as_slice() {
+                            if op.setting_id==winopt_power::epp::CLASS_KEY {
+                                let boost=op.original_value.as_array().is_some_and(|a| a.len()==3);
+                                ui.label(match (ru,boost){
+                                   (true,true)=>"От сети · [EPP класса 0, EPP класса 1, Boost]",
+                                   (true,false)=>"От сети · [EPP класса 0, EPP класса 1]",
+                                   (false,true)=>"AC · [Class 0 EPP, class 1 EPP, Boost]",
+                                   (false,false)=>"AC · [Class 0 EPP, class 1 EPP]",
+                                });
+                            }
                             if op.setting_id==winopt_power::boost::KEY {
                                 ui.label(if ru {"Сбалансированная · от сети [EPP, режим Boost]"}else{"Balanced · AC [EPP, Boost mode]"});
                             }

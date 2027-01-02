@@ -73,6 +73,81 @@ pub(super) fn pair_values(old: &Value, new: &Value) -> Result<([u8; 2], [u8; 2])
     Ok((a, b))
 }
 
+pub(super) struct Class1;
+impl Provider for Class1 {
+    fn read(&mut self) -> Result<u8, RestoreError> {
+        Ok(winopt_power::epp::read_class1()?)
+    }
+    fn write(&mut self, value: u8) -> Result<(), RestoreError> {
+        Ok(winopt_power::epp::write_class1(value)?)
+    }
+}
+
+/// The separate key prevents confusing [EPP,EPP1] with legacy [EPP,Boost].
+pub(super) fn class_values(old: &Value, new: &Value) -> Result<(Vec<u8>, Vec<u8>), RestoreError> {
+    let parse =
+        |v: &Value| serde_json::from_value::<Vec<u8>>(v.clone()).map_err(|_| RestoreError::Invalid);
+    let a = parse(old)?;
+    let b = parse(new)?;
+    if a == b
+        || !(2..=3).contains(&a.len())
+        || a.len() != b.len()
+        || a[..2].iter().chain(&b[..2]).any(|&v| v > 100)
+        || a.get(2).is_some_and(|&n| n > 6)
+        || b.get(2).is_some_and(|&n| n > 2)
+    {
+        return Err(RestoreError::Invalid);
+    }
+    Ok((a, b))
+}
+
+struct Change<'a> {
+    provider: &'a mut dyn Provider,
+    old: u8,
+    new: u8,
+    attempted: bool,
+}
+
+impl<'a> Change<'a> {
+    fn planned(provider: &'a mut dyn Provider, old: u8, new: u8) -> Self {
+        Self {
+            provider,
+            old,
+            new,
+            attempted: false,
+        }
+    }
+    fn restore(&mut self) -> Result<(), RestoreError> {
+        if self.attempted {
+            restore_setting(self.provider, self.old, self.new)
+        } else if self.provider.read()? == self.old {
+            Ok(())
+        } else {
+            // A concurrent edit can even match the proposed value. Never
+            // compensate a write we know was not attempted.
+            Err(RestoreError::Conflict)
+        }
+    }
+}
+
+fn compensate(old: &Value, changes: &mut [Change<'_>]) -> Result<Value, RestoreError> {
+    // Isolate failures: a conflict on one setting must not strand the others.
+    let mut result = Ok(());
+    for change in changes.iter_mut().rev() {
+        let restored = change.restore();
+        result = result.and(restored);
+    }
+    result?;
+    // The first item was checked last. Re-read all earlier restorations
+    // because reactivating a scheme can affect sibling settings.
+    for change in changes.iter_mut().skip(1) {
+        if change.provider.read()? != change.old {
+            return Err(RestoreError::Conflict);
+        }
+    }
+    Ok(old.clone())
+}
+
 pub(super) fn restore_pair(
     old: &Value,
     new: &Value,
@@ -81,26 +156,35 @@ pub(super) fn restore_pair(
     boost_attempted: bool,
 ) -> Result<Value, RestoreError> {
     let (a, b) = pair_values(old, new)?;
-    // A partial apply can leave either value unchanged. Never overwrite an
-    // external edit, but still compensate the other setting independently.
-    let boost_result = if boost_attempted {
-        restore_setting(boost, a[1], b[1])
-    } else {
-        boost.read().and_then(|v| {
-            if v == a[1] {
-                Ok(())
-            } else {
-                Err(RestoreError::Conflict)
-            }
-        })
-    };
-    let epp_result = restore_setting(epp, a[0], b[0]);
-    boost_result?;
-    epp_result?;
-    if boost.read()? != a[1] {
-        return Err(RestoreError::Conflict);
+    let mut changes = [
+        Change::planned(epp, a[0], b[0]),
+        Change::planned(boost, a[1], b[1]),
+    ];
+    changes[0].attempted = true;
+    changes[1].attempted = boost_attempted;
+    compensate(old, &mut changes)
+}
+
+pub(super) fn restore_classes(
+    old: &Value,
+    new: &Value,
+    epp: &mut dyn Provider,
+    class1: &mut dyn Provider,
+    boost: &mut dyn Provider,
+) -> Result<Value, RestoreError> {
+    let (a, b) = class_values(old, new)?;
+    let mut changes = vec![
+        Change::planned(epp, a[0], b[0]),
+        Change::planned(class1, a[1], b[1]),
+    ];
+    if a.len() == 3 {
+        changes.push(Change::planned(boost, a[2], b[2]));
     }
-    Ok(old.clone())
+    // A saved journal may have been interrupted at any write boundary.
+    for step in &mut changes {
+        step.attempted = step.old != step.new;
+    }
+    compensate(old, &mut changes)
 }
 
 pub struct Trial<'a> {
@@ -154,6 +238,40 @@ impl Trial<'_> {
         }
     }
 
+    /// Use the caller-approved original and target for each efficiency class.
+    /// No implicit expansion of a legacy approval or trial.
+    pub fn run_with_classes(
+        &self,
+        db: &mut Storage,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+        boost: Option<(u8, u8)>,
+        class1: Option<(u8, u8)>,
+    ) -> Result<(), RestoreError> {
+        let Some((old, new)) = class1 else {
+            return self.run_with_boost(db, allowed, hold, now, boost);
+        };
+        let mut base = Windows;
+        let mut second = Class1;
+        let mut turbo = Boost;
+        let mut changes = vec![
+            Change::planned(&mut base, self.original, self.proposed),
+            Change::planned(&mut second, old, new),
+        ];
+        if let Some((a, b)) = boost {
+            changes.push(Change::planned(&mut turbo, a, b));
+        }
+        self.execute_plan(
+            db,
+            allowed,
+            hold,
+            now,
+            winopt_power::epp::CLASS_KEY,
+            &mut changes,
+        )
+    }
+
     fn execute_profile(
         &self,
         db: &mut Storage,
@@ -161,27 +279,64 @@ impl Trial<'_> {
         allowed: impl Fn() -> bool,
         hold: impl FnOnce(),
         now: impl Fn() -> u64,
-        mut boost: Option<(u8, u8, &mut dyn Provider)>,
+        boost: Option<(u8, u8, &mut dyn Provider)>,
+    ) -> Result<(), RestoreError> {
+        let base = Change::planned(provider, self.original, self.proposed);
+        if let Some((a, b, p)) = boost {
+            self.execute_plan(
+                db,
+                allowed,
+                hold,
+                now,
+                boost::KEY,
+                &mut [base, Change::planned(p, a, b)],
+            )
+        } else {
+            self.execute_plan(db, allowed, hold, now, KEY, &mut [base])
+        }
+    }
+
+    fn execute_plan(
+        &self,
+        db: &mut Storage,
+        allowed: impl Fn() -> bool,
+        hold: impl FnOnce(),
+        now: impl Fn() -> u64,
+        key: &str,
+        changes: &mut [Change<'_>],
     ) -> Result<(), RestoreError> {
         let id = self.id;
-        let (key, old, new, name) = if let Some((a, b, _)) = &boost {
-            let old = json!([self.original, a]);
-            let new = json!([self.proposed, b]);
-            pair_values(&old, &new)?;
-            (boost::KEY, old, new, "[EPP, Boost]")
-        } else {
+        let (old, new, name) = if key == KEY {
             let old = json!(self.original);
             let new = json!(self.proposed);
             values(&old, &new)?;
-            (KEY, old, new, "EPP")
+            (old, new, "EPP")
+        } else {
+            let old = json!(changes.iter().map(|c| c.old).collect::<Vec<_>>());
+            let new = json!(changes.iter().map(|c| c.new).collect::<Vec<_>>());
+            if key == boost::KEY {
+                pair_values(&old, &new)?;
+                (old, new, "[EPP, Boost]")
+            } else {
+                class_values(&old, &new)?;
+                (
+                    old,
+                    new,
+                    if changes.len() == 3 {
+                        "[EPP, EPP1, Boost]"
+                    } else {
+                        "[EPP, EPP1]"
+                    },
+                )
+            }
         };
         let mut unchanged = || -> Result<bool, RestoreError> {
-            if let Some((a, _, p)) = &mut boost
-                && p.read()? != *a
-            {
-                return Ok(false);
+            for step in changes.iter_mut().rev() {
+                if step.provider.read()? != step.old {
+                    return Ok(false);
+                }
             }
-            Ok(provider.read()? == self.original)
+            Ok(true)
         };
         if !allowed() || !unchanged()? {
             return Err(RestoreError::Conflict);
@@ -202,60 +357,57 @@ impl Trial<'_> {
             check?;
             return Err(RestoreError::Conflict);
         }
-        let mut boost_attempted = false;
-        let result = (|| -> Result<std::thread::Result<()>, RestoreError> {
-            if self.original != self.proposed {
-                provider.write(self.proposed)?;
-            }
-            if provider.read()? != self.proposed {
-                return Err(RestoreError::Unverified);
-            }
-            if let Some((a, b, p)) = &mut boost {
-                if p.read()? != *a || !allowed() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), RestoreError> {
+                for (index, step) in changes.iter_mut().enumerate() {
+                    if index != 0 && (step.provider.read()? != step.old || !allowed()) {
+                        return Err(RestoreError::Conflict);
+                    }
+                    if step.old != step.new {
+                        step.attempted = true;
+                        step.provider.write(step.new)?;
+                    }
+                    if step.provider.read()? != step.new {
+                        return Err(RestoreError::Unverified);
+                    }
+                }
+                // Verify earlier writes again before publishing the joint result.
+                for step in changes.iter_mut().rev().skip(1) {
+                    if step.provider.read()? != step.new {
+                        return Err(RestoreError::Unverified);
+                    }
+                }
+                db.record_setting_operation(
+                    id,
+                    SettingOperationInput {
+                        setting_id: key,
+                        original_value: &old,
+                        proposed_value: &new,
+                        applied_value: Some(&new),
+                        status: "applied_verified",
+                        recorded_at_unix_ms: now(),
+                    },
+                )?;
+                db.mark_verified(id, now())?;
+                if !allowed() {
                     return Err(RestoreError::Conflict);
                 }
-                if a != b {
-                    boost_attempted = true;
-                    p.write(*b)?;
-                }
-                if p.read()? != *b || provider.read()? != self.proposed {
-                    return Err(RestoreError::Unverified);
-                }
-            }
-            db.record_setting_operation(
-                id,
-                SettingOperationInput {
-                    setting_id: key,
-                    original_value: &old,
-                    proposed_value: &new,
-                    applied_value: Some(&new),
-                    status: "applied_verified",
-                    recorded_at_unix_ms: now(),
-                },
-            )?;
-            db.mark_verified(id, now())?;
-            if !allowed() {
-                return Err(RestoreError::Conflict);
-            }
-            // Isolate only the callback. Never resume the study after a panic.
-            Ok(std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold)))
-        })();
-        // Keep the original in memory even if the operation log failed.
+                hold();
+                Ok(())
+            },
+        ));
         let errors = db
             .require_rollback(id, now())
             .err()
             .map(|e| e.to_string())
             .into_iter()
             .collect();
-        let recovered = match boost {
-            Some((_, _, p)) => restore_pair(&old, &new, provider, p, boost_attempted),
-            None => restore(&old, &new, provider),
-        };
+        let recovered = compensate(&old, changes);
         finish_log(db, id, key, (&old, &new), now(), errors, recovered)?;
-        if let Err(payload) = result? {
-            std::panic::resume_unwind(payload);
+        match result {
+            Ok(outcome) => outcome,
+            Err(payload) => std::panic::resume_unwind(payload),
         }
-        Ok(())
     }
 }
 
@@ -694,6 +846,167 @@ mod tests {
             writes: vec![],
             fail_first,
         }
+    }
+
+    #[test]
+    fn dual_class_snapshot_precedes_all_writes_and_compensates_partial_application() {
+        for failure in [None, Some(0), Some(1), Some(2)] {
+            let mut db = Storage::open_in_memory().unwrap();
+            let mut base = fake(40, failure == Some(0));
+            let mut second = fake(33, failure == Some(1));
+            let mut boost = fake(6, failure == Some(2));
+            let trial = Trial {
+                id: "classes",
+                original: 40,
+                proposed: 60,
+                started_ms: 1,
+            };
+            let result = trial.execute_plan(
+                &mut db,
+                || true,
+                || assert!(failure.is_none()),
+                || 2,
+                winopt_power::epp::CLASS_KEY,
+                &mut [
+                    Change::planned(&mut base, 40, 60),
+                    Change::planned(&mut second, 33, 15),
+                    Change::planned(&mut boost, 6, 1),
+                ],
+            );
+            assert_eq!(result.is_err(), failure.is_some());
+            assert_eq!(base.writes, [60, 40]);
+            assert_eq!(second.writes.is_empty(), failure == Some(0));
+            assert_eq!(boost.writes.is_empty(), matches!(failure, Some(0 | 1)));
+            assert_eq!((base.value, second.value, boost.value), (40, 33, 6));
+            let record = db.get_transaction("classes").unwrap().unwrap();
+            assert_eq!(record.state, TransactionState::RolledBack);
+            assert_eq!(record.snapshots[0].original_value, json!([40, 33, 6]));
+            assert_eq!(record.operations[0].proposed_value, json!([60, 15, 1]));
+            assert_eq!(
+                record.operations[0].setting_id,
+                winopt_power::epp::CLASS_KEY
+            );
+        }
+    }
+
+    #[test]
+    fn only_class_one_changes_and_is_restored_on_panic() {
+        let mut db = Storage::open_in_memory().unwrap();
+        let mut base = fake(15, false);
+        let mut second = fake(33, false);
+        let trial = Trial {
+            id: "class-one",
+            original: 15,
+            proposed: 15,
+            started_ms: 1,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trial.execute_plan(
+                &mut db,
+                || true,
+                || panic!("measurement failed"),
+                || 2,
+                winopt_power::epp::CLASS_KEY,
+                &mut [
+                    Change::planned(&mut base, 15, 15),
+                    Change::planned(&mut second, 33, 15),
+                ],
+            )
+        }));
+        assert!(result.is_err());
+        assert!(base.writes.is_empty());
+        assert_eq!(second.writes, [15, 33]);
+        assert!(db.pending_transactions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn external_change_matching_unattempted_class_target_is_not_overwritten() {
+        struct External {
+            reads: u8,
+        }
+        impl Provider for External {
+            fn read(&mut self) -> Result<u8, RestoreError> {
+                self.reads += 1;
+                Ok(if self.reads < 3 { 33 } else { 15 })
+            }
+            fn write(&mut self, _: u8) -> Result<(), RestoreError> {
+                panic!("external setting must not be overwritten")
+            }
+        }
+        let mut db = Storage::open_in_memory().unwrap();
+        let mut base = fake(40, false);
+        let mut second = External { reads: 0 };
+        let trial = Trial {
+            id: "external",
+            original: 40,
+            proposed: 15,
+            started_ms: 1,
+        };
+        let result = trial.execute_plan(
+            &mut db,
+            || true,
+            || panic!("unexpected hold"),
+            || 2,
+            winopt_power::epp::CLASS_KEY,
+            &mut [
+                Change::planned(&mut base, 40, 15),
+                Change::planned(&mut second, 33, 15),
+            ],
+        );
+        assert!(matches!(result, Err(RestoreError::Conflict)));
+        assert_eq!(base.writes, [15, 40]);
+        let record = db.get_transaction("external").unwrap().unwrap();
+        assert_eq!(record.operations[0].status, "restore_conflict");
+    }
+
+    #[test]
+    fn class_journal_rejects_bad_shapes_and_restores_uncontested_settings() {
+        let before = json!([33, 40, 6]);
+        for bad in [
+            json!([15, 20]),
+            json!([15, 20, 3]),
+            json!([15, 101, 2]),
+            json!([101, 15, 2]),
+            json!([15, 20, 1, 1]),
+            json!([15, null, 1]),
+        ] {
+            assert!(class_values(&before, &bad).is_err());
+        }
+        assert!(class_values(&json!([33, 40]), &json!([33, 40])).is_err());
+        assert!(class_values(&json!([33, 40, 7]), &json!([15, 15, 1])).is_err());
+        assert!(crate::restore::is_power_operation(
+            winopt_power::epp::CLASS_KEY
+        ));
+        let mut base = fake(15, false);
+        let mut second = fake(92, false);
+        let mut boost = fake(1, false);
+        assert!(matches!(
+            restore_classes(
+                &before,
+                &json!([15, 15, 1]),
+                &mut base,
+                &mut second,
+                &mut boost
+            ),
+            Err(RestoreError::Conflict)
+        ));
+        assert_eq!((base.value, second.value, boost.value), (33, 92, 6));
+        assert!(second.writes.is_empty());
+        boost.writes.clear();
+        second.value = 15;
+        assert_eq!(
+            restore_classes(
+                &json!([33, 40]),
+                &json!([15, 15]),
+                &mut base,
+                &mut second,
+                &mut boost
+            )
+            .unwrap(),
+            json!([33, 40])
+        );
+        assert_eq!(second.writes, [40]);
+        assert!(boost.writes.is_empty());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Keep profile previews separate from expert trials and from persistent approval.
-use super::{Output, Panel, Request, egui};
+use super::{EppOriginal, Output, Panel, Request, egui};
 use crate::{Language, Section, WinOptApp, pilot, recorder};
 
 #[derive(Default)]
@@ -21,7 +21,7 @@ impl Guided {
         self.last = self.panel.pending.as_ref().map(|(r, _)| r.clone());
         self.message = self.panel.finish(out, cancelled, ru);
     }
-    fn review(&mut self, request: &Request) -> Option<u8> {
+    fn review(&mut self, request: &Request) -> Option<EppOriginal> {
         if self.last.as_ref() != Some(request) {
             self.message.clear();
             self.panel.clear_review();
@@ -314,17 +314,17 @@ impl WinOptApp {
             }
         }
         if let Some(old) = expected {
-            if (saving && old >= target) || (!saving && old <= target) {
+            if old.class1.is_none()
+                && ((saving && old.base >= target) || (!saving && old.base <= target))
+            {
                 ui.label(tr(
                     "Текущая настройка уже соответствует цели профиля.",
                     "Your setting already meets the profile goal.",
                 ));
                 return true;
             }
-            ui.strong(format!(
-                "{} · {old} → {target}",
-                tr("Энергосбережение процессора", "CPU energy preference")
-            ));
+            ui.strong(old.transition(target, ru));
+            ui.small(tr("Чем ниже EPP, тем сильнее приоритет производительности. Чем выше, тем важнее экономия энергии.", "Lower EPP favors performance. Higher EPP favors energy savings."));
             ui.label(tr("Изменение действует на весь ПК при питании от сети. Возможны нагрев или снижение скорости. Записи останутся в winopt-captures. Профиль не сохраняется. После запуска перейдите в игру за 15 секунд.","Affects the whole PC on AC power. Heat may increase or apps may slow down. Recordings remain in winopt-captures. The profile is not saved. Switch to the game within 15 seconds."));
         }
         let action = if expected.is_some() {
@@ -398,8 +398,12 @@ mod tests {
                 last: Some(request.clone()),
                 ..Default::default()
             };
-            check.panel.reviewed = Some((request.clone(), 33));
-            assert_eq!(check.review(&request), Some(33));
+            let old = EppOriginal {
+                base: 33,
+                class1: Some(45),
+            };
+            check.panel.reviewed = Some((request.clone(), old));
+            assert_eq!(check.review(&request), Some(old));
             assert_eq!(check.review(&changed), None);
             assert_eq!(check.review(&request), None);
         }

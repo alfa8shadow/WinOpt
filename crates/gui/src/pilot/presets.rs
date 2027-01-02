@@ -85,6 +85,7 @@ impl Mode {
         Plan {
             mode: self,
             boost: Boost::Keep,
+            original_ac1: None,
             target,
             minutes: 0,
             remember: true,
@@ -100,6 +101,8 @@ pub(super) enum Boost {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Plan {
     pub(super) boost: Boost,
+    /// Captured during preview only. A single-class approval must never expand on resume.
+    pub(super) original_ac1: Option<u8>,
     pub(super) mode: Mode,
     pub(super) target: u8,
     pub(super) minutes: u8,
@@ -144,12 +147,16 @@ impl Plan {
             5..=35
         };
         !matches!(self.boost,Boost::Reviewed(n) if n>6)
+            && self.original_ac1.is_none_or(|n| n <= 100)
             && range.contains(&self.target)
             && self.target.is_multiple_of(5)
             && self.minutes <= 10
             && !(self.remember && self.minutes > 0)
     }
     pub(super) fn improves(self, old: u8) -> bool {
+        if let Some(other) = self.original_ac1 {
+            return old != self.target || other != self.target || self.transition().is_some();
+        }
         if old == self.target {
             return self.transition().is_some();
         }
@@ -272,6 +279,7 @@ impl WinOptApp {
                         ui.label(tr("Больше","More"));
                     });
                     plan.target=if saving {60+level*5}else{35-level*5};
+                    ui.small(format!("EPP {} · {}", plan.target, tr("На гибридных процессорах одно значение для обоих классов ядер.","On hybrid CPUs, both core classes use this value.")));
                     let mut timed=plan.minutes>0;
                     if ui.checkbox(&mut timed,tr("Таймер отключения","Turn off on a timer")).changed(){
                         plan.minutes=if timed {10}else{0};
@@ -327,6 +335,7 @@ impl WinOptApp {
             ui.label(format!("{when} {}.", plan.duration(ru)));
         }
         if !locked {
+            plan.original_ac1 = None;
             if matches!(plan.boost, Boost::Reviewed(_)) {
                 plan.boost = Boost::Profile;
             }
@@ -340,8 +349,8 @@ impl WinOptApp {
         design::muted(
             ui,
             tr(
-                "Для всего компьютера при питании от сети. При переходе на батарею вернём исходное значение.",
-                "Applies system-wide on AC power. Battery power restores the original value.",
+                "Для всего компьютера при питании от сети. При переходе на батарею вернём исходные настройки.",
+                "Applies system-wide on AC power. Battery power restores the original settings.",
             ),
         );
         ui.horizontal_wrapped(|ui| {

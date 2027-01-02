@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Apply a shared AC EPP target to both Windows processor classes on hybrid systems. Require independent original values for preview, consent, resume, measurement, journal and rollback. Old single-class approvals do not authorize a second class. Battery settings remain untouched.
+- [ ] Validate real writes and rollback on a consented hybrid Windows system with unequal initial EPP values. Compare frame times with Boost held constant before tuning targets per class.
+
 - [x] Verify each selected background process against the caller's primary token in Rust without CIM. Recheck exact Windows creation timestamps between GUI preview and approval, then on the held worker handles. Never serialize user SIDs. Verify denial and ownership across accounts in an isolated Windows lab before release.
 
 - [x] Optional aggregate CPU guard for adaptive background sessions on single-group Windows systems. Two samples at or above 75% to engage, four below 55% to release. Uses the existing focus heartbeat and native CPU times. An exited worker no longer resets the decisions for other jobs.

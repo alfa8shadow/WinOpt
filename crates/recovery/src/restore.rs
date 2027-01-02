@@ -52,6 +52,15 @@ fn guarded_power(
 }
 
 fn restore_value(key: &str, before: &Value, proposed: &Value) -> Result<Value, RestoreError> {
+    if key == winopt_power::epp::CLASS_KEY {
+        return super::epp::restore_classes(
+            before,
+            proposed,
+            &mut super::epp::Windows,
+            &mut super::epp::Class1,
+            &mut super::epp::Boost,
+        );
+    }
     if key == winopt_power::boost::KEY {
         return super::epp::restore_pair(
             before,
@@ -181,6 +190,9 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
     {
         return false;
     }
+    if op.setting_id == winopt_power::epp::CLASS_KEY {
+        return super::epp::class_values(&op.original_value, &op.proposed_value).is_ok();
+    }
     if op.setting_id == winopt_power::boost::KEY {
         return super::epp::pair_values(&op.original_value, &op.proposed_value).is_ok();
     }
@@ -200,7 +212,10 @@ pub(crate) fn reviewable(record: &winopt_storage::TransactionRecord) -> bool {
 pub fn is_power_operation(key: &str) -> bool {
     matches!(
         key,
-        "power.active_scheme" | winopt_power::epp::KEY | winopt_power::boost::KEY
+        "power.active_scheme"
+            | winopt_power::epp::KEY
+            | winopt_power::boost::KEY
+            | winopt_power::epp::CLASS_KEY
     )
 }
 

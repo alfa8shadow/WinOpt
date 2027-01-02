@@ -181,6 +181,13 @@ are inconclusive and also trigger a guarded rollback. If the active power plan
 changes independently during the experiment, WinOpt refuses to overwrite
 that change.
 
+## Balanced AC EPP on hybrid processors
+
+A preview such as `WinOpt.exe --diag --cpu-epp-trial 15` reads the [Windows EPP settings](https://learn.microsoft.com/windows-hardware/customize/power-settings/options-for-perf-state-engine-perfenergypreference).
+When `class1_required` is true, the shared target applies to PERFEPP and PERFEPP1.
+Approval requires both `--expected-ac <original_ac>` and `--expected-ac1 <current_ac1>`, even if one class is already at the target. For a single class omit `--expected-ac1`. Re-run the preview after any mismatch.
+Each original is verified independently on restore. Only the Balanced scheme's AC settings are in scope.
+
 ## Repeated Balanced AC EPP study
 
 Use this option or **Extended EPP study** in the desktop Balanced CPU trial
@@ -216,7 +223,10 @@ authorize the series, replace the placeholder with that original value and
 supply a persistent journal. Use the same arguments as in the preview.
 
 ```powershell
+# Single class
 .\WinOpt.exe --diag @study --expected-ac <original_ac> --database .\winopt.db --approved
+# Two classes
+.\WinOpt.exe --diag @study --expected-ac <original_ac> --expected-ac1 <current_ac1> --database .\winopt.db --approved
 ```
 
 Return to the game within 15 seconds. Each capture follows five seconds

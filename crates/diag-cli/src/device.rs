@@ -150,7 +150,13 @@ pub fn check() -> Result<Value> {
     let available = system.available_memory();
     let threads = system.cpus().len();
     let after = power();
-    let topology = winopt_cpu::topology_summary().ok().map(|t| {
+    let cpu_topology = winopt_cpu::CpuTopology::detect(threads);
+    let sets = winopt_cpu::topology_summary().ok();
+    let required = super::epp::class1_required(sets.as_ref(), cpu_topology.intel_hybrid);
+    let second = (required == Some(true) && after.balanced == Some(true))
+        .then(|| winopt_power::epp::read_class1().ok())
+        .flatten();
+    let topology = sets.map(|t| {
         json!({
             "cores":t.physical_cores, "threads":t.logical_processors,
             "smt_cores":t.smt_cores, "groups":t.groups,"classes":t.efficiency_classes
@@ -161,7 +167,8 @@ pub fn check() -> Result<Value> {
         "balanced_ac_boost":winopt_power::boost::read().ok(),
         "schema":"winopt-device-v1",
         "cpu_interval_s":elapsed,
-        "cpu_topology":winopt_cpu::CpuTopology::detect(threads),
+        "cpu_topology":cpu_topology,
+        "class1_required":required,"balanced_ac_epp1":second,
         "cpu_percent":cpu,
         "logical_processors":(threads>0).then_some(threads),
         "ram_bytes":(total>0).then_some(total),

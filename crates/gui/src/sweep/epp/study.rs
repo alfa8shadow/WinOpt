@@ -1,4 +1,4 @@
-use super::{Request, Value};
+use super::{EppOriginal, Request, Value};
 use winopt_optimizer::{ExperimentDecision, PairedStatisticalExperimentDecision as Analysis};
 
 fn summary(a: &Analysis, ru: bool) -> String {
@@ -18,14 +18,17 @@ fn summary(a: &Analysis, ru: bool) -> String {
     line
 }
 
-fn validate<'a>(request: &Request, old: u8, data: &'a Value) -> Option<(&'a str, f64)> {
+fn validate<'a>(request: &Request, old: EppOriginal, data: &'a Value) -> Option<(&'a str, f64)> {
     let id = data["study"].as_str()?;
     let budget = f64::from(request.study_budget?);
     if !id.starts_with("epp-study-")
         || data["until_exit"] != serde_json::json!(request.process)
-        || data["original_ac"] != old
+        || data["original_ac"] != old.base
+        || data["current_ac1"] != serde_json::json!(old.class1)
+        || data["proposed_ac1"] != old.proposed_class1(request.target)
+        || data["verified_final_ac1"] != serde_json::json!(old.class1)
         || data["proposed_ac"] != request.target
-        || data["verified_final_ac"] != old
+        || data["verified_final_ac"] != old.base
         || data["setting_retained"] != false
         || data["max_fps_loss_percent"].as_f64() != Some(budget)
     {
@@ -43,7 +46,12 @@ fn is_candidate(i: usize) -> bool {
     })
 }
 
-pub(super) fn stopped(request: &Request, old: u8, bytes: &[u8], ru: bool) -> Option<String> {
+pub(super) fn stopped(
+    request: &Request,
+    old: EppOriginal,
+    bytes: &[u8],
+    ru: bool,
+) -> Option<String> {
     let data: Value = serde_json::from_slice(bytes).ok()?;
     validate(request, old, &data)?;
     let count = data["completed_trials"].as_u64()?;
@@ -87,7 +95,7 @@ pub(super) fn stopped(request: &Request, old: u8, bytes: &[u8], ru: bool) -> Opt
 
 pub(super) fn result(
     request: &Request,
-    old: u8,
+    old: EppOriginal,
     bytes: &[u8],
     ru: bool,
     cancelled: bool,
@@ -110,7 +118,13 @@ pub(super) fn result(
         if row["index"] != i + 1
             || row["confirmation"] != second
             || row["candidate"] != candidate
-            || row["ac_epp"] != if candidate { request.target } else { old }
+            || row["ac_epp"] != if candidate { request.target } else { old.base }
+            || row["ac_epp1"]
+                != if candidate {
+                    old.proposed_class1(request.target)
+                } else {
+                    serde_json::json!(old.class1)
+                }
             || row.get("transaction")? != &serde_json::json!(transaction)
         {
             return None;
@@ -155,6 +169,10 @@ pub(super) fn result(
 mod tests {
     use super::*;
     use serde_json::json;
+    const ORIGINAL: EppOriginal = EppOriginal {
+        base: 50,
+        class1: None,
+    };
     use winopt_optimizer::{
         PairedCaptureOrder, PairedRepetitionResult, RepetitionResult, evaluate_with_fps_budget,
     };
@@ -176,7 +194,7 @@ mod tests {
         "max_fps_loss_percent":2.0,"original_ac":50,"proposed_ac":25,"verified_final_ac":50,
         "setting_retained":false,"journal_clear":true,"completed_trials":1,"accepted_captures":8,
         "cancelled":true,"reason":"interrupted"});
-        let read = |data: &Value| stopped(&r, 50, &serde_json::to_vec(data).unwrap(), true);
+        let read = |data: &Value| stopped(&r, ORIGINAL, &serde_json::to_vec(data).unwrap(), true);
         let text = read(&data).unwrap();
         assert!(
             text.contains("отменено") && text.contains("EPP 50") && !text.contains("interrupted")
@@ -210,10 +228,10 @@ mod tests {
     #[test]
     fn preview_binds_scope_and_cost() {
         let mut r = request();
-        let data = json!({"preview":true,"study":true,"until_exit":r.process,"max_fps_loss_percent":2.0,"max_captures":30,"max_temporary_changes":8,"seconds_per_capture":30,"settle_seconds":5,"keep_setting":false,"balanced_active":true,"ac_power":true,"original_ac":50,"proposed_ac":25});
+        let data = json!({"preview":true,"study":true,"until_exit":r.process,"max_fps_loss_percent":2.0,"max_captures":30,"max_temporary_changes":8,"seconds_per_capture":30,"settle_seconds":5,"keep_setting":false,"balanced_active":true,"ac_power":true,"original_ac":50,"proposed_ac":25,"class1_required":false});
         let check =
             |r: &Request, v: &Value| super::super::preview(r, &serde_json::to_vec(v).unwrap());
-        assert_eq!(check(&r, &data), Some(50));
+        assert_eq!(check(&r, &data), Some(ORIGINAL));
         for key in [
             "max_fps_loss_percent",
             "max_captures",
@@ -268,8 +286,9 @@ mod tests {
             json!({"index":i,"confirmation":i>15,"candidate":b,"ac_epp":if b{25}else{50},"transaction":b.then(||format!("epp-study-test-{i:02}"))})
         }).collect();
         let data = json!({"study":"epp-study-test","until_exit":r.process,"original_ac":50,"proposed_ac":25,"max_fps_loss_percent":2.0,"verified_final_ac":50,"setting_retained":false,"confirmed_gain":true,"first":analysis,"confirmation":analysis,"captures":records});
-        let read =
-            |v: &Value, cancel| result(&r, 50, &serde_json::to_vec(v).unwrap(), false, cancel);
+        let read = |v: &Value, cancel| {
+            result(&r, ORIGINAL, &serde_json::to_vec(v).unwrap(), false, cancel)
+        };
         assert!(read(&data, false).unwrap().contains("repeated"));
         assert!(!read(&data, true).unwrap().contains("repeated"));
         for key in [
@@ -285,6 +304,30 @@ mod tests {
             bad[key] = Value::Null;
             assert!(read(&bad, false).is_none());
         }
+        let mut hybrid = data.clone();
+        let both = EppOriginal {
+            base: 50,
+            class1: Some(33),
+        };
+        let check = |v: &Value| result(&r, both, &serde_json::to_vec(v).unwrap(), false, false);
+        hybrid["current_ac1"] = 33.into();
+        hybrid["proposed_ac1"] = r.target.into();
+        hybrid["verified_final_ac1"] = 33.into();
+        assert!(check(&hybrid).is_none());
+        for capture in hybrid["captures"].as_array_mut().unwrap() {
+            capture["ac_epp1"] = if capture["candidate"] == true {
+                r.target
+            } else {
+                33
+            }
+            .into();
+        }
+        assert!(check(&hybrid).is_some());
+        hybrid["verified_final_ac1"] = 50.into();
+        assert!(check(&hybrid).is_none());
+        hybrid["verified_final_ac1"] = 33.into();
+        hybrid["captures"][8]["ac_epp1"] = 33.into();
+        assert!(check(&hybrid).is_none());
         let mut bad = data;
         bad["captures"][8]["transaction"] = Value::Null;
         assert!(read(&bad, false).is_none());

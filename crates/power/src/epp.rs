@@ -3,12 +3,14 @@ use super::{BALANCED_GUID, PowerError, active_guid, run_powercfg, set_active};
 
 const PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 const EPP: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863";
+const EPP1: &str = "36687f9e-e3a5-4dbf-b1dc-15eb381c6864";
+pub const CLASS_KEY: &str = "power.balanced.processor.epp_classes.ac";
 pub const KEY: &str = "power.balanced.processor.epp.ac";
 
-fn parse(text: &str) -> Result<u8, PowerError> {
+fn parse_setting(text: &str, setting: &str) -> Result<u8, PowerError> {
     let invalid = || PowerError::Parse("unsupported Balanced PERFEPP output".into());
     let ids: Vec<_> = text.lines().filter_map(super::parse_guid_line).collect();
-    if ids != [BALANCED_GUID, PROCESSOR, EPP] {
+    if ids != [BALANCED_GUID, PROCESSOR, setting] {
         return Err(invalid());
     }
     // Check the whole numeric layout before interpreting the AC/DC pair.
@@ -24,10 +26,29 @@ fn parse(text: &str) -> Result<u8, PowerError> {
 }
 
 pub fn read() -> Result<u8, PowerError> {
-    parse(&run_powercfg(&["/qh", BALANCED_GUID, PROCESSOR, EPP])?)
+    read_setting(EPP)
+}
+
+pub fn read_class1() -> Result<u8, PowerError> {
+    read_setting(EPP1)
+}
+
+fn read_setting(setting: &str) -> Result<u8, PowerError> {
+    parse_setting(
+        &run_powercfg(&["/qh", BALANCED_GUID, PROCESSOR, setting])?,
+        setting,
+    )
 }
 
 pub fn write(value: u8) -> Result<(), PowerError> {
+    write_setting(EPP, value)
+}
+
+pub fn write_class1(value: u8) -> Result<(), PowerError> {
+    write_setting(EPP1, value)
+}
+
+fn write_setting(setting: &str, value: u8) -> Result<(), PowerError> {
     if value > 100 {
         return Err(PowerError::Parse("EPP outside 0..100".into()));
     }
@@ -35,7 +56,7 @@ pub fn write(value: u8) -> Result<(), PowerError> {
         "/setacvalueindex",
         BALANCED_GUID,
         PROCESSOR,
-        EPP,
+        setting,
         &value.to_string(),
     ])?;
     // A user may have switched plans during a trial. Never switch them back.
@@ -50,7 +71,13 @@ fn distinguishes_ac_from_battery_and_fails_closed_on_unknown_format() {
     let text = format!(
         "Plan {BALANCED_GUID}\nGroup {PROCESSOR}\nSetting {EPP}\nmin 0x00000000\nmax 0x00000064\nstep 0x00000001\nсеть 0x00000021\nбатарея 0x00000032"
     );
+    let parse = |s: &str| parse_setting(s, EPP);
     assert_eq!(parse(&text).unwrap(), 33);
+    let second = text.replace(EPP, EPP1).replace("0x00000021", "0x0000000f");
+    assert_eq!(parse_setting(&second, EPP1).unwrap(), 15);
+    assert!(parse(&second).is_err());
+    assert!(parse_setting(&text, EPP1).is_err());
+    assert!(write_class1(101).is_err());
     assert!(parse(&text.replace(EPP, PROCESSOR)).is_err());
     assert!(parse(&text.replace("0x00000021", "0x00000065")).is_err());
     assert!(parse(&format!("{text}\nextra 0x00")).is_err());
