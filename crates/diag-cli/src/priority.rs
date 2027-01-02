@@ -156,7 +156,7 @@ impl Trial {
 // Bind the owner's primary token and creation time to the same process handle.
 // No SID is serialized, logged or sent to the worker.
 #[cfg(windows)]
-fn verified_creation(pid: u32, require_owner: bool) -> Result<u64> {
+pub(super) fn verified_creation(pid: u32, require_owner: bool) -> Result<u64> {
     use winsafe::{EqualSid, HPROCESS, TokenInfo, co};
     let process = HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
         .context("Cannot verify process handle")?;
@@ -185,11 +185,11 @@ fn verified_creation(pid: u32, require_owner: bool) -> Result<u64> {
 }
 
 #[cfg(not(windows))]
-fn verified_creation(_: u32, _: bool) -> Result<u64> {
+pub(super) fn verified_creation(_: u32, _: bool) -> Result<u64> {
     bail!("Windows required")
 }
 
-fn worker() -> Result<Command> {
+pub(super) fn worker() -> Result<Command> {
     let shell = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     if !shell.is_absolute() || !shell.is_file() {
@@ -310,7 +310,7 @@ pub fn run(args: &[String]) -> Result<()> {
 
 // The helper requests one fresh reading at a time. Never queue stale
 // foreground decisions or forward heartbeats into the GUI's output buffer.
-fn supervise(
+pub(super) fn supervise(
     child: &mut std::process::Child,
     pid: u32,
     jobs: Option<usize>,

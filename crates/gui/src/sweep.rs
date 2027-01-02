@@ -2,6 +2,7 @@ use super::*;
 mod background;
 mod contrast;
 pub(super) mod epp;
+mod sets;
 use std::process::{ChildStdin, Command, Output, Stdio};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub(super) struct Sweep {
     mode: Run,
     gpu_limits: bool,
     background: background::Picker,
+    sets: sets::Sets,
     epp: epp::Panel,
     guided: epp::Guided,
     report: Option<serde_json::Value>,
@@ -35,6 +37,7 @@ impl Default for Sweep {
             mode: Run::Compare,
             gpu_limits: false,
             background: Default::default(),
+            sets: Default::default(),
             epp: Default::default(),
             guided: Default::default(),
             report: None,
@@ -63,6 +66,12 @@ impl WinOptApp {
         };
         let ru = self.localizer.language() == Language::Russian;
         let result = worker.join();
+        if self.sweep.sets.running() {
+            self.sweep
+                .sets
+                .finish(result.ok().and_then(Result::ok), cancelled, ru);
+            return;
+        }
         if self.sweep.guided.running() {
             self.sweep
                 .guided

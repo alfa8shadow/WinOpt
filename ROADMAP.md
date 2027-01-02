@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Add an opt-in CPU Sets session to Games. Offer automatic scheduling, performance cores, P/E separation for selected background jobs and manual physical cores. Verify process ownership, creation time, original sets and target IDs before applying. Restore defaults on focus loss, game exit and control pipe closure.
+- [ ] Compare CPU Sets against Windows defaults on real hybrid hardware, including frame tails, focus transitions, protected games and background completion time.
+
 - [x] Split Balanced AC EPP on hybrid systems across activation, preview and guided captures. Set class 0 to 100 and cap class 1 without raising its EPP, except for Work which retains a common target. Require independent original values for preview, consent, resume, measurement, journal and rollback. Old single-class approvals do not authorize a second class. Battery settings remain untouched.
 - [ ] Validate real writes and rollback on a consented hybrid Windows system with unequal initial EPP values. Compare frame times with Boost held constant against the previous shared target.
 

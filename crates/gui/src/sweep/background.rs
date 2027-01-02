@@ -575,6 +575,7 @@ impl Sweep {
         self.status.clear();
     }
     pub(crate) fn reset_background(&mut self) {
+        self.sets.clear_selection();
         if !self.background.running() {
             self.background = Picker {
                 adaptive: self.background.adaptive,

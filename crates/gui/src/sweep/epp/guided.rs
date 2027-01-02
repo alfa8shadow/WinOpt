@@ -6,6 +6,7 @@ use crate::{Language, Section, WinOptApp, pilot, recorder};
 pub(in crate::sweep) struct Guided {
     pub(in crate::sweep) open: bool,
     background: bool,
+    sets: bool,
     extended: bool,
     all_apps: bool,
     panel: Panel,
@@ -45,6 +46,33 @@ impl WinOptApp {
         self.refresh_benchmark_processes();
     }
 
+    pub(crate) fn open_cpu_sets(&mut self) {
+        self.sweep.guided = Guided {
+            open: true,
+            sets: true,
+            ..Default::default()
+        };
+        self.sweep.sets = Default::default();
+        self.benchmark_selected_process = None;
+        self.process_filter.clear();
+        self.work(
+            || {
+                (
+                    winopt_diag::cpu_sets::physical_cores(),
+                    crate::work::processes(),
+                )
+            },
+            |app, (cores, rows)| match (cores, rows) {
+                (Ok(list), Ok(processes)) => {
+                    app.sweep.sets.cores = list;
+                    app.benchmark_processes = processes;
+                }
+                (Err(_), _) => {}
+                (_, Err(e)) => app.task_error = Some(e),
+            },
+        );
+    }
+
     pub(crate) fn open_background_check(&mut self) {
         self.open_profile_check();
         self.sweep.guided.background = true;
@@ -65,7 +93,23 @@ impl WinOptApp {
         let ru = self.localizer.language() == Language::Russian;
         let tr = |r, e| if ru { r } else { e };
         let background = self.sweep.guided.background;
-        if background {
+        let sets = self.sweep.guided.sets;
+        if sets {
+            ui.heading(tr("Ядра процессора для игры", "Game CPU Sets"));
+            if self.sweep.sets.running() {
+                ui.label(self.sweep.sets.progress(ru));
+                if ui
+                    .add_enabled(
+                        self.sweep.pipe.is_some(),
+                        egui::Button::new(tr("Остановить и восстановить", "Stop and restore")),
+                    )
+                    .clicked()
+                {
+                    self.sweep.pipe.take();
+                }
+                return true;
+            }
+        } else if background {
             ui.heading(tr(
                 "Фоновые задачи во время игры",
                 "Background tasks while playing",
@@ -115,7 +159,23 @@ impl WinOptApp {
             self.sweep.guided = Default::default();
             return true;
         }
-        if background {
+        if sets {
+            ui.label(tr("Выберите игру. CPU Sets подсказывают Windows, на каких ядрах выполнять её потоки. Игра может задавать собственные правила. Ограничение числа ядер иногда снижает FPS.","Choose a game. CPU Sets guide Windows thread scheduling. Games can override these defaults. Using fewer cores can reduce FPS."));
+            let selected = self.sweep.sets_mode(ui, ru);
+            if self.pending.is_none() && self.sweep.sets.cores.is_empty() {
+                ui.label(tr(
+                    "Карта ядер недоступна. Настройки не изменены.",
+                    "CPU Set map unavailable. Settings unchanged.",
+                ));
+                if ui.button(tr("Повторить проверку", "Retry")).clicked() {
+                    self.open_cpu_sets();
+                }
+                return true;
+            }
+            if !selected {
+                return true;
+            }
+        } else if background {
             ui.label(tr("Выберите игру, затем отметьте до четырёх фоновых задач, которые могут работать медленнее. Пока окно игры активно, Windows будет реже отдавать процессор этим задачам при конкуренции за ресурсы. Схема питания и приоритет самой игры сохранятся.", "Choose the game, then up to four jobs that can run slower. When the game has focus and tasks compete for CPU time, Windows gives those jobs lower priority. Game priority and power settings stay unchanged."));
             if !self.sweep.status.is_empty() {
                 ui.strong(&self.sweep.status);
@@ -209,6 +269,10 @@ impl WinOptApp {
         }
         ui.strong(format!("{} · PID {}", row.name, row.pid));
         ui.separator();
+        if sets {
+            self.sweep.sets_form(ui, ru, row, &self.benchmark_processes);
+            return true;
+        }
         if background {
             self.sweep.background_job_picker(
                 ui,

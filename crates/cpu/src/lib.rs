@@ -1,6 +1,6 @@
 mod topology;
 
-pub use topology::{TopologySummary, topology_summary};
+pub use topology::{Core, TopologySummary, physical_cores, topology_summary};
 
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};

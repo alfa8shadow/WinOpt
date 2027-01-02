@@ -1,3 +1,4 @@
+pub mod cpu_sets;
 pub mod device;
 mod epp;
 mod experiment;
@@ -52,6 +53,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 | "--capture-presentmon"
                 | "--quick-check"
                 | "--game-load"
+                | "--cpu-sets"
                 | "--background-trial"
                 | "--cpu-epp-trial"
         )
@@ -71,6 +73,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             Some(
                 "--automatic-run"
                     | "--experiment-run"
+                    | "--cpu-sets"
                     | "--background-trial"
                     | "--cpu-epp-trial"
                     | "--power-set"
@@ -95,6 +98,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         Some("--cpu-epp-trial") => epp::run(&args[1..]),
+        Some("--cpu-sets") => cpu_sets::run(&args[1..]),
         Some("--background-trial") => priority::run(&args[1..]),
         Some("--game-load") => game_load::run(&args[1..]),
         Some("--quick-check") => quick::run(&args[1..]),
