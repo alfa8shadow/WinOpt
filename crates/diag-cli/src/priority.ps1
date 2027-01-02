@@ -22,19 +22,32 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
     $original = 'Normal'
     $proposed = 'BelowNormal'
     $ids = @()
+    $eco = @{}
+    $masks = @()
     foreach ($item in $jobs) {
         if ($item.Id -eq $GameProcess.Id -or $ids -contains $item.Id -or $item.HasExited -or
             (Read-TrialPriority $item) -ne $original) { throw 'Expected distinct, running Normal priority jobs' }
         $ids += $item.Id
+        if ($env:WINOPT_ECO -eq 'yes') {
+            $policy = Read-EcoPolicy $item
+            $masks += ('{0}:{1}' -f $policy.ControlMask,$policy.StateMask)
+            $speed = Get-SpeedPolicy $policy
+            $eco[$item.Id] = [pscustomobject]@{Original=$speed;Expected=$speed;Conflict=$false;Activations=0}
+        }
     }
     if ($GameProcess.HasExited -or ($Seconds -ne 0 -and $jobs.Count -ne 1)) { throw 'Invalid session' }
-    [Console]::WriteLine((@{event='preview'; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
+    $snapshot = $masks -join ','
+    if ($eco.Count -and ($Seconds -ne 0 -or $env:WINOPT_ADAPTIVE -ne 'yes' -or
+        ($Approved -and $env:WINOPT_EXPECT_ECO -cne $snapshot))) {
+        throw 'Power policy changed. Preview again.'
+    }
+    [Console]::WriteLine((@{event='preview';eco_masks=$snapshot; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
         job_pids=$ids; job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
         created=$env:WINOPT_CREATED; pressure=($env:WINOPT_PRESSURE -eq 'yes');
         adaptive=($env:WINOPT_ADAPTIVE -eq 'yes'); approved=$Approved} | ConvertTo-Json -Compress))
     if (-not $Approved) { return }
     if ($Seconds -eq 0) {
-        Invoke-FocusSession $GameProcess $jobs $StopSignal
+        Invoke-FocusSession $GameProcess $jobs $StopSignal $eco
         return
     }
     if ($StopSignal.IsCompleted -or $GameProcess.HasExited -or $JobProcess.HasExited -or
@@ -78,7 +91,7 @@ function Read-FocusSignal($Pipe, $Request) {
     if (-not $read.Wait(3000) -or $read.Result -ne 1) { return -1 }
     return [int]$byte[0]
 }
-function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
+function Invoke-FocusSession($GameProcess, $Jobs, $Pipe, $Eco) {
     $expected = @{}
     foreach ($item in $Jobs) { $expected[$item.Id] = 'Normal' }
     $changes = 0
@@ -115,6 +128,9 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
                     $expected.Remove($item.Id)
                     throw ('Priority changed outside WinOpt: PID ' + $item.Id)
                 }
+                if ($Eco.Count) {
+                    Set-EcoState $item $Eco[$item.Id] ($target -eq 'BelowNormal')
+                }
                 if ($target -ne $expected[$item.Id]) {
                     $item.PriorityClass = $target
                     $expected[$item.Id] = $target
@@ -129,9 +145,17 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
     } finally {
         # Isolate rollback failures: one conflicting task must never strand another.
         $failed = @()
+        $ecoChanges = 0
         $restored = @()
         $exited = @()
         foreach ($item in $Jobs) {
+            # Never let a QoS failure suppress the independent priority rollback.
+            if ($Eco.Count) {
+                try {
+                    $ecoChanges += $Eco[$item.Id].Activations
+                    if (-not $item.HasExited) { Restore-EcoState $item $Eco[$item.Id] }
+                } catch { $failed += $item.Id }
+            }
             try {
                 if ($item.HasExited) { $exited += $item.Id; continue }
                 $current = Read-TrialPriority $item
@@ -145,9 +169,9 @@ function Invoke-FocusSession($GameProcess, $Jobs, $Pipe) {
                 $failed += $item.Id
             }
         }
-        if ($failed.Count -gt 0) { throw ('Check priority for PID: ' + ($failed -join ', ')) }
+        if ($failed.Count -gt 0) { throw ('Check priority or EcoQoS for PID: ' + ($failed -join ', ')) }
         $outcome = if ($restored.Count -eq 0) { 'job_exited' } else { 'restored_verified' }
-        [Console]::WriteLine((@{event=$outcome; reason=$reason; activations=$changes;
+        [Console]::WriteLine((@{event=$outcome; reason=$reason; activations=$changes;eco_activations=$ecoChanges;
             restored=$restored; exited=$exited} | ConvertTo-Json -Compress))
     }
 }

@@ -11,6 +11,7 @@ struct Selection {
     job_start: u64,
     adaptive: bool,
     pressure: bool,
+    eco: bool,
     extra: [(u32, u64); MAX_FOCUS_JOBS - 1],
     seconds: u32,
 }
@@ -23,6 +24,7 @@ impl Selection {
             job_start: job.started,
             adaptive: false,
             pressure: false,
+            eco: false,
             extra: Default::default(),
             seconds,
         }
@@ -62,6 +64,13 @@ impl Selection {
                 }))
             && r["adaptive"].as_bool().unwrap_or(false) == self.adaptive
             && r["pressure"].as_bool().unwrap_or(false) == self.pressure
+            && (if self.eco {
+                r["eco_masks"]
+                    .as_str()
+                    .is_some_and(|m| winopt_diag::valid_eco_masks(m, self.ids().count()))
+            } else {
+                r["eco_masks"].is_null() || r["eco_masks"] == ""
+            })
             && r["seconds"] == self.seconds
             && r["approved"] == approved
             && r["original"] == "Normal"
@@ -81,10 +90,11 @@ pub(super) struct Picker {
     focused: bool,
     adaptive: bool,
     pressure: bool,
+    eco: bool,
     recorder: String,
     expand: bool,
     seconds: u32,
-    reviewed: Option<(Selection, String)>,
+    reviewed: Option<(Selection, String, Option<String>)>,
     pending: Option<(Selection, bool)>,
 }
 impl Default for Picker {
@@ -96,6 +106,7 @@ impl Default for Picker {
             focused: false,
             adaptive: false,
             pressure: false,
+            eco: false,
             recorder: String::new(),
             expand: false,
             seconds: 60,
@@ -251,6 +262,18 @@ impl Picker {
         };
         self.reviewed = None;
         let failure = match (ru, apply) {
+            (true, true) if selected.eco => {
+                "Возврат настроек не подтверждён. Проверьте приоритет и EcoQoS. Если нужно, перезапустите выбранные фоновые программы."
+            }
+            (false, true) if selected.eco => {
+                "Restore unverified. Check priority and EcoQoS. Restart the selected background apps if necessary."
+            }
+            (true, false) if selected.eco => {
+                "Проверка EcoQoS не пройдена. Обновите список или отключите EcoQoS."
+            }
+            (false, false) if selected.eco => {
+                "EcoQoS check failed. Refresh the list or disable EcoQoS."
+            }
             (true, true) => {
                 "Результат не подтверждён. Проверьте приоритет задачи в диспетчере задач."
             }
@@ -287,7 +310,7 @@ impl Picker {
                 if created.split(',').count()!=1+selected.ids().count() || !created.split(',').all(|v| v.parse::<u64>().is_ok_and(|n| n>0)) {
                     return failure.into();
                 }
-                self.reviewed = Some((selected,created.to_owned()));
+                self.reviewed = Some((selected,created.to_owned(),preview["eco_masks"].as_str().filter(|s|!s.is_empty()).map(str::to_owned)));
                 if ru {
                     "Проверка пройдена. Приоритет пока не изменён."
                 } else {
@@ -304,6 +327,10 @@ impl Picker {
                     let Some(count) = end["activations"].as_u64() else { return failure.into() };
                     let exited = end["exited"].as_array().map_or(0,Vec::len);
                     let verified = selected.ids().count() - exited;
+                    if selected.eco {
+                        let Some(eco)=end["eco_activations"].as_u64() else {return failure.into()};
+                        return if ru {format!("Сеанс завершён. Приоритет и EcoQoS проверены у {verified} задач. Завершились: {exited}. Снижений приоритета: {count}. Включений EcoQoS: {eco}.")} else {format!("Session ended. Priority and EcoQoS verified for {verified} jobs. Exited: {exited}. Priority reductions: {count}. EcoQoS activations: {eco}.")};
+                    }
                     return if ru { format!("Сеанс завершён. Обычный приоритет проверен у {verified} задач. Завершились: {exited}. Снижений приоритета: {count}.") }
                         else {format!("Session ended. Normal priority verified for {verified} jobs. Exited: {exited}. Priority reductions: {count}.")};
                 }
@@ -580,6 +607,7 @@ impl Sweep {
             self.background = Picker {
                 adaptive: self.background.adaptive,
                 pressure: self.background.pressure,
+                eco: self.background.eco,
                 ..Picker::default()
             };
         }
@@ -593,19 +621,26 @@ impl Sweep {
     pub(super) fn cpu_policy(&mut self, ui: &mut egui::Ui, ru: bool) {
         let tr = |r, e| if ru { r } else { e };
         let picker = &mut self.background;
-        let old = (picker.adaptive, picker.pressure);
+        let old = (picker.adaptive, picker.pressure, picker.eco);
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut picker.adaptive,tr("Учитывать нагрузку игры и задач", "Check game and job CPU usage"));
             ui.label("?").on_hover_text(tr("Два замера подряд игра и задача должны использовать хотя бы половину потока каждая. Четыре замера ниже 20% у любой из них возвращают обычный приоритет. Интервал около 0,5 с.","Game and job must each use at least half a thread for two samples. Four samples below 20% for either restore normal priority. Samples are about 0.5 s apart."));
         });
+        if !picker.adaptive {
+            picker.eco = false;
+        }
         if picker.adaptive {
+            ui.horizontal_wrapped(|ui|{
+                ui.checkbox(&mut picker.eco,tr("Экономить энергию фоновых задач · EcoQoS","Save background task energy · EcoQoS"));
+                ui.label("?").on_hover_text(tr("Windows 11 может выбрать более экономичные ядра и частоты. Архивация или кодирование могут замедлиться. При снижении нагрузки или переключении окна вернётся прежний режим.","Windows 11 can favor efficient cores and frequencies. Archiving or encoding may slow down. Lower load or switching windows restores the previous policy."));
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut picker.pressure,tr("Только при общей загрузке CPU от 75%","Only at 75% total CPU usage or higher"));
                 ui.label("?").on_hover_text(tr("Загрузка должна держаться от 75% два замера. После четырёх замеров ниже 55% вернётся обычный приоритет. Нужна одна группа процессоров Windows.","Requires two samples at 75% or higher. Four samples below 55% restore normal priority. Requires one Windows processor group."));
             });
             ui.small(tr("Экспериментальный режим. При ограничении одним ядром общая загрузка может оставаться низкой.","Experimental. Total usage may stay low when one core limits performance."));
         }
-        if old != (picker.adaptive, picker.pressure) {
+        if old != (picker.adaptive, picker.pressure, picker.eco) {
             picker.reviewed = None;
             self.status.clear();
         }
@@ -799,6 +834,7 @@ impl Sweep {
         );
         selection.adaptive = self.background.focused && self.background.adaptive;
         selection.pressure = selection.adaptive && self.background.pressure;
+        selection.eco = selection.adaptive && self.background.eco;
         for (slot, row) in selection.extra.iter_mut().zip(&jobs[1..]) {
             *slot = (row.pid, row.started);
         }
@@ -806,10 +842,12 @@ impl Sweep {
             .background
             .reviewed
             .as_ref()
-            .is_some_and(|(reviewed, _)| *reviewed == selection);
+            .is_some_and(|(reviewed, _, _)| *reviewed == selection);
         let button = match (ru, apply) {
             (true, false) => "Проверить без изменений",
             (false, false) => "Preview without changes",
+            (true, true) if selection.eco => "Разрешить снижение приоритета и EcoQoS",
+            (false, true) if selection.eco => "Allow lower priority and EcoQoS",
             (true, true) if self.background.focused => "Снижать приоритет во время игры",
             (false, true) if self.background.focused => "Lower priority while playing",
             (true, true) if self.background.measured => "Измерить с временным снижением приоритета",
@@ -818,6 +856,9 @@ impl Sweep {
             (false, true) => "Temporarily lower priority",
         };
         if apply && self.background.focused {
+            if selection.eco {
+                ui.label(if ru {"При конкуренции за процессор WinOpt также запросит EcoQoS для выбранных задач. Задачи могут выполняться дольше."} else {"When tasks compete for CPU, WinOpt also requests EcoQoS for the selected jobs. They may take longer."});
+            }
             for row in &jobs {
                 ui.strong(format!(
                     "{} · PID {} · Normal → BelowNormal",
@@ -856,6 +897,9 @@ impl Sweep {
                     cmd.arg("--while-focused");
                     if selection.adaptive {
                         cmd.arg("--adaptive-cpu");
+                        if selection.eco {
+                            cmd.arg("--eco-qos");
+                        }
                         if selection.pressure {
                             cmd.arg("--cpu-pressure");
                         }
@@ -873,10 +917,13 @@ impl Sweep {
                     cmd.arg("--measure-presentmon")
                         .arg(&self.background.recorder);
                 }
-                if let Some((reviewed, created)) = review
+                if let Some((reviewed, created, masks)) = review
                     && reviewed == selection
                 {
                     cmd.arg("--expect-created").arg(created).arg("--approved");
+                    if let Some(value) = masks {
+                        cmd.arg("--expect-eco").arg(value);
+                    }
                 }
                 self.start(cmd)
             })();
@@ -940,10 +987,11 @@ mod tests {
             seconds: 60,
             adaptive: false,
             pressure: false,
+            eco: false,
         };
         let mut picker = Picker {
             measured: true,
-            reviewed: Some((selection, "1,2".into())),
+            reviewed: Some((selection, "1,2".into(), None)),
             ..Default::default()
         };
         picker.set_recorder("changed.exe");
@@ -980,6 +1028,7 @@ mod tests {
             seconds: 60,
             adaptive: false,
             pressure: false,
+            eco: false,
         };
         let event = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
         assert!(s.matches_preview(&event, false));
@@ -999,6 +1048,15 @@ mod tests {
         assert!(!adaptive.matches_preview(&focus_event, false));
         focus_event["adaptive"] = true.into();
         assert!(adaptive.matches_preview(&focus_event, false));
+        let eco = Selection {
+            eco: true,
+            ..adaptive
+        };
+        assert!(!eco.matches_preview(&focus_event, false));
+        focus_event["eco_masks"] = "0:0".into();
+        assert!(eco.matches_preview(&focus_event, false));
+        assert!(!adaptive.matches_preview(&focus_event, false));
+        focus_event["eco_masks"] = Value::Null;
         let pressure = Selection {
             pressure: true,
             ..adaptive
@@ -1042,6 +1100,7 @@ mod tests {
             seconds: 60,
             adaptive: false,
             pressure: false,
+            eco: false,
         };
         let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal","created":"123,456"});
         let output = |v: String| {
@@ -1056,7 +1115,7 @@ mod tests {
             ..Default::default()
         };
         picker.finish(output(preview.to_string()), false, true);
-        assert_eq!(picker.reviewed, Some((s, "123,456".into())));
+        assert_eq!(picker.reviewed, Some((s, "123,456".into(), None)));
         for invalid in ["123", "123,0", "123,456,789", "abc,def"] {
             picker.pending = Some((s, false));
             let mut bad = preview.clone();
@@ -1105,7 +1164,7 @@ mod tests {
             approved: true,
             ..Sweep::default()
         };
-        sweep.background.reviewed = Some((Selection::new(&row, &row, 60), "1,2".into()));
+        sweep.background.reviewed = Some((Selection::new(&row, &row, 60), "1,2".into(), None));
         sweep.choose_measured_job(3);
         assert_eq!(sweep.background.index, Some(3));
         assert!(

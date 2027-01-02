@@ -10,7 +10,17 @@ use std::{
 };
 
 use winopt_optimizer::{BACKGROUND_JOBS, MAX_FOCUS_JOBS, supports_background_trial};
+const ECO: &str = include_str!("priority/eco.ps1");
 const SCRIPT: &str = include_str!("priority.ps1");
+
+pub fn valid_eco_masks(s: &str, jobs: usize) -> bool {
+    (1..=MAX_FOCUS_JOBS).contains(&jobs)
+        && s.split(',').count() == jobs
+        && s.split(',').all(|pair| {
+            pair.split_once(':')
+                .is_some_and(|(a, b)| [a, b].iter().all(|n| matches!(*n, "0" | "1" | "4" | "5")))
+        })
+}
 
 struct Trial {
     game: u32,
@@ -21,6 +31,8 @@ struct Trial {
     approved: bool,
     adaptive: bool,
     pressure: bool,
+    eco: bool,
+    eco_masks: Option<String>,
     expected: Option<(u64, u64)>,
     creation: Option<String>,
     presentmon: Option<PathBuf>,
@@ -49,6 +61,8 @@ impl Trial {
         let mut focused = false;
         let mut adaptive = false;
         let mut pressure = false;
+        let mut eco = false;
+        let mut eco_masks = None;
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
@@ -87,6 +101,10 @@ impl Trial {
                 }
                 "--while-focused" if !focused => focused = true,
                 "--adaptive-cpu" if !adaptive => adaptive = true,
+                "--eco-qos" if !eco => eco = true,
+                "--expect-eco" if eco_masks.is_none() => {
+                    eco_masks = Some(it.next().context("missing power masks")?.clone())
+                }
                 "--cpu-pressure" if !pressure => pressure = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
@@ -113,6 +131,16 @@ impl Trial {
                 }
                 _ => bail!("unknown or duplicate option {flag}"),
             }
+        }
+        if eco && (!adaptive || (approved && creation.is_none())) {
+            bail!("EcoQoS requires adaptive mode and reviewed process identities for approval");
+        }
+        if (eco && approved) != eco_masks.is_some()
+            || eco_masks
+                .as_ref()
+                .is_some_and(|s| !valid_eco_masks(s, 1 + extra.len()))
+        {
+            bail!("provide --expect-eco with the reviewed masks only when approving EcoQoS");
         }
         if pressure && !adaptive {
             bail!("--cpu-pressure requires --adaptive-cpu");
@@ -147,6 +175,8 @@ impl Trial {
             approved,
             adaptive,
             pressure,
+            eco,
+            eco_masks,
             expected,
             creation,
         })
@@ -201,6 +231,9 @@ pub(super) fn worker() -> Result<Command> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
+    command
+        .env_remove("WINOPT_ECO")
+        .env_remove("WINOPT_EXPECT_ECO");
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     Ok(command)
 }
@@ -251,8 +284,17 @@ pub fn run(args: &[String]) -> Result<()> {
     if cancelled() {
         bail!("trial cancelled");
     }
+    if trial.eco {
+        command
+            .arg(format!("{ECO}\n{SCRIPT}"))
+            .env("WINOPT_ECO", "yes");
+        if let Some(value) = &trial.eco_masks {
+            command.env("WINOPT_EXPECT_ECO", value);
+        }
+    } else {
+        command.arg(SCRIPT);
+    }
     command
-        .arg(SCRIPT)
         .env("WINOPT_ADAPTIVE", if trial.adaptive { "yes" } else { "no" })
         .env("WINOPT_PRESSURE", if trial.pressure { "yes" } else { "no" })
         .env("WINOPT_GAME_CREATED", game_created.to_string())
@@ -541,6 +583,75 @@ mod tests {
         let end = events.last().unwrap();
         assert_eq!(end["restored"], serde_json::json!([13]));
         assert_eq!(end["exited"], serde_json::json!([12]));
+    }
+
+    #[test]
+    fn eco_requires_adaptive_session_and_reviewed_masks() {
+        let session =
+            "101 102 7z.exe --while-focused --expect-starts 1 2 --cancel-on-eof --eco-qos";
+        assert!(parse(session).is_err());
+        let preview = format!("{session} --adaptive-cpu");
+        assert!(parse(&preview).unwrap().eco);
+        assert!(parse(&format!("{preview} --approved --expect-eco 0:0")).is_err());
+        let apply = format!("{preview} --approved --expect-created 123,456");
+        assert!(parse(&apply).is_err());
+        assert!(parse(&format!("{apply} --expect-eco 5:4")).is_ok());
+        assert!(valid_eco_masks("0:0,5:4", 2));
+        for masks in ["0:0,5:4", "0:2", "7:1", "5:04", "1:1:0"] {
+            assert!(parse(&format!("{apply} --expect-eco {masks}")).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eco_worker_roundtrip_and_external_changes() {
+        let (functions, _) = SCRIPT.split_once("$game = Get-TrialProcess").unwrap();
+        let fixture = r#"
+        $game = [pscustomobject]@{Id=1;HasExited=$false;TotalProcessorTime=[TimeSpan]::Zero}
+        $game | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $job = [Diagnostics.Process]::GetCurrentProcess()
+        $job.PriorityClass = 'Normal'
+        $original = Read-EcoPolicy $job
+        $speed = Get-SpeedPolicy $original
+        $env:WINOPT_EXPECT_ECO = ('{0}:{1}' -f $original.ControlMask,$original.StateMask)
+        $states = [Collections.Generic.List[string]]::new()
+        function Start-Sleep {param($Milliseconds) $states.Add((Get-SpeedPolicy (Read-EcoPolicy $job)).ToString())}
+        Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1,0,1))) 0 $true
+        if (($states -join ',') -ne "3,$speed,3" -or (Get-SpeedPolicy (Read-EcoPolicy $job)) -ne $speed -or
+            (Read-TrialPriority $job) -ne 'Normal') {throw 'incorrect transition'}
+
+        function Read-EcoPolicy($App) {return [pscustomobject]@{ControlMask=$App.Control;StateMask=$App.State}}
+        function Write-EcoPolicy($App,$Policy) {$App.Control=$Policy.ControlMask;$App.State=$Policy.StateMask}
+        $job=[pscustomobject]@{Id=12;ProcessName='job';PriorityClass='Normal';HasExited=$false;TotalProcessorTime=[TimeSpan]::Zero;Control=5;State=4}
+        $job | Add-Member -MemberType ScriptMethod -Name Refresh -Value {}
+        $env:WINOPT_EXPECT_ECO='0:0'
+        try {
+            Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1))) 0 $true
+            throw 'accepted stale preview'
+        } catch { if ($_.Exception.Message -notlike 'Power policy changed*') { throw } }
+        $env:WINOPT_EXPECT_ECO='5:4'
+        function Start-Sleep {param($Milliseconds) if ($job.Control -ne 5 -or $job.State -ne 5) {throw 'lost timer flag'}}
+        Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1))) 0 $true
+        if ($job.Control -ne 5 -or $job.State -ne 4) {throw 'lost original policy'}
+        function Start-Sleep {param($Milliseconds) $job.Control=4;$job.State=4}
+        try {
+            Invoke-Trial $game $job ([IO.MemoryStream]::new([byte[]]@(1))) 0 $true
+            throw 'ignored external change'
+        } catch { if ($_.Exception.Message -notlike 'Check priority or EcoQoS*') { throw } }
+        if ($job.Control -ne 4 -or $job.State -ne 4 -or $job.PriorityClass -ne 'Normal') {throw 'incorrect conflict rollback'}
+        "#;
+        let output = worker()
+            .unwrap()
+            .env("WINOPT_ECO", "yes")
+            .env("WINOPT_ADAPTIVE", "yes")
+            .arg(format!("{ECO}\n{functions}\n{fixture}"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

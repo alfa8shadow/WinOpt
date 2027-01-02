@@ -24,7 +24,8 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 - [x] Read Windows CPU Sets on demand, count physical cores per efficiency class and processor group, and report visible SMT. Use system time deltas for the Windows device check on systems with up to 64 logical processors. No affinity changes.
 - [x] Offer Balanced AC EPP plus PERFBOOSTMODE for four desktop presets, with explicit review, optional Boost control, paired journal and partial-apply recovery. Keep existing saved approvals EPP-only. Block out-of-order restores across both formats.
 - [ ] Validate paired settings on isolated Windows hardware, including cancellation, AC loss, offline recovery and external edits. Compare EPP alone to EPP plus Boost with alternating A/A and A/B runs and independent confirmation. The current guided game comparison covers EPP alone. No performance gain established.
-- [ ] Next test opt-in background EcoQoS under measured contention, with process identity, original masks and focus-loss restoration. Evaluate CPU Sets only against an unrestricted baseline.
+- [x] Add optional per-job EcoQoS to adaptive game sessions with identity and policy checks, focus-loss restoration and independent priority rollback.
+- [ ] Compare adaptive sessions with and without EcoQoS on Windows 11 under measured contention. Record frame times and background completion times. Evaluate CPU Sets only against an unrestricted baseline.
 
 - [x] Offer an opt-in foreground-aware session for up to four selected background jobs from Games, including WinRAR and graphical 7-Zip. Check every process before applying changes and isolate rollback failures. Verify Normal → BelowNormal while playing, restore on focus loss or pipe closure and stop on conflicts. Exercise transitions on the Windows test helper itself.
 
