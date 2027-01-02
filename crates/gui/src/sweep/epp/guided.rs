@@ -134,6 +134,9 @@ impl WinOptApp {
             ui.spinner();
             return true;
         }
+        if background {
+            self.sweep.cpu_policy(ui, ru);
+        }
         ui.horizontal_wrapped(|ui| {
             let was_all = self.sweep.guided.all_apps;
             ui.selectable_value(

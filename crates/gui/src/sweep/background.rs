@@ -10,6 +10,7 @@ struct Selection {
     job: u32,
     job_start: u64,
     adaptive: bool,
+    pressure: bool,
     extra: [(u32, u64); MAX_FOCUS_JOBS - 1],
     seconds: u32,
 }
@@ -21,6 +22,7 @@ impl Selection {
             job: job.pid,
             job_start: job.started,
             adaptive: false,
+            pressure: false,
             extra: Default::default(),
             seconds,
         }
@@ -59,6 +61,7 @@ impl Selection {
                         .eq(self.ids().map(|id| Some(u64::from(id))))
                 }))
             && r["adaptive"].as_bool().unwrap_or(false) == self.adaptive
+            && r["pressure"].as_bool().unwrap_or(false) == self.pressure
             && r["seconds"] == self.seconds
             && r["approved"] == approved
             && r["original"] == "Normal"
@@ -77,6 +80,7 @@ pub(super) struct Picker {
     measured: bool,
     focused: bool,
     adaptive: bool,
+    pressure: bool,
     recorder: String,
     expand: bool,
     seconds: u32,
@@ -91,6 +95,7 @@ impl Default for Picker {
             measured: false,
             focused: false,
             adaptive: false,
+            pressure: false,
             recorder: String::new(),
             expand: false,
             seconds: 60,
@@ -567,7 +572,11 @@ impl Sweep {
     }
     pub(crate) fn reset_background(&mut self) {
         if !self.background.running() {
-            self.background = Picker::default();
+            self.background = Picker {
+                adaptive: self.background.adaptive,
+                pressure: self.background.pressure,
+                ..Picker::default()
+            };
         }
     }
     pub(in crate::sweep) fn open_background_session(&mut self) {
@@ -576,6 +585,27 @@ impl Sweep {
         self.background.expand = true;
         self.status.clear();
     }
+    pub(super) fn cpu_policy(&mut self, ui: &mut egui::Ui, ru: bool) {
+        let tr = |r, e| if ru { r } else { e };
+        let picker = &mut self.background;
+        let old = (picker.adaptive, picker.pressure);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut picker.adaptive,tr("Учитывать нагрузку игры и задач", "Check game and job CPU usage"));
+            ui.label("?").on_hover_text(tr("Два замера подряд игра и задача должны использовать хотя бы половину потока каждая. Четыре замера ниже 20% у любой из них возвращают обычный приоритет. Интервал около 0,5 с.","Game and job must each use at least half a thread for two samples. Four samples below 20% for either restore normal priority. Samples are about 0.5 s apart."));
+        });
+        if picker.adaptive {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut picker.pressure,tr("Только при общей загрузке CPU от 75%","Only at 75% total CPU usage or higher"));
+                ui.label("?").on_hover_text(tr("Загрузка должна держаться от 75% два замера. После четырёх замеров ниже 55% вернётся обычный приоритет. Нужна одна группа процессоров Windows.","Requires two samples at 75% or higher. Four samples below 55% restore normal priority. Requires one Windows processor group."));
+            });
+            ui.small(tr("Экспериментальный режим. При ограничении одним ядром общая загрузка может оставаться низкой.","Experimental. Total usage may stay low when one core limits performance."));
+        }
+        if old != (picker.adaptive, picker.pressure) {
+            picker.reviewed = None;
+            self.status.clear();
+        }
+    }
+
     pub(super) fn background_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -707,13 +737,9 @@ impl Sweep {
             self.status.clear();
         }
         if self.background.focused {
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(&mut self.background.adaptive, if ru {"Только при нагрузке на процессор (эксперимент)"} else {"Only under CPU load (experimental)"}).changed() {
-                    self.background.reviewed = None;
-                    self.status.clear();
-                }
-                ui.label("?").on_hover_text(if ru {"Игра и задача должны использовать хотя бы половину потока каждая два замера подряд. Четыре замера ниже 20% у любой из них возвращают обычный приоритет. Интервал около 0,5 с. Это не гарантия прироста FPS."} else {"Both game and job must use at least half a CPU thread for two samples. Four samples below 20% for either restore normal priority. Samples are about 0.5 s apart. FPS gains are not guaranteed."});
-            });
+            if !guided {
+                self.cpu_policy(ui, ru);
+            }
             ui.small(if ru {"Без таймера. При переключении окна вернётся обычный приоритет. Выход из игры завершит сеанс."} else {"No timer. Switching away restores normal priority. Closing the game ends the session."});
         } else {
             if ui
@@ -767,6 +793,7 @@ impl Sweep {
             },
         );
         selection.adaptive = self.background.focused && self.background.adaptive;
+        selection.pressure = selection.adaptive && self.background.pressure;
         for (slot, row) in selection.extra.iter_mut().zip(&jobs[1..]) {
             *slot = (row.pid, row.started);
         }
@@ -820,6 +847,9 @@ impl Sweep {
                     cmd.arg("--while-focused");
                     if selection.adaptive {
                         cmd.arg("--adaptive-cpu");
+                        if selection.pressure {
+                            cmd.arg("--cpu-pressure");
+                        }
                     }
                     for row in &jobs[1..] {
                         cmd.arg("--also-job")
@@ -898,6 +928,7 @@ mod tests {
             extra: Default::default(),
             seconds: 60,
             adaptive: false,
+            pressure: false,
         };
         let mut picker = Picker {
             measured: true,
@@ -937,6 +968,7 @@ mod tests {
             extra: Default::default(),
             seconds: 60,
             adaptive: false,
+            pressure: false,
         };
         let event = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
         assert!(s.matches_preview(&event, false));
@@ -956,6 +988,15 @@ mod tests {
         assert!(!adaptive.matches_preview(&focus_event, false));
         focus_event["adaptive"] = true.into();
         assert!(adaptive.matches_preview(&focus_event, false));
+        let pressure = Selection {
+            pressure: true,
+            ..adaptive
+        };
+        assert!(!pressure.matches_preview(&focus_event, false));
+        focus_event["pressure"] = true.into();
+        assert!(pressure.matches_preview(&focus_event, false));
+        assert!(!adaptive.matches_preview(&focus_event, false));
+        focus_event["pressure"] = false.into();
         assert!(!focused.matches_preview(&focus_event, false));
         focus_event["adaptive"] = false.into();
         assert!(!s.matches_preview(&focus_event, false));
@@ -989,6 +1030,7 @@ mod tests {
             extra: Default::default(),
             seconds: 60,
             adaptive: false,
+            pressure: false,
         };
         let preview = serde_json::json!({"event":"preview","game_pid":100,"job_pid":101,"seconds":60,"approved":false,"original":"Normal","proposed":"BelowNormal"});
         let output = |v: String| {

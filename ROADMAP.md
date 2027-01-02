@@ -4,6 +4,9 @@ Windows 11 x64 is the primary target. Keep the offline path usable on HDD system
 
 ## Implemented in dev
 
+- [x] Optional aggregate CPU guard for adaptive background sessions on single-group Windows systems. Two samples at or above 75% to engage, four below 55% to release. Uses the existing focus heartbeat and native CPU times. An exited worker no longer resets the decisions for other jobs.
+- [ ] Compare the aggregate guard with per-job gating and unchanged priority on a repeatable scene. Include workloads limited by a single core. Thresholds are experimental, disabled by default.
+
 - [x] Share Windows aggregate CPU time sampling across the dashboard, device check and activity windows. Suppress inconsistent all-zero thread bars in the GUI. Per-thread attribution still requires working Windows counters.
 
 - [x] Read-only CPU architecture, physical core count, visible logical processors, observed SMT and Intel hybrid flag. No per-core type inference or affinity writes.

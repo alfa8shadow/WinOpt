@@ -26,6 +26,30 @@ fn kernel_ticks_include_idle() {
     assert_eq!(busy_percent([0; 3], [8, 7, 9]), None);
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only Windows CPU sampling overhead"]
+fn live_native_sampling_cost() {
+    // Paired order, no process priority or system configuration changes.
+    let mut counter = CpuCounter::start();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let observed = counter.sample_native().expect("native sample");
+    assert!((0.0..=100.0).contains(&observed));
+    eprintln!("CPU during first 500 ms: {observed:.2}%");
+    for native in [false, false, true, false, false, true, true, false] {
+        let start = std::time::Instant::now();
+        for _ in 0..10000 {
+            if std::hint::black_box(native) {
+                std::hint::black_box(system_times()).expect("read native CPU times");
+            }
+        }
+        eprintln!(
+            "native={native} ns/iteration={}",
+            start.elapsed().as_nanos() / 10000
+        );
+    }
+}
+
 /// A pair of native snapshots, scoped to one sampling stream.
 pub struct CpuCounter {
     #[cfg(windows)]
@@ -40,6 +64,21 @@ impl CpuCounter {
         }
     }
 
+    /// Strict native reading for a caller that verified a single processor group.
+    /// No fallback to a possibly stale sysinfo sample on counter failure.
+    pub fn sample_native(&mut self) -> Option<f32> {
+        #[cfg(windows)]
+        {
+            let current = system_times();
+            let old = std::mem::replace(&mut self.previous, current);
+            busy_percent(old?, current?)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     pub fn sample(&mut self, system: &sysinfo::System) -> Option<f32> {
         let count = system.cpus().len();
         if count == 0 {
@@ -47,14 +86,10 @@ impl CpuCounter {
         }
         let reported = system.global_cpu_usage();
         #[cfg(windows)]
-        if count <= 64 {
-            let current = system_times();
-            let old = std::mem::replace(&mut self.previous, current);
-            if let Some((a, b)) = old.zip(current)
-                && let Some(value) = busy_percent(a, b)
-            {
-                return Some(value);
-            }
+        if count <= 64
+            && let Some(value) = self.sample_native()
+        {
+            return Some(value);
         }
         (0.0..=100.0).contains(&reported).then_some(reported)
     }

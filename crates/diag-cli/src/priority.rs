@@ -20,6 +20,7 @@ struct Trial {
     seconds: u32,
     approved: bool,
     adaptive: bool,
+    pressure: bool,
     expected: Option<(u64, u64)>,
     presentmon: Option<PathBuf>,
 }
@@ -46,6 +47,7 @@ impl Trial {
         let mut seconds = None;
         let mut focused = false;
         let mut adaptive = false;
+        let mut pressure = false;
         let mut approved = false;
         let mut cancel_on_eof = false;
         let mut expected = None;
@@ -83,6 +85,7 @@ impl Trial {
                 }
                 "--while-focused" if !focused => focused = true,
                 "--adaptive-cpu" if !adaptive => adaptive = true,
+                "--cpu-pressure" if !pressure => pressure = true,
                 "--approved" if !approved => approved = true,
                 "--cancel-on-eof" if !cancel_on_eof => cancel_on_eof = true,
                 "--expect-starts" if expected.is_none() => {
@@ -105,6 +108,9 @@ impl Trial {
                 }
                 _ => bail!("unknown or duplicate option {flag}"),
             }
+        }
+        if pressure && !adaptive {
+            bail!("--cpu-pressure requires --adaptive-cpu");
         }
         if adaptive && !focused {
             bail!("adaptive CPU requires --while-focused");
@@ -135,6 +141,7 @@ impl Trial {
             seconds: if focused { 0 } else { seconds },
             approved,
             adaptive,
+            pressure,
             expected,
         })
     }
@@ -161,6 +168,12 @@ pub fn run(args: &[String]) -> Result<()> {
     if !cfg!(windows) {
         bail!("background trials require Windows");
     }
+    if trial.pressure {
+        let topology = winopt_cpu::topology_summary().context("Cannot verify CPU groups")?;
+        if topology.groups != 1 || topology.logical_processors > 64 {
+            bail!("System CPU pressure mode requires a single processor group");
+        }
+    }
     let game = GameProcess::resolve(None, Some(trial.game))?;
     let job = GameProcess::resolve(Some(&trial.name), Some(trial.job))?;
     if trial
@@ -186,6 +199,7 @@ pub fn run(args: &[String]) -> Result<()> {
     command
         .arg(SCRIPT)
         .env("WINOPT_ADAPTIVE", if trial.adaptive { "yes" } else { "no" })
+        .env("WINOPT_PRESSURE", if trial.pressure { "yes" } else { "no" })
         .env("WINOPT_GAME_ID", game.pid.to_string())
         .env("WINOPT_GAME_START", game.started.to_string())
         .env("WINOPT_JOB_ID", job.pid.to_string())
@@ -209,6 +223,7 @@ pub fn run(args: &[String]) -> Result<()> {
             &mut child,
             game.pid,
             trial.adaptive.then_some(1 + trial.extra.len()),
+            trial.pressure,
         );
         drop(child.stdin.take());
         let status = child.wait()?;
@@ -237,7 +252,13 @@ pub fn run(args: &[String]) -> Result<()> {
 
 // The helper requests one fresh reading at a time. Never queue stale
 // foreground decisions or forward heartbeats into the GUI's output buffer.
-fn supervise(child: &mut std::process::Child, pid: u32, jobs: Option<usize>) -> Result<()> {
+fn supervise(
+    child: &mut std::process::Child,
+    pid: u32,
+    jobs: Option<usize>,
+    pressure: bool,
+) -> Result<()> {
+    let mut counter = None;
     let mut gate = demand::Gate::default();
     let start = std::time::Instant::now();
     use std::io::{BufRead, BufReader, Write};
@@ -250,6 +271,16 @@ fn supervise(child: &mut std::process::Child, pid: u32, jobs: Option<usize>) -> 
                 drop(child.stdin.take());
             } else if let Some(pipe) = &mut child.stdin {
                 let active = super::focus::foreground(pid) == Some(true);
+                if pressure {
+                    if !active {
+                        counter = None;
+                    } else if let Some(native) = &mut counter {
+                        gate.observe_pressure(winopt_telemetry::CpuCounter::sample_native(native))?;
+                    } else {
+                        // Start at the first focused heartbeat, excluding helper startup.
+                        counter = Some(winopt_telemetry::CpuCounter::start());
+                    }
+                }
                 let mask = match jobs {
                     Some(count) => gate.decide(&line, count, active, start.elapsed())?,
                     None if line == "focus?" => u8::from(active),
@@ -325,6 +356,18 @@ mod tests {
                 .adaptive
         );
         assert!(parse("101 102 7z.exe --adaptive-cpu").is_err());
+        assert!(parse(&format!("{session} --cpu-pressure")).is_err());
+        assert!(
+            parse(&format!("{session} --adaptive-cpu --cpu-pressure"))
+                .unwrap()
+                .pressure
+        );
+        assert!(
+            parse(&format!(
+                "{session} --adaptive-cpu --cpu-pressure --cpu-pressure"
+            ))
+            .is_err()
+        );
         assert!(parse(&format!("{session} --adaptive-cpu --adaptive-cpu")).is_err());
         assert!(!parse(session).unwrap().approved);
         assert!(parse(&format!("{session} --approved")).unwrap().approved);

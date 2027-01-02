@@ -29,6 +29,7 @@ function Invoke-Trial($GameProcess, $JobProcess, $StopSignal, [int]$Seconds, [bo
     if ($GameProcess.HasExited -or ($Seconds -ne 0 -and $jobs.Count -ne 1)) { throw 'Invalid session' }
     [Console]::WriteLine((@{event='preview'; game_pid=$GameProcess.Id; job_pid=$JobProcess.Id;
         job_pids=$ids; job=$JobProcess.ProcessName; original=$original; proposed=$proposed; seconds=$Seconds;
+        pressure=($env:WINOPT_PRESSURE -eq 'yes');
         adaptive=($env:WINOPT_ADAPTIVE -eq 'yes'); approved=$Approved} | ConvertTo-Json -Compress))
     if (-not $Approved) { return }
     if ($Seconds -eq 0) {
