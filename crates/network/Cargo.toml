@@ -7,4 +7,8 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+sysinfo.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

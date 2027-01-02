@@ -6,3 +6,12 @@
 *.db-shm
 *.db-wal
 /release
+
+# Local measurements and recovery files
+winopt-captures/
+winopt-capture-*.csv
+/winopt-capture.csv
+/capture.csv
+*.db-journal
+*.session.lock
+/crates/diag-cli/.winopt-cli-e2e-*

@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS setting_operations (
     status TEXT NOT NULL,
     recorded_at_unix_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS setting_operation_history (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL,
+    transaction_id TEXT NOT NULL REFERENCES transactions(transaction_id),
+    setting_id TEXT NOT NULL,
+    original_value_json TEXT NOT NULL,
+    proposed_value_json TEXT NOT NULL,
+    applied_value_json TEXT,
+    status TEXT NOT NULL,
+    recorded_at_unix_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_setting_operation_history_transaction
+    ON setting_operation_history(transaction_id, sequence);
 CREATE TABLE IF NOT EXISTS benchmark_sessions (
     session_id TEXT PRIMARY KEY NOT NULL,
     game_name TEXT,
@@ -98,6 +111,73 @@ impl Storage {
         Self::initialize(connection)
     }
 
+    /// Recovery must not create a new database or migrate an unrelated file.
+    pub fn open_for_restore(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        let db = Self { connection };
+        if !db.has_recovery_tables()? {
+            return Err(StorageError::IncompleteHistory);
+        }
+        Ok(db)
+    }
+
+    pub fn has_recovery_tables(&self) -> Result<bool, StorageError> {
+        Self::recovery_tables(&self.connection)
+    }
+
+    fn recovery_tables(connection: &Connection) -> Result<bool, StorageError> {
+        Ok(connection.query_row(
+            "SELECT count(*)=5 FROM sqlite_master WHERE type='table' AND name IN
+            ('transactions','snapshots','setting_operations','setting_operation_history','state_history')",
+            [], |row| row.get(0))?)
+    }
+
+    pub fn can_cancel_empty_intent(&self, id: &str) -> Result<bool, StorageError> {
+        Self::empty_intent(&self.connection, id)
+    }
+
+    fn empty_intent(connection: &Connection, id: &str) -> Result<bool, StorageError> {
+        if !Self::recovery_tables(connection)? {
+            return Ok(false);
+        }
+        let raw: Option<String> = connection.query_row(
+            "SELECT intent_json FROM transactions WHERE transaction_id=?1 AND state=?2
+            AND NOT EXISTS(SELECT 1 FROM snapshots WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operations WHERE transaction_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM setting_operation_history WHERE transaction_id=?1)
+            AND (SELECT COUNT(*) FROM state_history WHERE transaction_id=?1)=1
+            AND EXISTS(SELECT 1 FROM state_history WHERE transaction_id=?1 AND previous_state IS NULL AND current_state=?2)",
+            params![id, TransactionState::Intent.as_db_value()], |row| row.get(0)).optional()?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let intent: TransactionIntent = serde_json::from_str(&raw)?;
+        Ok(intent.transaction_id == id && validate_intent(&intent).is_ok())
+    }
+
+    /// Never create, migrate or initialize a file while resolving a stranded intent.
+    pub fn cancel_empty_intent(
+        path: impl AsRef<Path>,
+        id: &str,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::empty_intent(&tx, id)? {
+            return Err(StorageError::InvalidIntent);
+        }
+        update_state(
+            &tx,
+            id,
+            TransactionState::Intent,
+            TransactionState::Cancelled,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.pragma_update(None, "query_only", true)?;
@@ -142,8 +222,17 @@ impl Storage {
     }
 
     pub fn create_intent(&mut self, intent: &TransactionIntent) -> Result<(), StorageError> {
-        validate_intent(intent)?;
         let transaction = self.connection.transaction()?;
+        Self::insert_intent(&transaction, intent)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn insert_intent(
+        transaction: &Transaction<'_>,
+        intent: &TransactionIntent,
+    ) -> Result<(), StorageError> {
+        validate_intent(intent)?;
         let intent_json = serde_json::to_string(intent)?;
         transaction.execute(
             "INSERT INTO transactions (transaction_id, intent_json, state, updated_at_unix_ms)
@@ -156,18 +245,97 @@ impl Storage {
             ],
         )?;
         record_state(
-            &transaction,
+            transaction,
             &intent.transaction_id,
             None,
             TransactionState::Intent,
             intent.created_at_unix_ms,
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
+    /// Persist both sides of a reversible operation before calling the OS.
+    pub fn prepare_change(
+        &mut self,
+        id: &str,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let tx = self.connection.transaction()?;
+        Self::prepare_in(&tx, id, key, before, after, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Publish the complete recovery record in a single commit before any OS write.
+    /// A failed snapshot or history insert must not leave an empty pending intent.
+    pub fn create_change(
+        &mut self,
+        intent: &TransactionIntent,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+    ) -> Result<(), StorageError> {
+        let tx = self.connection.transaction()?;
+        Self::insert_intent(&tx, intent)?;
+        Self::prepare_in(
+            &tx,
+            &intent.transaction_id,
+            key,
+            before,
+            after,
+            intent.created_at_unix_ms,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn prepare_in(
+        tx: &Transaction<'_>,
+        id: &str,
+        key: &str,
+        before: &serde_json::Value,
+        after: &serde_json::Value,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        Self::record_snapshots_in(
+            tx,
+            id,
+            &[SettingSnapshot {
+                setting_id: key.into(),
+                original_value: before.clone(),
+            }],
+            now,
+        )?;
+        Self::record_setting_operation_in(
+            tx,
+            id,
+            SettingOperationInput {
+                setting_id: key,
+                original_value: before,
+                proposed_value: after,
+                applied_value: None,
+                status: "planned",
+                recorded_at_unix_ms: now,
+            },
+        )?;
+        Ok(())
+    }
     pub fn record_snapshots(
         &mut self,
+        transaction_id: &str,
+        snapshots: &[SettingSnapshot],
+        recorded_at_unix_ms: u64,
+    ) -> Result<(), StorageError> {
+        let transaction = self.connection.transaction()?;
+        Self::record_snapshots_in(&transaction, transaction_id, snapshots, recorded_at_unix_ms)?;
+        transaction.commit()?;
+        Ok(())
+    }
+    fn record_snapshots_in(
+        transaction: &Transaction<'_>,
         transaction_id: &str,
         snapshots: &[SettingSnapshot],
         recorded_at_unix_ms: u64,
@@ -185,8 +353,7 @@ impl Storage {
             }
         }
 
-        let transaction = self.connection.transaction()?;
-        let current = load_state(&transaction, transaction_id)?
+        let current = load_state(transaction, transaction_id)?
             .ok_or_else(|| StorageError::NotFound(transaction_id.to_owned()))?;
         let next = current.transition_to(TransactionState::Snapshotted)?;
         for snapshot in snapshots {
@@ -201,13 +368,12 @@ impl Storage {
             )?;
         }
         update_state(
-            &transaction,
+            transaction,
             transaction_id,
             current,
             next,
             recorded_at_unix_ms,
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
@@ -235,6 +401,89 @@ impl Storage {
         )
     }
 
+    /// Order saved restores by the first persisted snapshot, independent of
+    /// timestamps and later retries. A completed rollback releases the older entry.
+    pub fn check_restore_order(&self, record: &TransactionRecord) -> Result<(), StorageError> {
+        let [op] = record.operations.as_slice() else {
+            return Err(StorageError::IncompleteHistory);
+        };
+        let id = &record.intent.transaction_id;
+        let events = self.setting_operation_events(id)?;
+        let Some(last) = events.last() else {
+            return Err(StorageError::IncompleteHistory);
+        };
+        if events[0].status != "planned"
+            || events.iter().any(|e| {
+                e.operation_id != op.operation_id
+                    || e.setting_id != op.setting_id
+                    || e.original_value != op.original_value
+                    || e.proposed_value != op.proposed_value
+            })
+            || last.status != op.status
+            || last.applied_value != op.applied_value
+        {
+            return Err(StorageError::IncompleteHistory);
+        }
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MIN(sequence) FROM state_history WHERE transaction_id=?1 AND current_state='snapshotted'",
+            [id], |r| r.get(0))?;
+        let sequence = sequence.ok_or(StorageError::IncompleteHistory)?;
+        // All three formats include the same AC EPP setting. Keep overlap
+        // checks inside the transaction used by begin_saved_restore.
+        let keys = [
+            "power.balanced.processor.epp.ac",
+            "power.balanced.processor.epp_boost.ac",
+            "power.balanced.processor.epp_classes.ac",
+        ];
+        let overlap = if keys
+            .iter()
+            .any(|key| op.setting_id.eq_ignore_ascii_case(key))
+        {
+            keys
+        } else {
+            [op.setting_id.as_str(); 3]
+        };
+        let blocker: Option<(String,Option<i64>)> = self.connection.query_row(
+            "SELECT s.transaction_id, MIN(h.sequence) AS first_snapshot
+             FROM snapshots s JOIN transactions t ON t.transaction_id=s.transaction_id
+             LEFT JOIN state_history h ON h.transaction_id=s.transaction_id AND h.current_state='snapshotted'
+             WHERE s.setting_id COLLATE NOCASE IN (?1,?4,?5) AND s.transaction_id<>?2
+               AND t.state NOT IN ('cancelled','rolled_back')
+             GROUP BY s.transaction_id
+             HAVING first_snapshot IS NULL OR first_snapshot>?3
+             ORDER BY first_snapshot DESC LIMIT 1",
+             params![overlap[0],id,sequence,overlap[1],overlap[2]],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        match blocker {
+            Some((other, Some(_))) => Err(StorageError::NewerChange(other)),
+            Some((_, None)) => Err(StorageError::IncompleteHistory),
+            None => Ok(()),
+        }
+    }
+
+    /// Re-read the approved record and reserve rollback in the same SQLite
+    /// write transaction. In-flight compensation uses a separate path.
+    pub fn begin_saved_restore(
+        &mut self,
+        record: &TransactionRecord,
+        now: u64,
+    ) -> Result<(), StorageError> {
+        let tx =
+            Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
+        let id = &record.intent.transaction_id;
+        if self.get_transaction(id)?.as_ref() != Some(record) {
+            return Err(StorageError::RestoreChanged);
+        }
+        self.check_restore_order(record)?;
+        if record.state != TransactionState::RollbackRequired {
+            let next = record
+                .state
+                .transition_to(TransactionState::RollbackRequired)?;
+            update_state(&tx, id, record.state, next, now)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn require_rollback(
         &mut self,
         transaction_id: &str,
@@ -247,6 +496,10 @@ impl Storage {
         )
     }
 
+    /// Only call when the OS write has not been attempted.
+    pub fn cancel_before_write(&mut self, id: &str, now: u64) -> Result<(), StorageError> {
+        self.transition(id, TransactionState::Cancelled, now)
+    }
     pub fn mark_rolled_back(
         &mut self,
         transaction_id: &str,
@@ -274,18 +527,33 @@ impl Storage {
     pub fn record_setting_operation(
         &mut self,
         transaction_id: &str,
-        setting_id: &str,
-        original_value: &serde_json::Value,
-        proposed_value: &serde_json::Value,
-        applied_value: Option<&serde_json::Value>,
-        status: &str,
-        recorded_at_unix_ms: u64,
+        operation: SettingOperationInput<'_>,
     ) -> Result<(), StorageError> {
-        if setting_id.trim().is_empty() {
+        let transaction = self.connection.transaction()?;
+        Self::record_setting_operation_in(&transaction, transaction_id, operation)?;
+        transaction.commit()?;
+        Ok(())
+    }
+    fn record_setting_operation_in(
+        transaction: &Transaction<'_>,
+        transaction_id: &str,
+        operation: SettingOperationInput<'_>,
+    ) -> Result<(), StorageError> {
+        if operation.setting_id.trim().is_empty() {
             return Err(StorageError::InvalidSnapshot);
         }
-        let applied_json = applied_value.map(serde_json::to_string).transpose()?;
-        self.connection.execute(
+        if operation.status.trim().is_empty() {
+            return Err(StorageError::InvalidOperation);
+        }
+        let applied_json = operation
+            .applied_value
+            .map(serde_json::to_string)
+            .transpose()?;
+        let original_json = serde_json::to_string(operation.original_value)?;
+        let proposed_json = serde_json::to_string(operation.proposed_value)?;
+        let operation_id = format!("{transaction_id}:{}", operation.setting_id);
+        let recorded_at = to_i64(operation.recorded_at_unix_ms)?;
+        let written = transaction.execute(
             "INSERT INTO setting_operations
              (operation_id, transaction_id, setting_id, original_value_json,
               proposed_value_json, applied_value_json, status, recorded_at_unix_ms)
@@ -293,16 +561,39 @@ impl Storage {
              ON CONFLICT(operation_id) DO UPDATE SET
                applied_value_json = excluded.applied_value_json,
                status = excluded.status,
-               recorded_at_unix_ms = excluded.recorded_at_unix_ms",
+               recorded_at_unix_ms = excluded.recorded_at_unix_ms
+             WHERE setting_operations.transaction_id = excluded.transaction_id
+               AND setting_operations.setting_id = excluded.setting_id
+               AND setting_operations.original_value_json = excluded.original_value_json
+               AND setting_operations.proposed_value_json = excluded.proposed_value_json",
             params![
-                format!("{transaction_id}:{setting_id}"),
+                &operation_id,
                 transaction_id,
-                setting_id,
-                serde_json::to_string(original_value)?,
-                serde_json::to_string(proposed_value)?,
+                operation.setting_id,
+                &original_json,
+                &proposed_json,
+                applied_json.as_deref(),
+                operation.status,
+                recorded_at,
+            ],
+        )?;
+        if written != 1 {
+            return Err(StorageError::RestoreChanged);
+        }
+        transaction.execute(
+            "INSERT INTO setting_operation_history
+             (operation_id, transaction_id, setting_id, original_value_json,
+              proposed_value_json, applied_value_json, status, recorded_at_unix_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                operation_id,
+                transaction_id,
+                operation.setting_id,
+                original_json,
+                proposed_json,
                 applied_json,
-                status,
-                to_i64(recorded_at_unix_ms)?,
+                operation.status,
+                recorded_at,
             ],
         )?;
         Ok(())
@@ -341,6 +632,70 @@ impl Storage {
                 recorded,
             ) = row?;
             Ok(SettingOperation {
+                operation_id,
+                setting_id,
+                original_value: serde_json::from_str(&original_json)?,
+                proposed_value: serde_json::from_str(&proposed_json)?,
+                applied_value: applied_json
+                    .map(|value| serde_json::from_str(&value))
+                    .transpose()?,
+                status,
+                recorded_at_unix_ms: from_i64(recorded)?,
+            })
+        })
+        .collect()
+    }
+
+    pub fn setting_operation_events(
+        &self,
+        transaction_id: &str,
+    ) -> Result<Vec<SettingOperationEvent>, StorageError> {
+        // Read-only access to databases created by older WinOpt builds must
+        // remain safe: those databases have no operation-history table yet.
+        let history_exists: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'setting_operation_history'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !history_exists {
+            return Ok(Vec::new());
+        }
+
+        let mut statement = self.connection.prepare(
+            "SELECT sequence, operation_id, setting_id, original_value_json,
+                    proposed_value_json, applied_value_json, status, recorded_at_unix_ms
+             FROM setting_operation_history
+             WHERE transaction_id = ?1
+             ORDER BY sequence",
+        )?;
+        let rows = statement.query_map([transaction_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                sequence,
+                operation_id,
+                setting_id,
+                original_json,
+                proposed_json,
+                applied_json,
+                status,
+                recorded,
+            ) = row?;
+            Ok(SettingOperationEvent {
+                sequence: from_i64(sequence)?,
                 operation_id,
                 setting_id,
                 original_value: serde_json::from_str(&original_json)?,
@@ -818,6 +1173,9 @@ impl Storage {
         let transaction = self.connection.transaction()?;
         let current = load_state(&transaction, transaction_id)?
             .ok_or_else(|| StorageError::NotFound(transaction_id.to_owned()))?;
+        if next == TransactionState::RollbackRequired && current == next {
+            return Ok(());
+        }
         let next = current.transition_to(next)?;
         update_state(
             &transaction,
@@ -844,7 +1202,10 @@ impl Storage {
             )
             .optional()?;
         row.map(|(intent_json, state, updated_at)| {
-            let intent = serde_json::from_str(&intent_json)?;
+            let intent: TransactionIntent = serde_json::from_str(&intent_json)?;
+            if intent.transaction_id != transaction_id {
+                return Err(StorageError::MismatchedIntent);
+            }
             let state = TransactionState::from_db_value(&state)?;
             let snapshots = self.load_snapshots(transaction_id)?;
             let operations = self.setting_operations(transaction_id)?;
@@ -878,14 +1239,15 @@ impl Storage {
     pub fn pending_transactions(&self) -> Result<Vec<TransactionRecord>, StorageError> {
         let mut statement = self.connection.prepare(
             "SELECT transaction_id FROM transactions
-             WHERE state NOT IN (?1, ?2)
+             WHERE state NOT IN (?1, ?2, ?3)
              ORDER BY updated_at_unix_ms, transaction_id",
         )?;
         let ids = statement
             .query_map(
                 params![
                     TransactionState::Committed.as_db_value(),
-                    TransactionState::RolledBack.as_db_value()
+                    TransactionState::RolledBack.as_db_value(),
+                    TransactionState::Cancelled.as_db_value()
                 ],
                 |row| row.get::<_, String>(0),
             )?
@@ -986,8 +1348,29 @@ impl BenchmarkSession {
     }
 }
 
+pub struct SettingOperationInput<'a> {
+    pub setting_id: &'a str,
+    pub original_value: &'a serde_json::Value,
+    pub proposed_value: &'a serde_json::Value,
+    pub applied_value: Option<&'a serde_json::Value>,
+    pub status: &'a str,
+    pub recorded_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingOperation {
+    pub operation_id: String,
+    pub setting_id: String,
+    pub original_value: serde_json::Value,
+    pub proposed_value: serde_json::Value,
+    pub applied_value: Option<serde_json::Value>,
+    pub status: String,
+    pub recorded_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingOperationEvent {
+    pub sequence: u64,
     pub operation_id: String,
     pub setting_id: String,
     pub original_value: serde_json::Value,
@@ -1088,16 +1471,26 @@ pub enum StorageError {
     Sqlite(#[from] rusqlite::Error),
     #[error("transaction serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("A newer change to this setting must be reviewed first: {0}")]
+    NewerChange(String),
+    #[error("The saved operation changed. Review the history again.")]
+    RestoreChanged,
+    #[error("Recovery history is incomplete. Inspect the database read-only.")]
+    IncompleteHistory,
     #[error("invalid transaction transition: {0}")]
     State(#[from] winopt_rollback::TransactionStateError),
     #[error("transaction {0} was not found")]
     NotFound(String),
+    #[error("Stored transaction ID does not match the journal entry")]
+    MismatchedIntent,
     #[error("transaction intent requires a non-empty ID and description")]
     InvalidIntent,
     #[error("at least one snapshot is required")]
     EmptySnapshots,
     #[error("snapshot setting ID must not be empty")]
     InvalidSnapshot,
+    #[error("setting operation status must not be empty")]
+    InvalidOperation,
     #[error("duplicate snapshot for setting {0}")]
     DuplicateSnapshot(String),
     #[error("timestamp is outside SQLite's supported integer range: {0}")]
@@ -1145,6 +1538,35 @@ mod tests {
             description: "Read-only transaction lifecycle test".to_owned(),
             created_at_unix_ms: 100,
         }
+    }
+
+    #[test]
+    fn new_change_survives_as_a_complete_plan_or_not_at_all() {
+        let mut db = store();
+        let change = intent("new-plan");
+        let old = serde_json::json!(33);
+        let new = serde_json::json!(15);
+        for table in [
+            "state_history",
+            "snapshots",
+            "setting_operations",
+            "setting_operation_history",
+        ] {
+            db.connection.execute_batch(&format!("CREATE TEMP TRIGGER fail_plan BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'injected plan failure'); END;")).unwrap();
+            assert!(db.create_change(&change, "test", &old, &new).is_err());
+            assert!(db.get_transaction("new-plan").unwrap().is_none());
+            assert!(db.pending_transactions().unwrap().is_empty());
+            db.connection
+                .execute_batch("DROP TRIGGER fail_plan")
+                .unwrap();
+        }
+        db.create_change(&change, "test", &old, &new).unwrap();
+        let record = db.get_transaction("new-plan").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Snapshotted);
+        assert_eq!(record.snapshots[0].original_value, old);
+        assert_eq!(record.operations[0].proposed_value, new);
+        assert!(db.create_change(&change, "test", &new, &old).is_err());
+        assert_eq!(db.get_transaction("new-plan").unwrap().unwrap(), record);
     }
 
     #[test]
@@ -1288,6 +1710,244 @@ mod tests {
     }
 
     #[test]
+    fn failed_plan_insert_preserves_only_intent() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("failure")).unwrap();
+        db.connection.execute_batch("CREATE TRIGGER reject_plan BEFORE INSERT ON setting_operation_history BEGIN SELECT RAISE(ABORT,'test failure'); END;").unwrap();
+        assert!(
+            db.prepare_change(
+                "failure",
+                "key",
+                &serde_json::json!(1),
+                &serde_json::json!(2),
+                4
+            )
+            .is_err()
+        );
+        let record = db.get_transaction("failure").unwrap().unwrap();
+        assert_eq!(record.state, TransactionState::Intent);
+        assert!(record.snapshots.is_empty() && record.operations.is_empty());
+    }
+    #[test]
+    fn rejects_redirected_and_missing_history_entries() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("a")).unwrap();
+        db.create_intent(&intent("b")).unwrap();
+        db.connection.execute("UPDATE transactions SET intent_json=(SELECT intent_json FROM transactions WHERE transaction_id='b') WHERE transaction_id='a'", []).unwrap();
+        assert!(matches!(
+            db.get_transaction("a"),
+            Err(StorageError::MismatchedIntent)
+        ));
+        assert!(!db.can_cancel_empty_intent("a").unwrap());
+        db.connection
+            .execute("DELETE FROM state_history WHERE transaction_id='b'", [])
+            .unwrap();
+        assert!(!db.can_cancel_empty_intent("b").unwrap());
+    }
+
+    #[test]
+    fn resolves_only_pristine_intents_in_existing_files() {
+        let dir = TestDatabase::named("recover-empty");
+        let path = dir.0.clone();
+        assert!(Storage::cancel_empty_intent(&path, "empty", 4).is_err());
+        assert!(Storage::open_for_restore(&path).is_err());
+        assert!(!path.exists());
+        let mut db = Storage::open(&path).unwrap();
+        for id in ["empty", "prepared", "ambiguous"] {
+            db.create_intent(&intent(id)).unwrap();
+        }
+        db.prepare_change(
+            "prepared",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        db.connection
+            .execute(
+                "INSERT INTO snapshots VALUES ('ambiguous','key','null')",
+                [],
+            )
+            .unwrap();
+        let reader = Storage::open_read_only(&path).unwrap();
+        assert!(reader.can_cancel_empty_intent("empty").unwrap());
+        assert!(!reader.can_cancel_empty_intent("prepared").unwrap());
+        assert!(!reader.can_cancel_empty_intent("ambiguous").unwrap());
+        Storage::cancel_empty_intent(&path, "empty", 4).unwrap();
+        assert!(!reader.can_cancel_empty_intent("empty").unwrap());
+        for id in ["empty", "prepared", "ambiguous", "missing"] {
+            assert!(Storage::cancel_empty_intent(&path, id, 5).is_err());
+        }
+        assert_eq!(db.pending_transactions().unwrap().len(), 2);
+        assert_eq!(
+            db.get_transaction("empty").unwrap().unwrap().state,
+            TransactionState::Cancelled
+        );
+    }
+    #[test]
+    fn cancelled_before_write_is_terminal() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("cancel")).unwrap();
+        db.prepare_change(
+            "cancel",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        db.cancel_before_write("cancel", 3).unwrap();
+        assert!(db.pending_transactions().unwrap().is_empty());
+        assert!(db.require_rollback("cancel", 4).is_err());
+    }
+    #[test]
+    fn interrupted_write_keeps_restore_target_and_can_resume() {
+        let mut db = Storage::open_in_memory().unwrap();
+        db.create_intent(&intent("retry")).unwrap();
+        db.prepare_change(
+            "retry",
+            "power.active_scheme",
+            &serde_json::json!("old"),
+            &serde_json::json!("new"),
+            2,
+        )
+        .unwrap();
+        let pending = db.pending_transactions().unwrap();
+        assert_eq!(pending[0].operations[0].proposed_value, "new");
+        assert_eq!(pending[0].snapshots[0].original_value, "old");
+        db.require_rollback("retry", 3).unwrap();
+        db.require_rollback("retry", 4).unwrap();
+        db.mark_rolled_back("retry", 5).unwrap();
+        assert!(db.pending_transactions().unwrap().is_empty());
+    }
+    #[test]
+    fn saved_restore_uses_snapshot_order_and_ignores_cancelled_or_restored_changes() {
+        let mut db = store();
+        let old = serde_json::json!("old");
+        let new = serde_json::json!("new");
+        for (id, key, time) in [
+            ("older", "registry:HKCU:key:value", 300),
+            ("unrelated", "registry:HKCU:key:other", 301),
+            ("newer", "registry:hkcu:KEY:VALUE", 200),
+            ("cancelled", "registry:HKCU:key:value", 100),
+        ] {
+            db.create_intent(&intent(id)).unwrap();
+            db.prepare_change(id, key, &old, &new, time).unwrap();
+        }
+        db.cancel_before_write("cancelled", 500).unwrap();
+        db.mark_verified("newer", 501).unwrap();
+        db.commit("newer", 502).unwrap();
+        let older = db.get_transaction("older").unwrap().unwrap();
+        assert!(
+            matches!(db.begin_saved_restore(&older,503),Err(StorageError::NewerChange(id)) if id=="newer")
+        );
+        assert_eq!(db.get_transaction("older").unwrap().as_ref(), Some(&older));
+        let newer = db.get_transaction("newer").unwrap().unwrap();
+        db.begin_saved_restore(&newer, 504).unwrap();
+        assert!(matches!(
+            db.begin_saved_restore(&newer, 505),
+            Err(StorageError::RestoreChanged)
+        ));
+        let interrupted = db.get_transaction("newer").unwrap().unwrap();
+        db.begin_saved_restore(&interrupted, 506).unwrap();
+        db.mark_rolled_back("newer", 507).unwrap();
+        db.begin_saved_restore(&older, 508).unwrap();
+    }
+
+    #[test]
+    fn cannot_replace_planned_values_or_restore_without_the_initial_event() {
+        let mut db = store();
+        db.create_intent(&intent("test")).unwrap();
+        let old = serde_json::json!("old");
+        let new = serde_json::json!("new");
+        db.prepare_change("test", "key", &old, &new, 120).unwrap();
+        assert!(matches!(
+            db.record_setting_operation(
+                "test",
+                SettingOperationInput {
+                    setting_id: "key",
+                    original_value: &old,
+                    proposed_value: &old,
+                    applied_value: None,
+                    status: "changed",
+                    recorded_at_unix_ms: 121
+                }
+            ),
+            Err(StorageError::RestoreChanged)
+        ));
+        assert_eq!(db.setting_operation_events("test").unwrap().len(), 1);
+        let record = db.get_transaction("test").unwrap().unwrap();
+        db.connection
+            .execute("DELETE FROM setting_operation_history", [])
+            .unwrap();
+        assert!(matches!(
+            db.begin_saved_restore(&record, 122),
+            Err(StorageError::IncompleteHistory)
+        ));
+        assert_eq!(db.get_transaction("test").unwrap().as_ref(), Some(&record));
+    }
+
+    #[test]
+    fn setting_operation_updates_keep_an_append_only_event_history() {
+        let mut storage = store();
+        let transaction_id = "operation-history";
+        storage
+            .create_intent(&intent(transaction_id))
+            .expect("intent persists");
+        storage
+            .record_snapshots(transaction_id, &[snapshot()], 110)
+            .expect("snapshot persists");
+
+        let original = serde_json::json!({"power_plan":"balanced"});
+        let proposed = serde_json::json!({"power_plan":"high-performance"});
+        let applied = serde_json::json!({"power_plan":"high-performance"});
+        storage
+            .record_setting_operation(
+                transaction_id,
+                SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original,
+                    proposed_value: &proposed,
+                    applied_value: None,
+                    status: "planned",
+                    recorded_at_unix_ms: 120,
+                },
+            )
+            .expect("planned operation persists");
+        storage
+            .record_setting_operation(
+                transaction_id,
+                SettingOperationInput {
+                    setting_id: "power.active_scheme",
+                    original_value: &original,
+                    proposed_value: &proposed,
+                    applied_value: Some(&applied),
+                    status: "applied_verified",
+                    recorded_at_unix_ms: 130,
+                },
+            )
+            .expect("verified operation persists");
+
+        let current = storage
+            .setting_operations(transaction_id)
+            .expect("current operation loads");
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].status, "applied_verified");
+        assert_eq!(current[0].applied_value, Some(applied.clone()));
+
+        let events = storage
+            .setting_operation_events(transaction_id)
+            .expect("operation event history loads");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].sequence + 1, events[1].sequence);
+        assert_eq!(events[0].status, "planned");
+        assert_eq!(events[0].applied_value, None);
+        assert_eq!(events[1].status, "applied_verified");
+        assert_eq!(events[1].applied_value, Some(applied));
+    }
+
+    #[test]
     fn records_rollback_as_a_state_only_operation() {
         let mut storage = store();
         storage
@@ -1331,6 +1991,43 @@ mod tests {
             .expect("transaction lookup should succeed")
             .expect("persisted intent should exist");
         assert_eq!(record.state, TransactionState::Intent);
+    }
+
+    #[test]
+    fn read_only_open_handles_legacy_schema_without_operation_history() {
+        let database = TestDatabase::named("legacy-operation-history");
+        {
+            let mut storage = Storage::open(&database.0).expect("database should initialize");
+            storage
+                .create_intent(&intent("legacy-history"))
+                .expect("legacy transaction should persist");
+            storage
+                .connection
+                .execute_batch("DROP TABLE setting_operation_history")
+                .expect("simulate a database from before operation history existed");
+        }
+
+        let storage =
+            Storage::open_read_only(&database.0).expect("legacy database should open read-only");
+        assert!(!storage.can_cancel_empty_intent("legacy-history").unwrap());
+        assert!(matches!(
+            Storage::open_for_restore(&database.0),
+            Err(StorageError::IncompleteHistory)
+        ));
+        assert!(Storage::cancel_empty_intent(&database.0, "legacy-history", 4).is_err());
+        assert!(!storage.has_recovery_tables().unwrap());
+        assert!(
+            storage
+                .setting_operation_events("legacy-history")
+                .expect("missing history table should be treated as empty")
+                .is_empty()
+        );
+        assert!(
+            storage
+                .get_transaction("legacy-history")
+                .expect("legacy transaction should remain readable")
+                .is_some()
+        );
     }
 
     #[test]

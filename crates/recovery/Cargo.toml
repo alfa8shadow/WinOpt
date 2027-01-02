@@ -9,3 +9,12 @@ license.workspace = true
 thiserror.workspace = true
 winopt-rollback = { path = "../rollback" }
 winopt-storage = { path = "../storage" }
+serde_json.workspace = true
+winopt-power = { path = "../power" }
+winopt-registry = { path = "../registry" }
+
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["kernel"] }
+
+[lints]
+workspace = true

@@ -17,6 +17,7 @@ pub struct SettingSnapshot {
 pub enum TransactionState {
     Intent,
     Snapshotted,
+    Cancelled,
     Verified,
     Committed,
     RollbackRequired,
@@ -26,13 +27,15 @@ pub enum TransactionState {
 
 impl TransactionState {
     pub fn is_pending(self) -> bool {
-        !matches!(self, Self::Committed | Self::RolledBack)
+        !matches!(self, Self::Committed | Self::RolledBack | Self::Cancelled)
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
         matches!(
             (self, next),
-            (Self::Intent, Self::Snapshotted)
+            (Self::Snapshotted, Self::Cancelled)
+                | (Self::Intent, Self::Cancelled)
+                | (Self::Intent, Self::Snapshotted)
                 | (Self::Intent, Self::RollbackRequired)
                 | (Self::Intent, Self::Failed)
                 | (Self::Snapshotted, Self::Verified)
@@ -50,6 +53,7 @@ impl TransactionState {
 
     pub fn as_db_value(self) -> &'static str {
         match self {
+            Self::Cancelled => "cancelled",
             Self::Intent => "intent",
             Self::Snapshotted => "snapshotted",
             Self::Verified => "verified",
@@ -62,6 +66,7 @@ impl TransactionState {
 
     pub fn from_db_value(value: &str) -> Result<Self, TransactionStateError> {
         match value {
+            "cancelled" => Ok(Self::Cancelled),
             "intent" => Ok(Self::Intent),
             "snapshotted" => Ok(Self::Snapshotted),
             "verified" => Ok(Self::Verified),

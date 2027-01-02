@@ -9,3 +9,6 @@ license.workspace = true
 winopt-benchmark = { path = "../benchmark" }
 serde.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

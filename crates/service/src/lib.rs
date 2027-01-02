@@ -1,14 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OperationMode {
-    ProcessObservationOnly,
-}
+pub mod protocol;
 
-impl Default for OperationMode {
-    fn default() -> Self {
-        Self::ProcessObservationOnly
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationMode {
+    #[default]
+    ProcessObservationOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,5 +122,47 @@ mod tests {
             OperationMode::default(),
             OperationMode::ProcessObservationOnly
         );
+    }
+
+    #[test]
+    fn mismatched_apply_marks_conflict_and_cannot_be_restored() {
+        let mut transition = TemporaryTransition::plan("setting", "before", "temporary");
+        assert_eq!(
+            transition.record_applied("external-change"),
+            Err(TransitionError::UnexpectedObservedValue)
+        );
+        assert_eq!(transition.state, TransitionState::Conflict);
+        assert_eq!(
+            transition.plan_restore("temporary"),
+            Err(TransitionError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn restore_confirmation_must_match_original_snapshot() {
+        let mut transition = TemporaryTransition::plan("setting", "before", "temporary");
+        transition.record_applied("temporary").unwrap();
+        transition.plan_restore("temporary").unwrap();
+        assert_eq!(
+            transition.record_restored("external-change"),
+            Err(TransitionError::RestoreConflict)
+        );
+        assert_eq!(transition.state, TransitionState::Conflict);
+    }
+
+    #[test]
+    fn invalid_transition_order_does_not_change_state() {
+        let mut transition = TemporaryTransition::plan("setting", "before", "temporary");
+        assert_eq!(
+            transition.record_restored("before"),
+            Err(TransitionError::InvalidState)
+        );
+        assert_eq!(transition.state, TransitionState::Planned);
+        transition.record_applied("temporary").unwrap();
+        assert_eq!(
+            transition.record_applied("temporary"),
+            Err(TransitionError::InvalidState)
+        );
+        assert_eq!(transition.state, TransitionState::Applied);
     }
 }

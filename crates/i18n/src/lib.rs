@@ -38,6 +38,7 @@ pub enum TextKey {
     Cpu,
     Gpu,
     Memory,
+    Storage,
     Latency,
     Benchmark,
     Optimizer,
@@ -57,6 +58,10 @@ pub enum TextKey {
     CpuDescription,
     GpuDescription,
     MemoryDescription,
+    StorageDescription,
+    DiskReadRate,
+    DiskWriteRate,
+    DiskCapacity,
     LatencyDescription,
     BenchmarkDescription,
     OptimizerDescription,
@@ -123,6 +128,7 @@ impl TextKey {
             Self::Cpu => "Процессор",
             Self::Gpu => "Видеокарта",
             Self::Memory => "Память",
+            Self::Storage => "Накопители",
             Self::Latency => "Задержки",
             Self::Benchmark => "Тест",
             Self::Optimizer => "Оптимизатор",
@@ -152,14 +158,22 @@ impl TextKey {
             Self::MemoryDescription => {
                 "Физическая память и доступный объём считываются из ОС. Неизмеренные показатели не используются."
             }
+            Self::StorageDescription => {
+                "Свободное место и интервальная скорость чтения/записи каждого тома. Скорости — реальные счётчики ОС."
+            }
+            Self::DiskReadRate => "Чтение",
+            Self::DiskWriteRate => "Запись",
+            Self::DiskCapacity => "Занято",
             Self::LatencyDescription => "Измерения задержки требуют отдельного источника данных.",
             Self::BenchmarkDescription => {
                 "Импортируйте реальный CSV/JSON PresentMon. WinOpt не создаёт синтетические результаты."
             }
             Self::OptimizerDescription => {
-                "Кандидаты применяются только после явного подтверждения и резервирования исходного состояния."
+                "Сначала выберите игру в бенчмарке. Сравнение схем и ручные изменения требуют подтверждения."
             }
-            Self::ProfilesDescription => "Профили содержат явные поддерживаемые операции.",
+            Self::ProfilesDescription => {
+                "Сохраните схему питания для игры или программы. Создание профиля не меняет настройки Windows."
+            }
             Self::SettingsDescription => "Язык, режим безопасности и системные параметры WinOpt.",
             Self::HistoryDescription => {
                 "Измерения и операции только из этой сессии или сохранённой базы."
@@ -202,26 +216,26 @@ impl TextKey {
             Self::ImportProfile => "Импортировать профиль",
             Self::ExportProfile => "Экспортировать профиль",
             Self::PowerPlan => "Схема питания",
-            Self::HelpBenchmark => "Как выполнить benchmark",
+            Self::HelpBenchmark => "Как записать игру",
             Self::HelpBenchmarkText => {
-                "Выберите игру и PresentMon executable. Укажите продолжительность и запустите захват от имени администратора. Затем импортируйте и проверьте реальный CSV."
+                "Запустите игру и выберите её в списке. Проверьте путь к PresentMon, задайте длительность и нажмите «Начать запись». Вернитесь в игру. После завершения нажмите «Проанализировать запись»."
             }
             Self::HelpMetrics => "Как читать показатели",
             Self::HelpMetricsText => {
-                "Average FPS показывает среднюю частоту кадров. 1% и 0.1% Low отражают худшие участки. P95/P99 frametime описывают хвост задержек, а variance показывает разброс."
+                "Средний FPS показывает, сколько кадров в секунду выводит игра. 1% Low и 0,1% Low помогают заметить просадки. P99 — время, за которое укладываются 99% кадров. Меньшее время обычно означает более плавную игру."
             }
-            Self::HelpOptimizer => "Почему применяется кандидат",
+            Self::HelpOptimizer => "Как выбирается схема питания",
             Self::HelpOptimizerText => {
-                "Кандидат предлагается только после обнаружения совместимого механизма. Значение, риск и исходное состояние должны быть проверены до применения."
+                "Для сравнения повторите одну сцену при одинаковой нагрузке. WinOpt проверит частоту кадров и задержки. Если замеры не подтверждают улучшение, оставьте исходную схему."
             }
-            Self::HelpRegistry => "Безопасность Registry",
+            Self::HelpRegistry => "Как вернуть исходное значение реестра",
             Self::HelpRegistryText => {
-                "Перед изменением сохраняются hive, key, value name, тип и точное значение. После apply выполняется проверка. Откат восстанавливает exact original state."
+                "Перед записью WinOpt сохраняет исходное значение и его тип, затем проверяет результат. Для отмены откройте «Восстановление» и проверьте незавершённые операции."
             }
-            Self::FrametimeGraph => "График frametime",
-            Self::P95Frametime => "P95 frametime",
-            Self::P99Frametime => "P99 frametime",
-            Self::FrametimeVariance => "Разброс frametime",
+            Self::FrametimeGraph => "Время кадра",
+            Self::P95Frametime => "Время кадра P95",
+            Self::P99Frametime => "Время кадра P99",
+            Self::FrametimeVariance => "Разброс времени кадра",
         }
     }
 
@@ -232,6 +246,7 @@ impl TextKey {
             Self::Cpu => "CPU",
             Self::Gpu => "GPU",
             Self::Memory => "Memory",
+            Self::Storage => "Storage",
             Self::Latency => "Latency",
             Self::Benchmark => "Benchmark",
             Self::Optimizer => "Optimizer",
@@ -261,6 +276,12 @@ impl TextKey {
             Self::MemoryDescription => {
                 "Physical memory and availability come from live OS telemetry. Unprobed values are omitted."
             }
+            Self::StorageDescription => {
+                "Free capacity and interval read/write rates for each volume. Rates are measured OS counters."
+            }
+            Self::DiskReadRate => "Read",
+            Self::DiskWriteRate => "Write",
+            Self::DiskCapacity => "Used",
             Self::LatencyDescription => {
                 "Latency measurements require a separate explicitly configured source."
             }
@@ -270,7 +291,9 @@ impl TextKey {
             Self::OptimizerDescription => {
                 "Candidates are applied only after explicit approval and original-state backup."
             }
-            Self::ProfilesDescription => "Profiles contain explicit supported operations.",
+            Self::ProfilesDescription => {
+                "Save a power plan for a game or application. Creating a profile leaves Windows settings unchanged."
+            }
             Self::SettingsDescription => "WinOpt language, safety and application settings.",
             Self::HistoryDescription => {
                 "Measurements and operations from this session or a saved database."
@@ -319,7 +342,7 @@ impl TextKey {
             }
             Self::HelpMetrics => "How to read metrics",
             Self::HelpMetricsText => {
-                "Average FPS measures mean frame rate. 1% and 0.1% Low expose weak sections. P95/P99 frametime describe tail latency and variance describes spread."
+                "Average FPS measures mean frame rate. 1% and 0.1% Low expose weak sections. P95/Время кадра P99 describe tail latency and variance describes spread."
             }
             Self::HelpOptimizer => "Why a candidate is proposed",
             Self::HelpOptimizerText => {
@@ -330,8 +353,8 @@ impl TextKey {
                 "Before apply, WinOpt stores hive, key, value name, type and exact value. Verification follows apply and rollback restores the exact original state."
             }
             Self::FrametimeGraph => "Frametime graph",
-            Self::P95Frametime => "P95 frametime",
-            Self::P99Frametime => "P99 frametime",
+            Self::P95Frametime => "Время кадра P95",
+            Self::P99Frametime => "Время кадра P99",
             Self::FrametimeVariance => "Frametime variance",
         }
     }
@@ -416,15 +439,13 @@ fn detect_windows_language() -> Language {
             "(Get-Culture).Name",
         ])
         .output()
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("ru")
     {
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("ru")
-        {
-            return Language::Russian;
-        }
+        return Language::Russian;
     }
     let value = env::var("LANG")
         .ok()
@@ -455,6 +476,7 @@ mod tests {
             TextKey::Cpu,
             TextKey::Gpu,
             TextKey::Memory,
+            TextKey::Storage,
             TextKey::Benchmark,
             TextKey::Optimizer,
             TextKey::Profiles,

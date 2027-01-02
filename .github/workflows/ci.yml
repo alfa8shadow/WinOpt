@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: write
+
 on:
   push:
   pull_request:
@@ -12,7 +15,56 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace
-      - run: cargo test --workspace
+      - name: Upload resolved Cargo.lock
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock-${{ github.sha }}
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run cargo test --workspace
+        shell: pwsh
+        run: |
+          cargo test --workspace | Tee-Object -Variable testOutput
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            $details = ($testOutput | Select-Object -Last 35) -join "`n"
+            $details = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Output "::error title=Windows tests failed::$details"
+            exit $code
+          }
       - run: cargo build --workspace --release
-      - run: cargo install cargo-audit --locked
+      - name: Verify standalone WinOpt release build
+        shell: pwsh
+        run: ./scripts/package-release.ps1
+      - name: Install unzip for cargo-audit
+        shell: pwsh
+        run: |
+          choco install unzip --yes --no-progress
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:ChocolateyInstall\bin"
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
+        with:
+          tool: cargo-audit
       - run: cargo audit
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        with:
+          name: WinOpt-windows-x64
+          path: release/portable/WinOpt.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Persist resolved Cargo.lock on codex development branches
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/codex/')
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if (-not (git status --porcelain -- Cargo.lock)) {
+            exit 0
+          }
+          git add Cargo.lock
+          git commit -m "Update Cargo.lock from Windows CI"
+          git push origin "HEAD:$env:GITHUB_REF_NAME"

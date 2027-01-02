@@ -6,7 +6,7 @@
 cargo run -p winopt-gui
 ```
 
-Or launch `target/release/winopt-gui.exe`.
+Or launch `target/release/WinOpt.exe`.
 
 ## Safety
 

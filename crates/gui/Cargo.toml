@@ -5,14 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "WinOpt"
+path = "src/main.rs"
+
 [dependencies]
+winopt-diag = { path = "../diag-cli" }
 eframe.workspace = true
 egui_plot.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winopt-benchmark = { path = "../benchmark" }
 winopt-gpu = { path = "../gpu" }
+winopt-network = { path = "../network" }
 winopt-hardware = { path = "../hardware" }
 winopt-osinfo = { path = "../osinfo" }
 winopt-recovery = { path = "../recovery" }
@@ -27,3 +32,14 @@ winopt-profiles = { path = "../profiles" }
 base64.workspace = true
 winopt-i18n = { path = "../i18n" }
 winopt-optimizer = { path = "../optimizer" }
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.3"
+tray-icon = "=0.24.1"
+winreg = "=0.56.0"
+
+[dev-dependencies]
+getrandom = "0.4.3"
+
+[lints]
+workspace = true
